@@ -143,7 +143,7 @@ export type SetupFilesShape = {
   ) => Effect.Effect<string, FileSystemError>;
   readonly findArchive: (
     path: string,
-    kind: 'rar' | 'zip'
+    kind: 'rar' | 'zip' | '7z' | 'tar'
   ) => Effect.Effect<string | null, FileSystemError>;
   /**
    * Extracts, leaving the archive (the pipeline removes it once the next step

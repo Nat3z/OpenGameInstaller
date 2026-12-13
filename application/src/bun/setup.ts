@@ -2,6 +2,7 @@ import {
   chmod,
   lstat,
   mkdir,
+  mkdtemp,
   readdir,
   readlink,
   rename,
@@ -17,6 +18,53 @@ import { safePath } from './paths';
 
 /** Where an update parks a game's previous files until it succeeds. */
 const OLD_FILES = 'old_files';
+/** Archive suffixes per kind, beyond the ones ogi-addon's helper handles. */
+const SUFFIXES: Record<'rar' | 'zip' | '7z' | 'tar', readonly string[]> = {
+  rar: ['.rar'],
+  zip: ['.zip'],
+  '7z': ['.7z', '.7z.001'],
+  tar: ['.tar', '.tar.gz', '.tgz', '.tar.xz', '.txz', '.tar.bz2', '.tbz2'],
+};
+
+/** The system tar/7z command for `archive`, or null for zip and rar. */
+const nativeExtractor = (
+  archive: string
+): ((into: string) => string[]) | null => {
+  const lower = archive.toLowerCase();
+  if (SUFFIXES.tar.some((suffix) => lower.endsWith(suffix)))
+    return (into) => ['tar', '-xf', archive, '-C', into];
+  if (!SUFFIXES['7z'].some((suffix) => lower.endsWith(suffix))) return null;
+  const sevenZip = ['7z', '7zz', '7za'].find((name) => Bun.which(name));
+  if (!sevenZip)
+    throw new Error('No 7-Zip found in PATH. Install 7zip (7z, 7zz or 7za).');
+  return (into) => [sevenZip, 'x', '-y', `-o${into}`, archive];
+};
+
+/** Runs a tar/7z command into a staging folder, then moves its entries out. */
+const extractNative = async (
+  command: (into: string) => string[],
+  output: string
+): Promise<void> => {
+  await mkdir(output, { recursive: true });
+  const staging = await mkdtemp(join(output, '.ogi-extract-'));
+  try {
+    const child = Bun.spawn(command(staging), {
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    if ((await child.exited) !== 0)
+      throw new Error(
+        `Extraction failed: ${(await new Response(child.stderr).text()).trim()}`
+      );
+    for (const entry of await readdir(staging)) {
+      await rm(join(output, entry), { recursive: true, force: true });
+      await rename(join(staging, entry), join(output, entry));
+    }
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+};
+
 /** Guard against a pathological single-child folder chain. */
 const MAX_CONTENT_ROOT_DEPTH = 10;
 
@@ -132,24 +180,22 @@ export const nativeSetup = (
       findArchive: (path, kind) =>
         Effect.gen(function* () {
           const target = yield* guard(path);
-          const suffix = `.${kind}`;
+          const suffixes = SUFFIXES[kind];
+          const matches = (name: string) =>
+            suffixes.some((suffix) => name.toLowerCase().endsWith(suffix));
           const stat = yield* fsTry(target, () =>
             lstat(target).catch((error: unknown) =>
               isMissing(error) ? null : Promise.reject(error)
             )
           );
           if (!stat) return null;
-          if (stat.isFile())
-            return target.toLowerCase().endsWith(suffix) ? target : null;
+          if (stat.isFile()) return matches(target) ? target : null;
           if (!stat.isDirectory()) return null;
-          // Sorted so a multi-part RAR starts from its first part.
+          // Sorted so a multi-part RAR or 7z starts from its first part.
           const match = (yield* fsTry(target, () =>
             readdir(target, { withFileTypes: true })
           ))
-            .filter(
-              (entry) =>
-                entry.isFile() && entry.name.toLowerCase().endsWith(suffix)
-            )
+            .filter((entry) => entry.isFile() && matches(entry.name))
             .map((entry) => entry.name)
             .sort()[0];
           return match ? join(target, match) : null;
@@ -165,28 +211,41 @@ export const nativeSetup = (
               path: source,
             });
           yield* downloads.log(id, [`Extracting ${source}`]);
-          // ogi-addon picks the platform tool (unzip, unrar/unar, 7-Zip) and
-          // extracts into a staging folder inside `output` first.
-          // Per-file callbacks fire thousands of times; stage changes and
-          // completion always get through.
-          let last = 0;
-          let lastStage = '';
-          yield* fsTry(output, () =>
-            extraction(source, output, (progress, stage) => {
-              const now = Date.now();
-              if (stage === lastStage && progress !== 1 && now - last < 100)
-                return;
-              last = now;
-              lastStage = stage;
-              Effect.runFork(
-                downloads.report(id, {
-                  phase:
-                    stage === 'moving' ? 'Moving files' : 'Extracting archive',
-                  progress,
-                })
-              );
-            })
+          const command = yield* fsTry(source, async () =>
+            nativeExtractor(source)
           );
+          // tar and 7z run here; ogi-addon picks the tool for zip and rar.
+          // Both extract into a staging folder inside `output` first.
+          if (command) {
+            yield* downloads.report(id, {
+              phase: 'Extracting archive',
+              progress: null,
+            });
+            yield* fsTry(output, () => extractNative(command, output));
+          } else {
+            // Per-file callbacks fire thousands of times; stage changes and
+            // completion always get through.
+            let last = 0;
+            let lastStage = '';
+            yield* fsTry(output, () =>
+              extraction(source, output, (progress, stage) => {
+                const now = Date.now();
+                if (stage === lastStage && progress !== 1 && now - last < 100)
+                  return;
+                last = now;
+                lastStage = stage;
+                Effect.runFork(
+                  downloads.report(id, {
+                    phase:
+                      stage === 'moving'
+                        ? 'Moving files'
+                        : 'Extracting archive',
+                    progress,
+                  })
+                );
+              })
+            );
+          }
           const dropped = yield* fsTry(output, () =>
             // Re-check: the staging move must not have swapped in a link.
             safePath(base, output).then(() => dropEscapingLinks(output))

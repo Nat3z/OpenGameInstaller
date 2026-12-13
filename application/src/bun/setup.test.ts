@@ -160,6 +160,53 @@ describe('extraction', () => {
   });
 });
 
+const extractWith = async (kind: '7z' | 'tar', name: string) => {
+  const folder = join(root, 'Game');
+  const output = await run(
+    Effect.flatMap(files, (f) =>
+      f
+        .findArchive(folder, kind)
+        .pipe(
+          Effect.flatMap((archive) =>
+            f.extract('dl', archive ?? '', join(folder, name))
+          )
+        )
+    )
+  );
+  expect(readdirSync(output)).toEqual(['Inner']);
+  expect(existsSync(join(output, 'Inner', 'run.sh'))).toBe(true);
+};
+
+describe('native extraction', () => {
+  beforeEach(() => {
+    mkdirSync(join(root, 'Game', 'src', 'Inner'), { recursive: true });
+    writeFileSync(join(root, 'Game', 'src', 'Inner', 'run.sh'), '#!/bin/sh\n');
+  });
+
+  test('extracts a tar.gz', async () => {
+    const folder = join(root, 'Game');
+    Bun.spawnSync(['tar', '-czf', join(folder, 'game.tar.gz'), 'Inner'], {
+      cwd: join(folder, 'src'),
+    });
+    await extractWith('tar', 'game');
+  });
+
+  const sevenZip = ['7z', '7zz', '7za'].find((name) => Bun.which(name));
+  test.skipIf(!sevenZip)(
+    'extracts a multipart 7z from its first part',
+    async () => {
+      const folder = join(root, 'Game');
+      Bun.spawnSync(
+        [sevenZip ?? '7z', 'a', '-v1k', join(folder, 'game.7z'), 'Inner'],
+        {
+          cwd: join(folder, 'src'),
+        }
+      );
+      await extractWith('7z', 'game');
+    }
+  );
+});
+
 describe('installer', () => {
   test('saves a native game and makes its executable runnable', async () => {
     const folder = join(root, 'Game');

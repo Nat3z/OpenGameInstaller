@@ -10,10 +10,59 @@ How to change the protocol and core without breaking the boundary. Read
 | what a client can call or watch           | `packages/protocol/lib/groups/<group>.ts`        |
 | how core answers it                       | `packages/core/lib/<area>/` (service + handlers) |
 | something only the Electron app can do    | an adapter in `application/src/electron/server/` |
-| what the desktop window shows             | the Svelte renderer (until it uses `OGIClient`)  |
+| what the desktop window shows             | the Svelte renderer  |
 
 Rule of thumb: **if any OGI host would do it the same way, it's core.** If it
 depends on Electron, a window, or the app's own storage, it's an adapter.
+
+## Developing a second frontend
+
+Run the host once and restart your UI independently. When using `ogi dev`,
+point the separate Bun process at the same profile with
+`OGI_DIRECTORY="$HOME/.ogi/dev" bun run frontend.ts`. The CLI sets that
+variable for its child process only. An explicit profile stays selected
+even while its host is offline.
+
+For a Bun or Node UI, create one client at startup. Each view owns its watch.
+
+```ts
+import { latest, libraryReducer } from '@ogi-sdk/client-kit';
+import { connectLocal } from '@ogi-sdk/client-kit/local';
+
+const ogi = connectLocal();
+
+function mountLibrary(): () => void {
+  return ogi.library.watch(
+    latest(libraryReducer, (games) => console.table(games.map((g) => g.name))),
+    (error) => console.error(error.tag, error.message)
+  );
+}
+
+const unmount = mountLibrary();
+// Call unmount() when the view goes away and await ogi.close() at app exit.
+```
+
+For a browser, use the main package and `OGIClient.live({ credentials })`.
+Provide an Effect that asks a trusted host for current credentials on every
+attempt. See `application/src/frontend/lib/core/ogi.ts` for Electron's version.
+Keep the token out of public assets and URLs.
+
+### Maintaining a view
+
+- A watch starts with a snapshot. Skip the separate list request. Use a fresh
+  `latest` callback per subscription so each view has its own state.
+- Keep sorting, filters and display labels in the view. Put shared list changes
+  in `packages/client-kit/lib/lists.ts`. The library reducer ignores launch and
+  exit events. Use raw events for session indicators.
+- Commands issued offline wait for connection. If a launch loses its reply,
+  check the session before offering a retry. The command may have succeeded.
+- A live client retries connection failures indefinitely. Give users a waiting
+  state and a way to cancel. The watch error callback reports terminal stream
+  errors. The live client's `disconnected` promise settles only on shutdown.
+- Check a change with two views open. Close one, restart the host, then change
+  the library. The remaining view should recover from a new snapshot and
+  receive each update once. Run `bun test packages/client-kit/lib/reconnect.test.ts`
+  when touching connection behavior.
 
 ## Recipe: add a method to an existing group
 
@@ -55,8 +104,9 @@ Example: `library.rename({ appID, name })`.
 1. `packages/protocol/lib/groups/<name>.ts`: `export const XGroup = group('x', {...})`.
 2. In `packages/protocol/lib/index.ts`: add it to `Groups`, and re-export the
    file (`export * from './groups/<name>'`) so core can import `XGroup`.
-3. Add a typed property in `packages/client-kit/lib/ogi-client.ts`, on both
-   `EffectOGIClient` and `OGIClient` (two lines each, copy `addons`).
+3. Follow `addons` in `packages/client-kit/lib/ogi-client.ts` for
+   `EffectOGIClient` and in `packages/client-kit/lib/client.ts` for the Promise
+   wrapper. The live client derives its methods from `Groups`.
 4. `packages/core/lib/<name>/`: a `Context.Tag` service, its `Live` layer, and
    `XHandlers = implement(XGroup, {...})`. Export from `packages/core/lib/index.ts`.
 5. Serve it: add `XHandlers` to `implementations` in

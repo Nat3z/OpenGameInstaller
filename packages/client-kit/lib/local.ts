@@ -23,7 +23,8 @@ const ClientFile = Schema.parseJson(
  */
 export const dataDirectories = (): ReadonlyArray<string> => {
   const dirs: string[] = [];
-  if (process.env.OGI_DIRECTORY) dirs.push(process.env.OGI_DIRECTORY);
+  // Never fall through to the regular library while a dev host starts.
+  if (process.env.OGI_DIRECTORY) return [process.env.OGI_DIRECTORY];
   if (process.platform === 'linux')
     dirs.push(join(homedir(), '.local', 'share', 'OpenGameInstaller'));
   return dirs;

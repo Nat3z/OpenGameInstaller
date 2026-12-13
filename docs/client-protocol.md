@@ -27,7 +27,7 @@ invoking commands work independently of the host's storage implementation.
 | Host | Use it for |
 | --- | --- |
 | Electron, with a window or `--headless` | Desktop database, addons, managed launching and the download pipeline |
-| `bun run host /path/to/games` | A read-only index of installed game manifests, native launching and launch events without Electron |
+| `bun run host /path/to/games` | Addons, search, HTTP/debrid/torrent downloads, native setup and launching without Electron |
 
 The Bun host scans trusted roots for `.ogi-game.json` at startup. Launches
 execute the manifest's command as the current user. Only select folders you
@@ -36,8 +36,11 @@ is `~/.ogi/host`. Keep it separate from the desktop profile. Stop with Ctrl+C
 to release the credentials file. After a forced kill, the next Bun start checks
 the previous host PID before reclaiming the file.
 
-Launch order lasts for the Bun session. Restart to rescan the folders. Addon
-hooks, downloads, UMU and desktop configuration require the Electron host.
+Launch order lasts for the Bun session. Restart to rescan the folders. Addons
+run from `$OGI_DIRECTORY/addons` and torrent/debrid settings come from
+`$OGI_DIRECTORY/providers.json`. Through qBittorrent, the host only manages
+torrents tagged `ogi`. UMU, redistributables and desktop configuration require
+the Electron host.
 An unsupported method reports `MethodNotFound`. The [reference frontend](../examples/frontend)
 shows how to keep the library usable when download subscriptions are unavailable.
 

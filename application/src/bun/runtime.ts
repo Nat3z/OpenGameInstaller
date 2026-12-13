@@ -15,6 +15,7 @@ import { directEngines } from './engines';
 import { nativeLaunch } from './library';
 import { nativeSetup } from './setup';
 import { Settings, storage } from './storage';
+import { withTorrents } from './torrents';
 
 // Only the host controls filesystem locations. Provider settings are local
 // and never sent to frontends or included in the websocket credentials.
@@ -98,7 +99,7 @@ export const hostServices = (
   );
   const adapters = Layer.mergeAll(
     addonRuntime(directory),
-    directEngines(root),
+    withTorrents(root, directEngines(root)),
     debridFromSettings(directory),
     nativeSetup(root),
     sleepLock,

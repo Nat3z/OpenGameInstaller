@@ -6,6 +6,7 @@ import { onDestroy, onMount } from 'svelte';
 import { derived } from 'svelte/store';
 import AddonFailurePromptModal from '@/frontend/components/built/AddonFailurePromptModal.svelte';
 import { createLaunchPrompt } from '@/frontend/lib/core/launch-prompt.svelte';
+import { getApp } from '@/frontend/lib/core/library';
 import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import {
@@ -64,10 +65,7 @@ onMount(async () => {
   await new Promise((r) => setTimeout(r, 200));
 
   try {
-    // Load library info
-    const libraryInfo = await runFrontendEffect(
-      electronRpc.app.getLibraryInfo(gameId)
-    );
+    const libraryInfo = await getApp(gameId);
 
     if (!libraryInfo) {
       status = 'error';

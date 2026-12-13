@@ -1,23 +1,23 @@
 import type { LibraryInfo } from '@ogi-sdk/connect';
+import { Effect } from 'effect';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import type { FoundGame } from '@/lib/electron-rpc.js';
 
-/** Loads the library, most recently launched first. */
-export function getAllApps(): Promise<LibraryInfo[]> {
-  return runFrontendEffect(electronRpc.app.getAllApps());
-}
-
 /** The first games of a recency-ordered library, at most `limit`. */
 export function getRecentlyPlayed(
-  library: LibraryInfo[],
+  library: readonly LibraryInfo[],
   limit = 4
 ): LibraryInfo[] {
   return library.slice(0, limit);
 }
 
 export function getApp(appID: number): Promise<LibraryInfo | null> {
-  return runFrontendEffect(electronRpc.app.getLibraryInfo(appID));
+  // A shortcut launch or store lookup must not wait forever for a host.
+  return runFrontendEffect(
+    ogi.effect.library.get({ appID }).pipe(Effect.timeout('15 seconds'))
+  );
 }
 
 /**
@@ -27,7 +27,7 @@ export function getApp(appID: number): Promise<LibraryInfo | null> {
  * @returns A new sorted array of LibraryInfo
  */
 export function sortLibraryAlphabetically(
-  library: LibraryInfo[]
+  library: readonly LibraryInfo[]
 ): LibraryInfo[] {
   const collator = new Intl.Collator(undefined, {
     sensitivity: 'base',
@@ -49,7 +49,7 @@ export function sortLibraryAlphabetically(
  * @returns A filtered array of LibraryInfo
  */
 export function filterLibrary(
-  library: LibraryInfo[],
+  library: readonly LibraryInfo[],
   searchQuery: string
 ): LibraryInfo[] {
   const normalizedQuery = searchQuery.trim().toLowerCase();

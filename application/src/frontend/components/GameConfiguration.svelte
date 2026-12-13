@@ -36,10 +36,16 @@ import {
 interface Props {
   exitPlayPage: () => void;
   gameInfo: LibraryInfo;
+  removeBusy: boolean;
   onFinish: (data: { [key: string]: any } | undefined) => void;
 }
 
-let { exitPlayPage, gameInfo, onFinish }: Props = $props();
+let {
+  exitPlayPage,
+  gameInfo,
+  onFinish,
+  removeBusy = $bindable(),
+}: Props = $props();
 
 // umu treats this PROTONPATH placeholder as "use its bundled default Proton".
 const UMU_PROTON_DEFAULT = 'umu-proton';
@@ -167,7 +173,6 @@ let canEditDllOverrides = $derived(
 // by task id so a stale task from an earlier removal of the same game is
 // never mistaken for this one.
 let removalTaskId: string | undefined = $state();
-let removeBusy = $state(false);
 let removalStarted = $derived(removalTaskId !== undefined);
 let removalTask = $derived(
   $gameRemovalTasks.find((task) => task.id === removalTaskId)

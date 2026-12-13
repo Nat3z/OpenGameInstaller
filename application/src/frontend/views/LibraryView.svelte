@@ -2,7 +2,6 @@
 import type { LibraryInfo } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { onDestroy, onMount, tick } from 'svelte';
-import { type Writable, writable } from 'svelte/store';
 import FoundGamesModal from '@/frontend/components/built/FoundGamesModal.svelte';
 import MissingGamesModal from '@/frontend/components/built/MissingGamesModal.svelte';
 import Image from '@/frontend/components/Image.svelte';
@@ -13,12 +12,11 @@ import {
   filterLibrary,
   findGamesOnDisk,
   findMissingGames,
-  getAllApps,
   getRecentlyPlayed,
   keepMissingGames,
   skipFoundGames,
-  sortLibraryAlphabetically,
 } from '@/frontend/lib/core/library';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import { updatesManager } from '@/frontend/states.svelte';
@@ -26,14 +24,16 @@ import { createNotification, gameFocused } from '@/frontend/store.svelte';
 import type { FoundGame } from '@/lib/electron-rpc.js';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
+const connection = ogi.connection;
 
-let library: LibraryInfo[] = $state([]);
-let recentlyPlayed: LibraryInfo[] = $state([]);
-let allGamesAlphabetical: LibraryInfo[] = $state([]);
-let filteredGames: LibraryInfo[] = $state([]);
-let selectedApp: Writable<LibraryInfo | undefined> = writable(undefined);
+let library = $state.raw<readonly LibraryInfo[]>([]);
+let recentlyPlayed = $derived(getRecentlyPlayed(library));
+let selectedApp = $state.raw<LibraryInfo>();
+let removeBusy = $state(false);
 let loading = $state(true);
+let libraryError = $state(false);
 let searchQuery = $state('');
+let filteredGames = $derived(filterLibrary(library, searchQuery));
 let isSearching = $derived(searchQuery.trim().length > 0);
 let os: string | undefined = $state(undefined);
 let osLoading = $state(true);
@@ -49,38 +49,43 @@ let foundGamesCheck = 0;
 
 let { exitPlayPage = $bindable() } = $props();
 
-// Avoid infinite update loop by only assigning exitPlayPage once on mount
 onMount(() => {
-  if (exitPlayPage) {
-    exitPlayPage = () => {
-      $selectedApp = undefined;
-      void reloadLibrary().catch((err) => {
-        logger.sync.error(
-          'Failed to reload library when exiting play page:',
-          err
-        );
+  exitPlayPage = () => {
+    selectedApp = undefined;
+    removeBusy = false;
+    void checkMissingGames();
+  };
+
+  void checkMissingGames();
+  void runFrontendEffect(electronRpc.app.getOS()).then((platform) => {
+    os = platform;
+    osLoading = false;
+  });
+
+  return ogi.library.subscribe(
+    (games) => {
+      library = games;
+      loading = false;
+      // Removal is published before the dialog finishes showing file deletion.
+      if (selectedApp) {
+        const updated = games.find((game) => game.appID === selectedApp?.appID);
+        if (updated || !removeBusy) selectedApp = updated;
+      }
+    },
+    (error) => {
+      loading = false;
+      libraryError = true;
+      logger.sync.error('Library stopped updating:', error);
+      createNotification({
+        id: 'library-watch',
+        type: 'error',
+        message: 'Library stopped updating. Reopen the library to try again.',
       });
-      void checkMissingGames();
-    };
-  }
+    }
+  );
 });
 
-async function reloadLibrary() {
-  library = await getAllApps();
-
-  // Update recently played (first 4 games from the ordered list)
-  recentlyPlayed = getRecentlyPlayed(library);
-
-  // Update all games alphabetical
-  allGamesAlphabetical = sortLibraryAlphabetically(library);
-
-  // Update filtered games
-  filteredGames = filterLibrary(allGamesAlphabetical, searchQuery);
-
-  loading = false;
-}
-
-// Runs apart from reloadLibrary so the folder checks never delay the grid.
+// Run disk scans separately so they never delay the grid.
 // Waits on the disk scan (bounded per drive) so a game that moved folders is
 // offered back with its setup intact instead of offered for removal; found
 // games show first and are left out of the missing ones.
@@ -105,11 +110,10 @@ async function checkMissingGames() {
   }
 }
 
-function closeMissingGames(kept: number[], removedAny: boolean) {
+function closeMissingGames(kept: number[]) {
   keepMissingGames(kept);
   missingGamesCheck++;
   missingGames = [];
-  if (removedAny) void reloadLibrary();
 }
 
 function closeFoundGames(skipped: string[], importedAny: boolean) {
@@ -117,7 +121,6 @@ function closeFoundGames(skipped: string[], importedAny: boolean) {
   foundGamesCheck++;
   foundGames = [];
   if (importedAny) {
-    void reloadLibrary();
     // Entries that were moved are no longer missing.
     void checkMissingGames();
   }
@@ -187,75 +190,28 @@ function hasVisibleAppUpdate(app: LibraryInfo): boolean {
   return !updatesManager.isAppUpdateDismissed(app.appID, update.updateVersion);
 }
 
-async function openPlayPage(app: LibraryInfo) {
-  const freshLibraryInfo = await runFrontendEffect(
-    electronRpc.app.getLibraryInfo(app.appID)
-  );
-  $selectedApp = freshLibraryInfo ?? app;
-}
-
-async function openPlayPageByAppID(appID: number) {
-  const existingApp = library.find((app) => app.appID === appID);
-  if (existingApp) {
-    await openPlayPage(existingApp);
-    return;
-  }
-
-  const freshLibraryInfo = await runFrontendEffect(
-    electronRpc.app.getLibraryInfo(appID)
-  );
-  if (freshLibraryInfo) {
-    $selectedApp = freshLibraryInfo;
-  }
-}
-
-// Update filtered games when search query changes
+// A Steam shortcut can request a game before the first snapshot.
 $effect(() => {
-  filteredGames = filterLibrary(allGamesAlphabetical, searchQuery);
+  if ($gameFocused !== undefined && !loading) {
+    selectedApp = library.find((app) => app.appID === $gameFocused);
+    removeBusy = false;
+    gameFocused.set(undefined);
+  }
 });
 
-let wasPlayPageOpen = false;
 $effect(() => {
-  const isPlayPageOpen = $selectedApp !== undefined;
-  if (wasPlayPageOpen && !isPlayPageOpen && !osLoading) {
-    void runInitialLibraryReveal();
-  }
-  wasPlayPageOpen = isPlayPageOpen;
-});
-
-onMount(async () => {
-  void checkMissingGames();
-  const [resolvedOs] = await Promise.all([
-    runFrontendEffect(electronRpc.app.getOS()),
-    reloadLibrary(),
-  ]);
-
-  os = resolvedOs;
-  osLoading = false;
-  await runInitialLibraryReveal();
-});
-
-const unsubscribe = gameFocused.subscribe((game) => {
-  if (game !== undefined) {
-    setTimeout(() => {
-      void openPlayPageByAppID(game);
-      gameFocused.set(undefined);
-    }, 100);
-  }
+  if (!selectedApp && !osLoading && !loading) void runInitialLibraryReveal();
 });
 
 onDestroy(() => {
-  if (revealLibraryTimer) {
-    clearTimeout(revealLibraryTimer);
-  }
-  unsubscribe();
+  if (revealLibraryTimer) clearTimeout(revealLibraryTimer);
 });
 </script>
 
-{#key library}
+{#key selectedApp?.appID}
   <div class="relative w-full h-full overflow-x-hidden">
-    {#if $selectedApp}
-      <PlayPage libraryInfo={$selectedApp} {exitPlayPage} />
+    {#if selectedApp}
+      <PlayPage libraryInfo={selectedApp} {exitPlayPage} bind:removeBusy />
     {:else if osLoading}
       <div class="flex justify-center items-center w-full h-full">
         <div
@@ -266,6 +222,18 @@ onDestroy(() => {
       <div
         class="flex flex-col w-full h-full overflow-y-auto overflow-x-hidden gap-4 pb-8"
       >
+        {#if $connection !== 'connected'}
+          <p role="status" class="px-4 text-sm text-text-secondary">
+            {#if $connection === 'closed'}
+              Library connection closed
+            {:else if $connection === 'reconnecting'}
+              Reconnecting to the library…
+            {:else}
+              Connecting to the library…
+            {/if}
+          </p>
+        {/if}
+
         <!-- Recently Played Section -->
         {#if !isSearching && recentlyPlayed.length > 0}
           <div class="space-y-6">
@@ -285,7 +253,7 @@ onDestroy(() => {
                     class:library-entry-visible={revealLibraryEntries}
                     class:library-entry-revealing={revealLibraryDelayActive}
                     style={getLibraryEntryDelay(index)}
-                    onclick={() => void openPlayPage(app)}
+                    onclick={() => (selectedApp = app)}
                   >
                     {#if hasVisibleAppUpdate(app) || needsUmuMigration(app)}
                       <div
@@ -393,9 +361,9 @@ onDestroy(() => {
               />
               <div class="text-center">
                 <h1 class="text-xl text-text-secondary mb-2">
-                  {searchQuery ? 'No games found' : 'No games in library'}
+                  {libraryError ? 'Library unavailable' : searchQuery ? 'No games found' : 'No games in library'}
                 </h1>
-                {#if searchQuery}
+                {#if searchQuery && !libraryError}
                   <p class="text-text-muted">Try adjusting your search terms</p>
                 {/if}
               </div>
@@ -412,7 +380,7 @@ onDestroy(() => {
                     style={getLibraryEntryDelay(
                       (isSearching ? 0 : recentlyPlayed.length) + appIndex
                     )}
-                    onclick={() => void openPlayPage(app)}
+                    onclick={() => (selectedApp = app)}
                   >
                     {#if hasVisibleAppUpdate(app) || needsUmuMigration(app)}
                       <div
@@ -483,9 +451,9 @@ onDestroy(() => {
   </div>
 {/key}
 
-{#if foundGames.length > 0 && !$selectedApp}
+{#if foundGames.length > 0 && !selectedApp}
   <FoundGamesModal games={foundGames} onClose={closeFoundGames} />
-{:else if missingGames.length > 0 && !$selectedApp}
+{:else if missingGames.length > 0 && !selectedApp}
   <MissingGamesModal games={missingGames} onClose={closeMissingGames} />
 {/if}
 

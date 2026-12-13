@@ -2,7 +2,7 @@
 import { formatError, UpdateError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
-import core from '@/frontend/lib/core';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { updatesManager } from '@/frontend/states.svelte';
 import {
@@ -56,13 +56,15 @@ function checkForAppUpdates(connectedAddons: AddonInfo[]) {
   logger.sync.info('checking for app updates');
 
   const workflow = Effect.gen(function* () {
-    const library = yield* Effect.tryPromise({
-      try: () => core.library.getAllApps(),
-      catch: (cause) =>
-        new UpdateError({
-          message: `Failed to load library: ${formatError(cause)}`,
-        }),
-    });
+    const library = yield* ogi.effect.library.list().pipe(
+      Effect.timeout('15 seconds'),
+      Effect.mapError(
+        (cause) =>
+          new UpdateError({
+            message: `Failed to load library: ${formatError(cause)}`,
+          })
+      )
+    );
     // narrow the spinner to games with an update-capable addon before touching
     // the addon server, so everything else returns to PLAY immediately
     const checkableApps = library

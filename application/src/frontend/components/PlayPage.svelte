@@ -76,9 +76,10 @@ let showUpdateModal = $state(false);
 interface Props {
   libraryInfo: LibraryInfo;
   exitPlayPage: () => void;
+  removeBusy: boolean;
 }
 
-let { libraryInfo = $bindable(), exitPlayPage }: Props = $props();
+let { libraryInfo, exitPlayPage, removeBusy = $bindable() }: Props = $props();
 
 let isCheckingForUpdates = $derived(
   updatesManager.isCheckingAppUpdate(libraryInfo.appID)
@@ -308,12 +309,7 @@ async function onFinish(data: any) {
       message: 'Failed to save the game configuration',
       type: 'error',
     });
-    return;
   }
-  const saved = await runFrontendEffect(
-    electronRpc.app.getLibraryInfo(libraryInfo.appID)
-  );
-  if (saved) libraryInfo = saved;
 }
 
 onDestroy(() => {
@@ -366,13 +362,6 @@ async function migrateToUmu() {
         return;
       }
 
-      const updatedLibraryInfo = yield* electronRpc.app.getLibraryInfo(
-        libraryInfo.appID
-      );
-      if (updatedLibraryInfo) {
-        libraryInfo = updatedLibraryInfo;
-      }
-
       // Queue Steam re-add requirement so the existing banner appears
       // and persistence writes update-state.json automatically.
       queueRequiredReadd(libraryInfo.appID, oldSteamAppId);
@@ -414,10 +403,6 @@ function addRequiredReaddToSteam(button: HTMLButtonElement): Promise<void> {
       button,
       onSuccess: (warning) => {
         completeRequiredReadd(libraryInfo.appID);
-        if (libraryInfo.umu) {
-          delete libraryInfo.umu.steamShortcutReaddId;
-          libraryInfo = { ...libraryInfo };
-        }
         if (warning) {
           createNotification({
             id: Math.random().toString(36).substring(7),
@@ -531,7 +516,7 @@ function handleRunTask(task: SearchResult, addonID: string) {
 </script>
 
 {#if openedGameConfiguration}
-  <GameConfiguration gameInfo={libraryInfo} {onFinish} {exitPlayPage} />
+  <GameConfiguration gameInfo={libraryInfo} {onFinish} {exitPlayPage} bind:removeBusy />
 {/if}
 
 {#if addonFailurePrompt.message !== null}

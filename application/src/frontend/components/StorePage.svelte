@@ -1,7 +1,6 @@
 <script lang="ts">
 import type { LibraryInfo, SearchResult, StoreData } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Effect } from 'effect';
 import { onMount } from 'svelte';
 import { fly, slide } from 'svelte/transition';
 import AddonPicture from '@/frontend/components/AddonPicture.svelte';
@@ -11,6 +10,7 @@ import Modal from '@/frontend/components/modal/Modal.svelte';
 import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
 import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { getApp } from '@/frontend/lib/core/library';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { startDownload } from '@/frontend/lib/downloads/protocol';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
@@ -153,18 +153,13 @@ let resultsByAddon = $derived.by(() => {
   return grouped;
 });
 
-async function refreshOwnership() {
-  libraryInfo =
-    (await runFrontendEffect(
-      electronRpc.app
-        .getLibraryInfo(appID)
-        .pipe(Effect.orElseSucceed(() => null))
-    )) ?? undefined;
-}
-
 async function loadCustomStoreData() {
   results = [];
-  await refreshOwnership();
+  libraryInfo =
+    (await getApp(appID).catch((error) => {
+      logger.sync.warn('Failed to check library ownership:', error);
+      return null;
+    })) ?? undefined;
   const detailAddons = await runFrontendEffect(
     findAddonsSupportingStorefront(storefront, 'game-details')
   );

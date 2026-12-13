@@ -182,7 +182,7 @@ onMount(async () => {
   initializeSearch();
   // Downloads, their persistence and the sleep lock all live in core; the
   // window only mirrors `downloads.watch`.
-  void syncDownloads();
+  syncDownloads();
   runDetached(
     loadPersistedUpdateState().pipe(Effect.asVoid),
     'Failed to load persisted update state'

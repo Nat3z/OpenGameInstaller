@@ -12,6 +12,16 @@
         "default": "./build/index.cjs",
         "types": "./build/index.d.cts"
       }
+    },
+    "./local": {
+      "import": {
+        "default": "./build/local.mjs",
+        "types": "./build/local.d.mts"
+      },
+      "require": {
+        "default": "./build/local.cjs",
+        "types": "./build/local.d.cts"
+      }
     }
   },
   "devDependencies": {
@@ -25,7 +35,8 @@
     "build": "bun run prebuild && tsdown --config tsdown.config.js",
     "typecheck": "tsc --noEmit",
     "release": "bun run build && npm publish --access public",
-    "release-beta": "bun run build && npm publish --access public --tag future"
+    "release-beta": "bun run build && npm publish --access public --tag future",
+    "test": "bun test"
   },
   "peerDependencies": {
     "typescript": "^5"

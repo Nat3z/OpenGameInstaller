@@ -67,6 +67,7 @@ stop()           ── unsubscribe { id: 2 } ───────────�
 | `ogi dev`: `/client` under `--no-server` | #277 | done  |
 | pipeline: `downloads.enqueue`, sources + setup | #278 | done  |
 | renderer downloads on `OGIClient`       | #278 | done  |
+| client-kit: `OGIClient.live`, list reducers, `/local` | — | done |
 | renderer launch on `OGIClient`; delete bridges | — | next |
 | bun host; Rust `ogi-client`; GPUI Deck | —    | later |
 

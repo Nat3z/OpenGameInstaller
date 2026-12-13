@@ -11,14 +11,14 @@ import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect, Layer } from 'effect';
 import WebSocket from 'ws';
 import { forkElectronEffect, runElectronEffect } from '@/electron/runtime.js';
+import { port } from '@/electron/server/addon-server.js';
+import { Database, Prompts } from '@/electron/services/index.js';
+import { buildDefaultConfig } from '@/lib/addon-config.js';
 import {
   addonDeadline,
   REPLY_TIMEOUT,
   whileAsking,
-} from '@/electron/server/addon-prompts.js';
-import { port } from '@/electron/server/addon-server.js';
-import { Database, Prompts } from '@/electron/services/index.js';
-import { buildDefaultConfig } from '@/lib/addon-config.js';
+} from '@/lib/addon-prompts.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 

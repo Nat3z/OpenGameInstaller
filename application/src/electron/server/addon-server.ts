@@ -5,8 +5,8 @@ import { getDatabase } from '@/electron/database/index.js';
 import { parseLaunchHookArgs } from '@/electron/lib/single-instance-launch.js';
 import { runElectronEffect } from '@/electron/runtime.js';
 import { attachAddonDownloadBridge } from '@/electron/server/addon-downloads.js';
-import { whileAsking } from '@/electron/server/addon-prompts.js';
 import { Prompts } from '@/electron/services/index.js';
+import { whileAsking } from '@/lib/addon-prompts.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 

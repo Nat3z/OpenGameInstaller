@@ -38,8 +38,8 @@ export function buildDefaultConfig(
   configTemplate: ConfigurationFile
 ): AddonConfigValues {
   const config: AddonConfigValues = {};
-  for (const key in configTemplate) {
-    const value = defaultConfigValue(configTemplate[key]);
+  for (const [key, option] of Object.entries(configTemplate)) {
+    const value = defaultConfigValue(option);
     if (value !== undefined) {
       config[key] = value;
     }

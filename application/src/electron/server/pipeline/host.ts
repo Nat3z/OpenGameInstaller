@@ -1,4 +1,3 @@
-import type { SearchResult, SetupEventResponse } from '@ogi-sdk/connect';
 import {
   AddonCalls,
   type DownloadRecord,
@@ -26,6 +25,7 @@ import { type AppEffect, runElectronEffect } from '@/electron/runtime.js';
 import { getAddonServer } from '@/electron/server/addon-server.js';
 import { configureConnection } from '@/electron/server/addons-adapter.js';
 import { Database, Settings } from '@/electron/services/index.js';
+import { addonCalls } from '@/lib/addon-adapter.js';
 import {
   type DownloadStatusAndInfo,
   type FailedSetup,
@@ -79,49 +79,10 @@ const addon = (addonId: string) =>
  * the in-process addon server. Input the addon asks for goes to core
  * `Prompts` through the server's `askInput`.
  */
-export const AddonCallsFromAddonServer = Layer.succeed(AddonCalls, {
-  requestDownload: (addonId, appID, result) =>
-    addon(addonId).pipe(
-      Effect.flatMap((connection) =>
-        connection.deferred('request-dl', [
-          appID,
-          JSON.parse(JSON.stringify(result)) as SearchResult,
-        ])
-      ),
-      Effect.mapError(
-        (cause) =>
-          new AddonError({
-            message: `The addon could not find the download: ${formatError(cause)}`,
-            addonName: addonId,
-          })
-      ),
-      Effect.flatMap((reply) =>
-        reply
-          ? Effect.succeed(reply as SearchResult)
-          : Effect.fail(
-              new AddonError({
-                message: 'The addon returned no download',
-                addonName: addonId,
-              })
-            )
-      )
-    ),
-  setup: (addonId, data, onProgress) =>
-    addon(addonId).pipe(
-      Effect.flatMap((connection) =>
-        connection.deferred('setup', [data], onProgress)
-      ),
-      Effect.map((reply) => reply as SetupEventResponse),
-      Effect.mapError(
-        (cause) =>
-          new AddonError({
-            message:
-              formatError(cause) || 'The addon crashed while setting up.',
-            addonName: addonId,
-          })
-      )
-    ),
-});
+export const AddonCallsFromAddonServer = Layer.succeed(
+  AddonCalls,
+  addonCalls(addon)
+);
 
 // ---- installer ---------------------------------------------------------------
 

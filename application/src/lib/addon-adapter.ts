@@ -11,6 +11,7 @@ import { type Context, Effect } from 'effect';
 import { buildDefaultConfig } from './addon-config.js';
 import { addonDeadline, REPLY_TIMEOUT } from './addon-prompts.js';
 import type { Database } from './database-service.js';
+import type { AddonConfigValues } from './state.js';
 
 const logger = createLogger(LOGGER_PREFIXES.core);
 
@@ -26,7 +27,8 @@ const configured = new WeakSet<AddonConnection>();
 const configureOne = (
   server: AddonServer,
   database: Context.Tag.Service<Database>,
-  connection: AddonConnection
+  connection: AddonConnection,
+  overrides?: AddonConfigValues
 ) =>
   Effect.gen(function* () {
     const id = connection.addonInfo?.id;
@@ -37,11 +39,8 @@ const configureOne = (
       configured.add(connection);
       return;
     }
-    let config = yield* database.addonConfig.get(id);
-    if (!config) {
-      config = buildDefaultConfig(template);
-      yield* database.addonConfig.set(id, config);
-    }
+    const saved = yield* database.addonConfig.get(id);
+    const config = { ...buildDefaultConfig(template), ...saved, ...overrides };
     // Bounded: an addon that never answers is skipped (and retried on the
     // next request), not waited on by every call to the others.
     const reply = yield* connection.events
@@ -57,6 +56,7 @@ const configureOne = (
       !reply.statusError &&
       (reply.args as { success?: boolean } | undefined)?.success !== false;
     if (accepted) {
+      if (!saved || overrides) yield* database.addonConfig.set(id, config);
       configured.add(connection);
       server.rememberConfig(id, config as unknown as ConfigurationFile);
     } else yield* logger.warn(`[addons] ${id} rejected its settings`);
@@ -80,9 +80,10 @@ const describe = (connection: AddonConnection) => {
 export const readyAddon = (
   server: AddonServer,
   database: Context.Tag.Service<Database>,
-  connection: AddonConnection
+  connection: AddonConnection,
+  overrides?: AddonConfigValues
 ) =>
-  configureOne(server, database, connection).pipe(
+  configureOne(server, database, connection, overrides).pipe(
     // A rejected config may include its original credentials in the error.
     Effect.catchAll(() =>
       logger.warn(`[addons] Could not configure ${connection.addonInfo?.id}`)

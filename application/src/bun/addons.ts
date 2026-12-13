@@ -1,0 +1,197 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readdir } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { type AddonConnection, AddonServer } from '@ogi-sdk/addon-server';
+import {
+  AddonCalls,
+  Addons,
+  Events,
+  LaunchHooks,
+  Prompts,
+} from '@ogi-sdk/core';
+import { AddonError, formatError, LibraryError } from '@ogi-sdk/errors';
+import { Addon } from '@ogi-sdk/executor';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Context, Effect, Layer, Schema } from 'effect';
+import { addonAdapter, addonCalls, readyAddon } from '../lib/addon-adapter';
+import { addonDeadline, whileAsking } from '../lib/addon-prompts';
+import { Database } from '../lib/database-service';
+
+const logger = createLogger(LOGGER_PREFIXES.core);
+
+const Overrides = Schema.parseJson(
+  Schema.Record({
+    key: Schema.String,
+    value: Schema.Record({
+      key: Schema.String,
+      value: Schema.Union(Schema.String, Schema.Boolean, Schema.Number),
+    }),
+  })
+);
+
+// Only run already-installed addons. Installing dependencies and running setup
+// scripts are explicit operations, never part of booting a host.
+const startAddon = (
+  path: string,
+  name: string,
+  server: AddonServer,
+  port: number
+) =>
+  Effect.gen(function* () {
+    const { scripts } = yield* Addon.Setup.loadAddonConfig(path);
+    const secret = randomUUID();
+    const addon = new Addon({ path, name, scripts, port, secret });
+    server.allowSecret(secret);
+    // Addon stdout may include credentials. Forward structured notifications only.
+    yield* Effect.acquireRelease(
+      addon.start(() => {}),
+      () => addon.stop().pipe(Effect.ignore)
+    );
+    // Authentication precedes the manifest. Each process has its own secret,
+    // so neither the folder name nor the order of connections matters.
+    const connected = Effect.gen(function* () {
+      while (addon.getChildProcess()) {
+        for (const connection of server.getConnections()) {
+          if (connection.secret === secret && connection.configTemplate) {
+            connection.filePath = path;
+            return connection;
+          }
+        }
+        yield* Effect.sleep('50 millis');
+      }
+      return yield* new AddonError({
+        message: 'Addon exited before connecting',
+      });
+    });
+    return yield* connected.pipe(
+      Effect.timeout('10 seconds'),
+      Effect.onError(() => addon.stop().pipe(Effect.ignore))
+    );
+  });
+
+/** A private addon server for this profile. Only the core API faces frontends. */
+export const addonRuntime = (directory: string) =>
+  Layer.scopedContext(
+    Effect.gen(function* () {
+      const database = yield* Database;
+      const prompts = yield* Prompts;
+      const events = yield* Events;
+      const root = join(directory, 'addons');
+      const folders = yield* Effect.tryPromise(async () => {
+        await mkdir(root, { recursive: true, mode: 0o700 });
+        return (await readdir(root, { withFileTypes: true })).filter(
+          (entry) => entry.isDirectory() && !entry.name.startsWith('.')
+        );
+      });
+
+      const config = Bun.file(join(directory, 'addon-config.json'));
+      const overrides = (yield* Effect.promise(() => config.exists()))
+        ? yield* Effect.tryPromise(() => config.text()).pipe(
+            Effect.flatMap(Schema.decode(Overrides)),
+            Effect.mapError(
+              () =>
+                new Error(
+                  'Could not load addon-config.json. Expected a map of addon IDs to string, number or boolean settings.'
+                )
+            )
+          )
+        : undefined;
+
+      const http = createServer();
+      const server = new AddonServer({
+        port: 0,
+        localOnly: true,
+        securityCheck: true,
+        askInput: (title, description, config, id) =>
+          prompts.ask({ _tag: 'Input', title, description, config }).pipe(
+            Effect.map((answer) =>
+              answer._tag === 'Input' ? answer.values : {}
+            ),
+            whileAsking(id)
+          ),
+      }).extend(http);
+      server.on('notification', ({ id, type, message }) => {
+        Effect.runSync(
+          events.publish({ _tag: 'Notification', id, level: type, message })
+        );
+      });
+      const ready = (connection: AddonConnection) =>
+        readyAddon(
+          server,
+          database,
+          connection,
+          connection.addonInfo && overrides?.[connection.addonInfo.id]
+        );
+      if (folders.length) {
+        yield* Effect.acquireRelease(server.start(), () =>
+          server.stop().pipe(Effect.ignore)
+        );
+        const address = http.address();
+        if (!address || typeof address === 'string')
+          throw new Error('Missing addon server port');
+        yield* Effect.forEach(
+          folders,
+          ({ name }) =>
+            startAddon(join(root, name), name, server, address.port).pipe(
+              Effect.flatMap(ready),
+              Effect.catchAll((error) =>
+                logger.warn(`[addons] Skipped ${name}: ${formatError(error)}`)
+              )
+            ),
+          { concurrency: 'unbounded', discard: true }
+        );
+      }
+
+      const lookup = (id: string) =>
+        Effect.suspend(() => {
+          const connection = server.getClient(id);
+          if (!connection)
+            return Effect.fail(
+              new AddonError({ message: `Addon ${id} is not running` })
+            );
+          return ready(connection).pipe(Effect.as(connection));
+        });
+      return Context.make(
+        Addons,
+        addonAdapter(() => server, database)
+      ).pipe(
+        Context.add(AddonCalls, addonCalls(lookup)),
+        Context.add(LaunchHooks, {
+          run: (libraryInfo, launchType) =>
+            Effect.forEach(
+              server.getConnections(),
+              (connection) =>
+                Effect.gen(function* () {
+                  yield* ready(connection);
+                  const id = connection.addonInfo?.id;
+                  if (!id || !connection.eventsAvailable.includes('launch-app'))
+                    return;
+                  const reply = yield* connection.events
+                    .launchApp({ libraryInfo, launchType })
+                    .pipe(
+                      Effect.raceFirst(
+                        addonDeadline(
+                          id,
+                          '5 minutes',
+                          () => new Error(`${id} launch hook timed out`)
+                        )
+                      )
+                    );
+                  if (reply.statusError)
+                    return yield* Effect.fail(new Error(reply.statusError));
+                }),
+              { concurrency: 'unbounded', discard: true }
+            ).pipe(
+              Effect.mapError(
+                (error) =>
+                  new LibraryError({
+                    gameId: libraryInfo.appID,
+                    message: error.message,
+                  })
+              )
+            ),
+        })
+      );
+    })
+  );

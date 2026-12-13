@@ -10,18 +10,21 @@ import {
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
+  AddonsHandlers,
+  DownloadsHandlers,
   EventsHandlers,
-  EventsLive,
   findManifests,
+  Launcher,
   LaunchHandlers,
+  Library,
   LibraryHandlers,
   OGIServer,
+  PipelineHandlers,
   PromptsHandlers,
-  PromptsLive,
   type ServerSocket,
 } from '@ogi-sdk/core';
-import { Effect, Layer } from 'effect';
-import { nativeLibrary } from './library';
+import { Context, Effect, Layer } from 'effect';
+import { hostServices } from './runtime';
 
 type SocketData = { message?: (text: string) => void; close?: () => void };
 
@@ -53,10 +56,27 @@ const listen = (serve: (socket: ServerSocket) => void) =>
     },
   });
 
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+};
+
+const removeOwnedFile = (path: string, contents: string) =>
+  Effect.addFinalizer(() =>
+    Effect.try(() => {
+      if (readFileSync(path, 'utf8') === contents) rmSync(path);
+    }).pipe(Effect.ignore)
+  );
+
 const run = Effect.gen(function* () {
   const directory = resolve(
     process.env.OGI_DIRECTORY || join(homedir(), '.ogi', 'host')
   );
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
   const roots = process.argv.slice(2);
   if (!roots.length) {
     const games = join(directory, 'games');
@@ -75,55 +95,66 @@ const run = Effect.gen(function* () {
     );
 
   const token = randomBytes(32).toString('hex');
-  const services = Layer.mergeAll(
-    nativeLibrary(games),
-    EventsLive,
-    PromptsLive
-  );
+  const file = join(directory, 'client.json');
+  // Reserve the profile before touching storage or starting addons. Publish
+  // the endpoint only after all startup and recovery work has been scheduled.
+  const lock = join(directory, 'host.pid');
+  const pid = String(process.pid);
+  if (existsSync(lock)) {
+    const previous = Number(readFileSync(lock, 'utf8'));
+    if (Number.isSafeInteger(previous) && previous > 0 && !alive(previous))
+      rmSync(lock);
+  }
+  writeFileSync(lock, pid, { mode: 0o600, flag: 'wx' });
+  yield* removeOwnedFile(lock, pid);
+  if (existsSync(file)) {
+    const { hostPid } = JSON.parse(readFileSync(file, 'utf8')) as {
+      hostPid?: number;
+    };
+    if (
+      !hostPid ||
+      !Number.isSafeInteger(hostPid) ||
+      hostPid <= 0 ||
+      alive(hostPid)
+    )
+      throw new Error(
+        'This profile belongs to another host. Choose a separate OGI_DIRECTORY.'
+      );
+    rmSync(file);
+  }
+  const services = yield* Layer.build(hostServices(directory, games));
   const server = yield* OGIServer.make({
     token,
     implementations: [
+      AddonsHandlers,
+      DownloadsHandlers,
+      PipelineHandlers,
       LibraryHandlers,
       LaunchHandlers,
       EventsHandlers,
       PromptsHandlers,
     ],
-  }).pipe(Effect.provide(yield* Layer.build(services)));
+  }).pipe(Effect.provide(services));
   const listener = listen(server.serve);
   yield* Effect.addFinalizer(() => Effect.promise(() => listener.stop(true)));
 
   const url = `ws://127.0.0.1:${listener.port}/client`;
-  const file = join(directory, 'client.json');
   const credentials = JSON.stringify({ url, token, hostPid: process.pid });
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  // A forced kill skips cleanup. Only reclaim credentials from a dead Bun
-  // host, never a live host or a desktop profile.
-  if (existsSync(file)) {
-    const { hostPid } = JSON.parse(readFileSync(file, 'utf8')) as {
-      hostPid?: number;
-    };
-    if (hostPid && Number.isSafeInteger(hostPid) && hostPid > 0) {
-      try {
-        process.kill(hostPid, 0);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ESRCH') rmSync(file);
-      }
-    }
-  }
   writeFileSync(file, credentials, { mode: 0o600, flag: 'wx' });
-  yield* Effect.addFinalizer(() =>
-    Effect.try(() => {
-      if (readFileSync(file, 'utf8') === credentials) rmSync(file);
-    }).pipe(Effect.ignore)
-  );
+  yield* removeOwnedFile(file, credentials);
+  const count = (yield* Context.get(services, Library).list).length;
   console.log(
-    `OGI listening at ${url} · ${games.length} game${games.length === 1 ? '' : 's'} · OGI_DIRECTORY=${directory}`
+    `OGI listening at ${url} · ${count} game${count === 1 ? '' : 's'} · OGI_DIRECTORY=${directory}`
   );
   yield* Effect.async<void>((resume) => {
     const stop = () => resume(Effect.void);
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
   });
+  yield* Context.get(services, Launcher).idle.pipe(
+    Effect.timeout('5 seconds'),
+    Effect.ignore
+  );
 });
 
 await Effect.runPromise(Effect.scoped(run));

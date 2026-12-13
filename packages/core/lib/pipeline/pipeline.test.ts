@@ -528,6 +528,19 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test('a cancelled direct update keeps existing targets before staging', async () => {
+    const h = harness({ engine: 'hold' });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct, update: { version: '1.0' } })
+    );
+    await h.until(id, (d) => d.status === 'downloading');
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    expect(h.calls).toContain('cancel:engine-1');
+    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+  });
+
   test('cancelling a local-torrent update keeps the installed game', async () => {
     const h = harness({ engine: 'hold' });
     h.library.set(7, {

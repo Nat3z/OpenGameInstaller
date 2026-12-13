@@ -820,13 +820,13 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             if (engine) yield* engines.cancel(engine);
             // The latest record: the fiber may have staged since `record`.
             const latest = records.get(id) ?? record;
-            // Only what this transfer wrote. A local torrent's "file" is its
-            // whole folder, which for an update is also the installed game and
-            // its `old_files`; deleting it would leave nothing to restore.
-            // Past setup the game is installed (and in the library): a cancel
-            // then only stops the redistributables, it deletes nothing.
-            const installed = latest.step === 'redistributables';
-            const owned = installed
+            // While an update is pending its targets may still be the installed
+            // files. The engine owns its partials. After setup the game itself
+            // is installed and cancellation only stops redistributables.
+            const preserveFiles =
+              latest.step === 'redistributables' ||
+              (latest.update && latest.step === 'download' && !latest.staged);
+            const owned = preserveFiles
               ? []
               : [
                   ...latest.files.map((file) => file.path),

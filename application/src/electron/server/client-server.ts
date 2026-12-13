@@ -36,7 +36,6 @@ import {
   GameRunnerFromLibrary,
   LaunchHooksFromAddonServer,
 } from '@/electron/server/launch-adapters.js';
-import { DebridFromSettings } from '@/electron/server/pipeline/debrid.js';
 import { EnginesFromHandlers } from '@/electron/server/pipeline/engines.js';
 import {
   AddonCallsFromAddonServer,
@@ -46,7 +45,13 @@ import {
   SleepLockFromPowerSave,
 } from '@/electron/server/pipeline/host.js';
 import { SetupFilesFromHandlers } from '@/electron/server/pipeline/setup-files.js';
-import { Downloads, Events, Library } from '@/electron/services/index.js';
+import {
+  Downloads,
+  Events,
+  Library,
+  Settings,
+} from '@/electron/services/index.js';
+import { debridFromSettings } from '@/lib/debrid.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
@@ -149,7 +154,9 @@ export const startClientServer = (
               Layer.succeed(Downloads, yield* Downloads),
               Layer.succeed(Events, yield* Events),
               EnginesFromHandlers,
-              DebridFromSettings,
+              debridFromSettings(dataDirectory).pipe(
+                Layer.provide(Layer.succeed(Settings, yield* Settings))
+              ),
               PipelineConfigFromSettings,
               SetupFilesFromHandlers,
               local ? AddonCallsFromAddonServer : AddonCallsFromDevServer,

@@ -1,3 +1,4 @@
+import type { ReadStream } from 'node:fs';
 import * as fs from 'node:fs';
 import * as fsAsync from 'node:fs/promises';
 import { join } from 'node:path';
@@ -6,12 +7,10 @@ import { DebridError, formatError } from '@ogi-sdk/errors';
 import AllDebrid from 'all-debrid-js';
 import axios from 'axios';
 import { type Duration, Effect, Layer } from 'effect';
-import type { ReadStream } from 'original-fs';
 import RealDebrid from 'real-debrid-js';
-import { getTorrentInfoHash } from '@/electron/lib/torrent-hash.js';
-import { __dirname as dataDirectory } from '@/electron/manager/manager.paths.js';
-import { runElectronEffect } from '@/electron/runtime.js';
-import { Settings } from '@/electron/services/index.js';
+import { Settings } from './settings-service.js';
+import type { Settings as SettingsRow, TorrentClient } from './state.js';
+import { getTorrentInfoHash } from './torrent-hash.js';
 
 // Each service: add the torrent, wait until it is cached, return links.
 // Ported from the renderer's `lib/downloads/services/*`, minus the UI.
@@ -22,10 +21,6 @@ const debridError =
       message: `${message}: ${formatError(cause)}`,
       service,
     });
-
-const settings = Effect.promise(() =>
-  runElectronEffect(Effect.flatMap(Settings, (s) => s.get))
-);
 
 /** Polls `ready` every `interval` until true, up to `attempts` times. */
 const waitUntil = (
@@ -60,6 +55,7 @@ const fetchTorrent = (service: DebridService, link: string) =>
 
 /** Real-Debrid and AllDebrid upload a file stream, so stage it on disk. */
 const withTorrentFile = <A>(
+  dataDirectory: string,
   service: DebridService,
   link: string,
   use: (stream: ReadStream) => Effect.Effect<A, DebridError>
@@ -79,7 +75,7 @@ const withTorrentFile = <A>(
     ),
     (path) =>
       Effect.acquireUseRelease(
-        Effect.sync(() => fs.createReadStream(path) as ReadStream),
+        Effect.sync(() => fs.createReadStream(path)),
         use,
         (stream) => Effect.sync(() => stream.destroy())
       ),
@@ -88,9 +84,13 @@ const withTorrentFile = <A>(
 
 // ---- Real-Debrid ----------------------------------------------------------
 
-const realDebrid = (kind: 'torrent' | 'magnet', link: string) =>
+const realDebrid = (
+  dataDirectory: string,
+  { debridApiKey }: SettingsRow,
+  kind: 'torrent' | 'magnet',
+  link: string
+) =>
   Effect.gen(function* () {
-    const { debridApiKey } = yield* settings;
     if (!debridApiKey)
       return yield* new DebridError({
         message: 'Please set your Real-Debrid API key in the settings.',
@@ -106,7 +106,7 @@ const realDebrid = (kind: 'torrent' | 'magnet', link: string) =>
         ? yield* client
             .addMagnet(link, host)
             .pipe(Effect.mapError(fail('Failed to add magnet')))
-        : yield* withTorrentFile('realdebrid', link, (stream) =>
+        : yield* withTorrentFile(dataDirectory, 'realdebrid', link, (stream) =>
             client
               .addTorrent(stream, host)
               .pipe(Effect.mapError(fail('Failed to add torrent')))
@@ -134,9 +134,13 @@ const realDebrid = (kind: 'torrent' | 'magnet', link: string) =>
 
 // ---- AllDebrid --------------------------------------------------------------
 
-const allDebrid = (kind: 'torrent' | 'magnet', link: string) =>
+const allDebrid = (
+  dataDirectory: string,
+  { alldebridApiKey }: SettingsRow,
+  kind: 'torrent' | 'magnet',
+  link: string
+) =>
   Effect.gen(function* () {
-    const { alldebridApiKey } = yield* settings;
     if (!alldebridApiKey)
       return yield* new DebridError({
         message: 'Please set your AllDebrid API key in the settings.',
@@ -149,7 +153,7 @@ const allDebrid = (kind: 'torrent' | 'magnet', link: string) =>
         ? yield* client
             .addMagnet(link)
             .pipe(Effect.mapError(fail('Failed to add magnet')))
-        : yield* withTorrentFile('alldebrid', link, (stream) =>
+        : yield* withTorrentFile(dataDirectory, 'alldebrid', link, (stream) =>
             client
               .addTorrent(stream)
               .pipe(Effect.mapError(fail('Failed to add torrent')))
@@ -182,9 +186,12 @@ const allDebrid = (kind: 'torrent' | 'magnet', link: string) =>
 
 const TORBOX = 'https://api.torbox.app/v1/api';
 
-const torbox = (kind: 'torrent' | 'magnet', link: string) =>
+const torbox = (
+  { torboxApiKey }: SettingsRow,
+  kind: 'torrent' | 'magnet',
+  link: string
+) =>
   Effect.gen(function* () {
-    const { torboxApiKey } = yield* settings;
     if (!torboxApiKey)
       return yield* new DebridError({
         message: 'Please set your TorBox API key in the settings.',
@@ -291,9 +298,12 @@ const torbox = (kind: 'torrent' | 'magnet', link: string) =>
 
 const PREMIUMIZE = 'https://www.premiumize.me/api';
 
-const premiumize = (kind: 'torrent' | 'magnet', link: string) =>
+const premiumize = (
+  { premiumizeApiKey }: SettingsRow,
+  kind: 'torrent' | 'magnet',
+  link: string
+) =>
   Effect.gen(function* () {
-    const { premiumizeApiKey } = yield* settings;
     if (!premiumizeApiKey)
       return yield* new DebridError({
         message: 'Please set your Premiumize API key in the settings.',
@@ -386,14 +396,42 @@ const premiumize = (kind: 'torrent' | 'magnet', link: string) =>
     } satisfies Debrided;
   });
 
-/** Core's debrid adapter: the four services, keys read from settings. */
-export const DebridFromSettings = Layer.succeed(Debrid, {
-  resolve: (service, kind, link) =>
-    service === 'realdebrid'
-      ? realDebrid(kind, link)
-      : service === 'alldebrid'
-        ? allDebrid(kind, link)
-        : service === 'torbox'
-          ? torbox(kind, link)
-          : premiumize(kind, link),
-});
+export const torrentMode = (
+  client: TorrentClient
+): DebridService | 'disable' | 'local' => {
+  switch (client) {
+    case 'real-debrid':
+      return 'realdebrid';
+    case 'all-debrid':
+      return 'alldebrid';
+    case 'webtorrent':
+    case 'qbittorrent':
+      return 'local';
+    default:
+      return client;
+  }
+};
+
+/** Read current credentials for each request, including after a settings change. */
+export const debridFromSettings = (directory: string) =>
+  Layer.effect(
+    Debrid,
+    Effect.map(Settings, (settings) => ({
+      resolve: (service, kind, link) =>
+        settings.get.pipe(
+          Effect.mapError(debridError(service, 'Failed to load settings')),
+          Effect.flatMap((keys): Effect.Effect<Debrided, DebridError> => {
+            switch (service) {
+              case 'realdebrid':
+                return realDebrid(directory, keys, kind, link);
+              case 'alldebrid':
+                return allDebrid(directory, keys, kind, link);
+              case 'torbox':
+                return torbox(keys, kind, link);
+              case 'premiumize':
+                return premiumize(keys, kind, link);
+            }
+          })
+        ),
+    }))
+  );

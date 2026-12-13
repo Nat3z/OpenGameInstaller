@@ -3,7 +3,6 @@ import { formatError, HttpError, TorrentError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import axios from 'axios';
 import { Deferred, Effect, Fiber } from 'effect';
-import { getTorrentInfoHash } from '@/electron/lib/torrent-hash.js';
 import { sendNotification } from '@/electron/main.js';
 import { DOWNLOAD_QUEUE } from '@/electron/manager/manager.queue.js';
 import { torrent as wtConnect } from '@/electron/manager/manager.webtorrent.js';
@@ -26,6 +25,7 @@ import {
   waitForDownloadHandshake,
 } from '@/lib/download-handshake.js';
 import { ElectronRpc } from '@/lib/electron-rpc.js';
+import { getTorrentInfoHash } from '@/lib/torrent-hash.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 

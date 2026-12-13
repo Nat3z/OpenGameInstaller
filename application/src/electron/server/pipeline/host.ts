@@ -26,6 +26,7 @@ import { getAddonServer } from '@/electron/server/addon-server.js';
 import { configureConnection } from '@/electron/server/addons-adapter.js';
 import { Database, Settings } from '@/electron/services/index.js';
 import { addonCalls } from '@/lib/addon-adapter.js';
+import { torrentMode } from '@/lib/debrid.js';
 import {
   type DownloadStatusAndInfo,
   type FailedSetup,
@@ -302,17 +303,7 @@ export const PipelineConfigFromSettings = Layer.succeed(PipelineConfig, {
   ).pipe(
     Effect.map((settings) => ({
       downloadRoot: downloadRootOf(settings.fileDownloadLocation),
-      torrents:
-        settings.torrentClient === 'disable'
-          ? ('disable' as const)
-          : settings.torrentClient === 'real-debrid'
-            ? ('realdebrid' as const)
-            : settings.torrentClient === 'all-debrid'
-              ? ('alldebrid' as const)
-              : settings.torrentClient === 'torbox' ||
-                  settings.torrentClient === 'premiumize'
-                ? settings.torrentClient
-                : ('local' as const),
+      torrents: torrentMode(settings.torrentClient),
     })),
     Effect.orElseSucceed(() => ({
       downloadRoot: downloadRootOf(undefined),

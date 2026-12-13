@@ -3,7 +3,7 @@
 The OpenGameInstaller engine. Core serves `@ogi-sdk/protocol` to any client
 and, over a series of passes, takes over everything that installs and runs
 games: the library, download queue, setup pipeline, launch hooks, Steam and
-umu. A **host** (today the Electron app) supplies the few adapters that depend
+umu. A **host** (Electron or Bun) supplies the few adapters that depend
 on where OGI runs, then mounts core on a socket.
 
 ```
@@ -25,7 +25,7 @@ one implementation:
 
 | Adapter (Context tag)    | Why it's swappable                         | Status            |
 | ------------------------ | ------------------------------------------ | ----------------- |
-| `LibraryStore`           | better-sqlite3 (Electron) vs bun:sqlite    | done              |
+| `LibraryStore`           | desktop SQLite or manifests (Bun)    | done              |
 | `DownloadSource`         | direct, torrent, RD, AD, Torbox, Premiumize | todo (downloads)  |
 | `TorrentClient`          | webtorrent vs qBittorrent                   | todo (downloads)  |
 | `SleepLock`              | powerSaveBlocker vs systemd-inhibit         | todo (downloads)  |
@@ -235,11 +235,12 @@ that server goes to core `Prompts` too, so any client can answer.
 Launch (`PlayPage`, `GameManager`) and the IPC bridges for events and prompts
 still exist; launch can move to `library.launch` the same way downloads moved.
 
-### Later: a bun host
+### Standalone Bun host
 
-A host without Electron needs a `bun:sqlite` `LibraryStore` and replacements for
-the few Electron APIs still used in startup (`app.getAppPath`, dialogs). Core
-itself is already runtime-agnostic.
+`application/src/bun` provides a read-only manifest store and a native
+game runner. It uses the same core library, launcher and WebSocket protocol
+as Electron. See the [host guide](../../docs/client-protocol.md) for supported
+operations and the [terminal example](../../examples/frontend) to try it.
 
 ## Migration map
 

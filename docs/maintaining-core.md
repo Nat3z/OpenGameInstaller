@@ -10,15 +10,21 @@ How to change the protocol and core without breaking the boundary. Read
 | what a client can call or watch           | `packages/protocol/lib/groups/<group>.ts`        |
 | how core answers it                       | `packages/core/lib/<area>/` (service + handlers) |
 | something only the Electron app can do    | an adapter in `application/src/electron/server/` |
-| what the desktop window shows             | the Svelte renderer  |
+| portable client behavior and subscriptions | `packages/client-kit/lib/`                       |
+| native launch and manifest indexing       | `application/src/bun/`                            |
+| what the desktop window shows             | the Svelte renderer                              |
 
 Rule of thumb: **if any OGI host would do it the same way, it's core.** If it
 depends on Electron, a window, or the app's own storage, it's an adapter.
 
 ## Developing a second frontend
 
-Run the host once and restart your UI independently. When using `ogi dev`,
-point the separate Bun process at the same profile with
+Run the host once and restart your UI independently. The
+[terminal example](../examples/frontend/README.md) runs against either host.
+Choose the Bun host for a manifest library and native launches or the desktop
+host for installs, addons, UMU and saved configuration.
+
+When using `ogi dev`, point the separate Bun process at the same profile with
 `OGI_DIRECTORY="$HOME/.ogi/dev" bun run frontend.ts`. The CLI sets that
 variable for its child process only. An explicit profile stays selected
 even while its host is offline.
@@ -26,14 +32,13 @@ even while its host is offline.
 For a Bun or Node UI, create one client at startup. Each view owns its watch.
 
 ```ts
-import { latest, libraryReducer } from '@ogi-sdk/client-kit';
 import { connectLocal } from '@ogi-sdk/client-kit/local';
 
 const ogi = connectLocal();
 
 function mountLibrary(): () => void {
-  return ogi.library.watch(
-    latest(libraryReducer, (games) => console.table(games.map((g) => g.name))),
+  return ogi.library.subscribe(
+    (games) => console.table(games.map((g) => g.name)),
     (error) => console.error(error.tag, error.message)
   );
 }
@@ -49,16 +54,18 @@ Keep the token out of public assets and URLs.
 
 ### Maintaining a view
 
-- A watch starts with a snapshot. Skip the separate list request. Use a fresh
-  `latest` callback per subscription so each view has its own state.
+- Use `ogi.library.subscribe` and `ogi.downloads.subscribe` for lists. Each
+  starts with a full snapshot, including after reconnect. Skip the separate
+  list request. Return the stop function from Svelte's `onMount`.
 - Keep sorting, filters and display labels in the view. Put shared list changes
-  in `packages/client-kit/lib/lists.ts`. The library reducer ignores launch and
-  exit events. Use raw events for session indicators.
+  in `packages/client-kit/lib/lists.ts`. A launch moves the game to the
+  front. Use `ogi.library.watch` for individual launch and exit events.
 - Commands issued offline wait for connection. If a launch loses its reply,
   check the session before offering a retry. The command may have succeeded.
-- A live client retries connection failures indefinitely. Give users a waiting
-  state and a way to cancel. The watch error callback reports terminal stream
-  errors. The live client's `disconnected` promise settles only on shutdown.
+- Use `ogi.connection.subscribe` for the immediate state and transitions
+  through `connecting`, `connected`, `reconnecting` and `closed`. A live client
+  retries indefinitely. Disable stale actions when disconnected. The watch
+  error callback reports terminal stream errors. The live client's `disconnected` promise settles only on shutdown.
 - Check a change with two views open. Close one, restart the host, then change
   the library. The remaining view should recover from a new snapshot and
   receive each update once. Run `bun test packages/client-kit/lib/reconnect.test.ts`

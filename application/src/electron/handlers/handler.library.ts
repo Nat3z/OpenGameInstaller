@@ -1360,11 +1360,6 @@ export function registerLibraryHandlers() {
     )
   );
 
-  const getAllApps = ipcProcedure(
-    ElectronRpc.app.getAllApps,
-    ipcServiceBoundary(() => Effect.flatMap(Library, (library) => library.list))
-  );
-
   // Async checks so a slow or unmounted drive never blocks the renderer.
   const getMissingApps = ipcProcedure(
     ElectronRpc.app.getMissingApps,
@@ -1512,13 +1507,6 @@ export function registerLibraryHandlers() {
     )
   );
 
-  const getLibraryInfo = ipcProcedure(
-    ElectronRpc.app.getLibraryInfo,
-    ipcServiceBoundary((_, appID: number) =>
-      Effect.flatMap(Library, (library) => library.get(appID))
-    )
-  );
-
   const configureGame = ipcProcedure(
     ElectronRpc.app.configureGame,
     ipcServiceBoundary(
@@ -1581,12 +1569,10 @@ export function registerLibraryHandlers() {
     getRemovalTasks,
     clearRemovalTasks,
     insertAppProcedure,
-    getAllApps,
     getMissingApps,
     findGamesOnDisk,
     importGamesFromDisk,
     updateAppVersionProcedure,
-    getLibraryInfo,
     configureGame
   );
 }

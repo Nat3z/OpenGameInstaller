@@ -11,6 +11,5 @@ export const LibraryHandlers: Implementation<Library> = implement<
   list: () => Effect.flatMap(Library, (library) => library.list),
   get: ({ appID }) => Effect.flatMap(Library, (library) => library.get(appID)),
   watch: () => Effect.flatMap(Library, (library) => library.watch),
-  // launch / uninstall: not implemented until the launch pass, so they
-  // answer MethodNotFound.
+  // Hosts that support launching also register LaunchHandlers.
 });

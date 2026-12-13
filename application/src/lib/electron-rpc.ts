@@ -255,7 +255,6 @@ export const ElectronRpc = {
         'setup-prefix-required'
       )
     ),
-    getAllApps: rpc('app.getAllApps', [], opaque<LibraryInfo[]>()),
     getMissingApps: rpc('app.getMissingApps', [], opaque<LibraryInfo[]>()),
     // Scans download locations and installed games' parent folders, plus
     // `folder` when given, for game manifests that aren't in the library.
@@ -287,11 +286,6 @@ export const ElectronRpc = {
         ),
       ],
       Schema.Literal('success', 'app-not-found')
-    ),
-    getLibraryInfo: rpc(
-      'app.getLibraryInfo',
-      [Schema.Number],
-      Schema.NullOr(opaque<LibraryInfo>())
     ),
     /** Saves the user-editable launch settings of an owned game. */
     configureGame: rpc(

@@ -1,4 +1,3 @@
-import { downloadsReducer, latest } from '@ogi-sdk/client-kit';
 import type {
   Download,
   FailedSetup as WireFailedSetup,
@@ -93,36 +92,33 @@ export const syncDownloads = (): void => {
   started = true;
   let previous = new Map<string, Download>();
 
-  ogi.downloads.watch(
-    latest(downloadsReducer, (downloads) => {
-      // An installed update is no longer available.
-      for (const download of downloads)
-        if (
-          download.isUpdate &&
-          download.status === 'completed' &&
-          download.appID !== undefined &&
-          previous.get(download.id)?.status !== 'completed'
-        )
-          updatesManager.removeAppUpdate(download.appID);
-      previous = new Map(downloads.map((download) => [download.id, download]));
+  ogi.downloads.subscribe((downloads) => {
+    // An installed update is no longer available.
+    for (const download of downloads)
+      if (
+        download.isUpdate &&
+        download.status === 'completed' &&
+        download.appID !== undefined &&
+        previous.get(download.id)?.status !== 'completed'
+      )
+        updatesManager.removeAppUpdate(download.appID);
+    previous = new Map(downloads.map((download) => [download.id, download]));
 
-      const cards = downloads.map(toCard);
-      currentDownloads.set(cards);
-      // A card in setup shows its log panel.
-      setupLogs.update((logs) => {
-        const next = { ...logs };
-        for (const card of cards)
-          next[card.id] = {
-            downloadId: card.id,
-            logs: next[card.id]?.logs ?? [],
-            progress: card.progress * 100,
-            isActive: card.status === 'completed',
-          };
-        return next;
-      });
-    }),
-    report('Downloads stopped updating')
-  );
+    const cards = downloads.map(toCard);
+    currentDownloads.set(cards);
+    // A card in setup shows its log panel.
+    setupLogs.update((logs) => {
+      const next = { ...logs };
+      for (const card of cards)
+        next[card.id] = {
+          downloadId: card.id,
+          logs: next[card.id]?.logs ?? [],
+          progress: card.progress * 100,
+          isActive: card.status === 'completed',
+        };
+      return next;
+    });
+  }, report('Downloads stopped updating'));
 
   ogi.downloads.failedSetups(
     (event) => failedSetups.set(event.value.map(toFailed) as never),

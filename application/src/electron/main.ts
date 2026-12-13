@@ -325,40 +325,24 @@ async function ensureAddonServerRunning() {
   }
 }
 
-/** The window works without the protocol, so its failure must not stop startup. */
-async function startClientProtocol(
-  mode: Parameters<typeof startClientServer>[0]
-): Promise<boolean> {
+/** Both the renderer and external clients read library and downloads here. */
+async function serveClientProtocol(): Promise<boolean> {
   try {
-    await startClientServer(mode);
+    if (isAddonServerListening) await startClientServer('addon-server');
+    else if (hookArgs?.noAddonServer) await startClientServer('standalone');
+    else throw new Error(`The addon server could not listen on port ${port}`);
     return true;
   } catch (error) {
     logger.sync.error('[client] Could not start the client protocol', error);
-    // Headless has no window to fall back on: without the protocol it's
-    // useless. Quit through the normal path so addons are stopped too.
-    if (isHeadless()) {
-      process.exitCode = 1;
-      app.quit();
-      return false;
+    if (!isHeadless()) {
+      sendNotification({
+        message: `Library and downloads unavailable. ${formatError(error)}. Restart OGI to reconnect.`,
+        id: 'client-startup-failed',
+        type: 'error',
+      });
     }
-    sendNotification({
-      message: 'Other OpenGameInstaller clients cannot connect this session.',
-      id: Math.random().toString(36).substring(7),
-      type: 'warning',
-    });
     return false;
   }
-}
-
-/**
- * Under `ogi dev` the CLI owns the addon server; core serves on its own port.
- * False when no endpoint came up (the addon server didn't start, say).
- */
-async function serveClientProtocol(): Promise<boolean> {
-  if (isAddonServerListening) return startClientProtocol('addon-server');
-  if (hookArgs?.noAddonServer) return startClientProtocol('standalone');
-  logger.sync.error('[client] No addon server to serve the protocol on');
-  return false;
 }
 
 /** `serveClients: false` leaves `/client` for the caller to start later. */

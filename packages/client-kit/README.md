@@ -22,17 +22,18 @@ bun add @ogi-sdk/client-kit
 ### Quick start (Bun / Node)
 
 ```ts
-import { latest, libraryReducer } from '@ogi-sdk/client-kit';
 import { connectLocal } from '@ogi-sdk/client-kit/local';
 
 const ogi = connectLocal(); // finds client.json; reconnects on its own
 
-ogi.library.watch(
-  latest(libraryReducer, (games) => console.log(games.map((g) => g.name))),
-  (error) => console.error('library watch failed:', error.tag)
+const stopStatus = ogi.connection.subscribe((status) => console.log(status));
+const stopLibrary = ogi.library.subscribe(
+  (games) => console.table(games.map((game) => game.name)),
+  (error) => console.error(error.tag)
 );
 
-await ogi.library.launch({ appID: 7 });
+// When the view closes, call stopLibrary() and stopStatus().
+// At application shutdown, await ogi.close().
 ```
 
 `connectLocal` reads `client.json` (URL plus a per-launch token) from
@@ -60,16 +61,25 @@ With `live`:
 
 ### Watching lists
 
-Every watch yields a `Snapshot` first, then updates. For the library and the
-download list, `latest(reducer, onList)` keeps the current list for you, so a
-resubscribe just replaces it:
+`library.subscribe` and `downloads.subscribe` send a complete, readonly list on
+the initial snapshot, on changes and after a reconnect. The library keeps the
+most recently launched game first. Each subscription returns a stop function.
 
 ```ts
-ogi.downloads.watch(latest(downloadsReducer, (downloads) => render(downloads)));
+const stop = ogi.downloads.subscribe(renderDownloads, showError);
 ```
 
-`libraryReducer` / `downloadsReducer` are plain `(list, event) => list`
-functions, if you'd rather fold the events yourself (or with `Stream.scan`).
+Use `.watch(onEvent, onError?)` for raw snapshots and changes, including
+individual launch and exit events. The reducers behind `.subscribe` are
+exported as `libraryReducer` and `downloadsReducer` for custom folds.
+
+### Connection status
+
+`ogi.connection.subscribe(onStatus)` immediately reports the current
+`ConnectionStatus`. A live client stays `connecting` until its first handshake.
+It reports `connected` on each successful handshake and `reconnecting` after
+each drop. `closed` is final, including a dropped one-shot client.
+`ogi.disconnected` settles only on that final transition.
 
 ### Effect API
 
@@ -95,12 +105,6 @@ Every failure is a `ProtocolError` with a `tag`: the server's error name
 `InvalidParams`, `Disconnected`). All groups are on the client, but a server
 only implements some of them; check `ogi.serverGroups`, or expect
 `MethodNotFound`.
-
-## What to build next
-
-1. **Svelte adapter.** A `readable` per list on top of `latest`.
-2. **Electron transport (optional).** If the renderer should skip the socket,
-   add an IPC transport behind the same `EffectClient` shape.
 
 ## Addon Connection (existing)
 

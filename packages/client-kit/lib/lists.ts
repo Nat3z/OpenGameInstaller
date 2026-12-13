@@ -28,7 +28,7 @@ const upsert = <A>(
   return at === -1 ? [...list, item] : list.with(at, item);
 };
 
-/** `library.watch` → the library. Launch/exit updates leave it as is. */
+/** `library.watch` → the library. Most recently launched first. */
 export const libraryReducer: ListReducer<LibraryWatch, LibraryEntry> = (
   list,
   event
@@ -40,7 +40,11 @@ export const libraryReducer: ListReducer<LibraryWatch, LibraryEntry> = (
       return upsert(list, change.entry, (g) => g.appID === change.entry.appID);
     case 'Removed':
       return list.filter((g) => g.appID !== change.appID);
-    default:
+    case 'Launched': {
+      const index = list.findIndex((game) => game.appID === change.appID);
+      return index <= 0 ? list : [list[index]!, ...list.toSpliced(index, 1)];
+    }
+    case 'Exited':
       return list;
   }
 };

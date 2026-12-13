@@ -15,6 +15,7 @@ import {
   EffectOGIClient,
   type OGIClientOptions,
 } from './ogi-client';
+import { ConnectionState } from './status';
 
 const logger = createLogger(LOGGER_PREFIXES.clientKit);
 
@@ -47,8 +48,10 @@ export const reconnect = (
     /** The live connection, or the one being made. */
     let slot = yield* Deferred.make<EffectOGIClient, ProtocolError>();
     let current: EffectOGIClient | undefined;
+    let lastWarning: string | undefined;
     /** Set once the scope closes; every wait fails from then on. */
     let done: string | undefined;
+    const connection = new ConnectionState('connecting');
     const ended = Promise.withResolvers<string>();
 
     const disconnected = (message: string) =>
@@ -79,16 +82,21 @@ export const reconnect = (
           if (done !== undefined) return;
           slot = replacement;
           current = undefined;
+          connection.set('reconnecting');
         });
         current = client;
+        lastWarning = undefined;
+        connection.set('connected');
         yield* Deferred.succeed(slot, client);
         const reason = yield* Effect.promise(() => client.disconnected);
         return yield* Effect.fail(disconnected(reason));
       })
     ).pipe(
-      Effect.tapError((error) =>
-        logger.warn('[ogi-client] reconnecting:', error.message)
-      )
+      Effect.tapError(({ message }) => {
+        if (message === lastWarning) return Effect.void;
+        lastWarning = message;
+        return logger.warn('[ogi-client] reconnecting:', message);
+      })
     );
 
     yield* session.pipe(
@@ -96,6 +104,8 @@ export const reconnect = (
       Effect.ensuring(
         Effect.suspend(() => {
           done ??= 'Client closed';
+          current = undefined;
+          connection.set('closed');
           ended.resolve(done);
           return Deferred.fail(slot, disconnected(done));
         })
@@ -152,6 +162,7 @@ export const reconnect = (
       get serverGroups(): ReadonlyArray<string> {
         return current?.serverGroups ?? [];
       },
+      connection,
       disconnected: ended.promise,
     };
   });

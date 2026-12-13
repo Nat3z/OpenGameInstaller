@@ -2,9 +2,9 @@ import { afterEach, expect, test } from 'bun:test';
 import type { LibraryEntry, ProtocolError } from '@ogi-sdk/protocol';
 import { Effect } from 'effect';
 import { OGIClient } from './client';
-import { latest, libraryReducer } from './lists';
+import type { ConnectionStatus } from './status';
 
-// A minimal protocol server: `library` only, a token that rotates on every
+// A minimal protocol server with a token that rotates on every
 // restart (like the app's `client.json`), and a `launch` that never answers.
 
 const game = (appID: number): LibraryEntry => ({
@@ -54,6 +54,19 @@ const start = (): void => {
         if (msg.method === 'library.list')
           return send({ _tag: 'result', id: msg.id, result: fake.games });
         if (msg.method === 'library.launch') return void fake.launches++;
+        if (msg.method === 'downloads.watch') {
+          const id = msg.id;
+          const download = {
+            id: '1',
+            status: 'queued',
+            progress: 0,
+            size: 0,
+            speed: 0,
+          };
+          send({ _tag: 'snapshot', id, snapshot: [] });
+          send({ _tag: 'update', id, update: { _tag: 'Upsert', download } });
+          send({ _tag: 'update', id, update: { _tag: 'Removed', id: '1' } });
+        }
         if (msg.method === 'library.watch') {
           send({ _tag: 'snapshot', id: msg.id, snapshot: fake.games });
           fake.onSubscribe(ws, msg.id);
@@ -116,8 +129,8 @@ test('calls wait for the first connection', async () => {
 test('a watch resubscribes after a restart and starts from the new snapshot', async () => {
   const ogi = live();
   const lists = collect<ReadonlyArray<number>>();
-  const stop = ogi.library.watch(
-    latest(libraryReducer, (games) => lists.push(games.map((g) => g.appID)))
+  const stop = ogi.library.subscribe((games) =>
+    lists.push(games.map((g) => g.appID))
   );
   await lists.nth(1);
   fake.games = [game(2), game(3)];
@@ -125,6 +138,66 @@ test('a watch resubscribes after a restart and starts from the new snapshot', as
   await lists.nth(2);
   expect(lists.values).toEqual([[1], [2, 3]]);
   stop();
+});
+
+test('connection status follows drops and reports the current state to late subscribers', async () => {
+  const ogi = live();
+  const status = collect<ConnectionStatus>();
+  ogi.connection.subscribe(status.push);
+  expect(status.values).toEqual(['connecting']);
+  await status.nth(2);
+  const late = collect<ConnectionStatus>();
+  const stop = ogi.connection.subscribe(late.push);
+  expect(late.values).toEqual(['connected']);
+  stop();
+  restart();
+  await status.nth(4);
+  await ogi.close();
+  expect(status.values).toEqual([
+    'connecting',
+    'connected',
+    'reconnecting',
+    'connected',
+    'closed',
+  ]);
+  expect(late.values).toEqual(['connected']);
+  expect(ogi.serverGroups).toEqual([]);
+});
+
+test('a library subscription mirrors launch recency without duplicate updates', async () => {
+  fake.games = [game(1), game(2)];
+  fake.onSubscribe = (ws, id) => {
+    for (const appID of [2, 2, 1]) {
+      ws.send(
+        JSON.stringify({
+          _tag: 'update',
+          id,
+          update: { _tag: 'Launched', appID },
+        })
+      );
+    }
+  };
+  const lists = collect<ReadonlyArray<number>>();
+  const stop = live().library.subscribe((games) =>
+    lists.push(games.map((g) => g.appID))
+  );
+  await lists.nth(3);
+  stop();
+  expect(lists.values).toEqual([
+    [1, 2],
+    [2, 1],
+    [1, 2],
+  ]);
+});
+
+test('downloads subscribe sends the initial empty list, additions and removals', async () => {
+  const lists = collect<ReadonlyArray<string>>();
+  const stop = live().downloads.subscribe((downloads) =>
+    lists.push(downloads.map((d) => d.id))
+  );
+  await lists.nth(3);
+  stop();
+  expect(lists.values).toEqual([[], ['1'], []]);
 });
 
 test('a call cut off by a drop fails and is never re-sent', async () => {
@@ -154,7 +227,7 @@ test('a stream the server fails reaches onError instead of resubscribing', async
   const ogi = live();
   const errors = collect<string>();
   let snapshots = 0;
-  ogi.library.watch(
+  ogi.library.subscribe(
     () => void snapshots++,
     (error) => errors.push(error.tag)
   );

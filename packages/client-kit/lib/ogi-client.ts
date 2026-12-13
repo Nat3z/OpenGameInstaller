@@ -29,6 +29,7 @@ import {
   Scope,
   Stream,
 } from 'effect';
+import { type ConnectionObserver, ConnectionState } from './status';
 
 const logger = createLogger(LOGGER_PREFIXES.clientKit);
 
@@ -63,6 +64,7 @@ export type EffectGroups = {
  * that survives drops) provide.
  */
 export interface EffectClient extends EffectGroups {
+  readonly connection: ConnectionObserver;
   /** Groups the server said it implements in `welcome`. */
   readonly serverGroups: ReadonlyArray<string>;
   /** Settles with the reason once this client is done for good. */
@@ -110,6 +112,8 @@ export class EffectOGIClient implements EffectClient {
   readonly events: GroupClient<Groups['events']>;
   readonly addons: GroupClient<Groups['addons']>;
 
+  private readonly state = new ConnectionState('connected');
+  readonly connection: ConnectionObserver = this.state;
   private nextId = 0;
   /** Why the socket closed; set once, then every send fails. */
   private closed: string | undefined;
@@ -346,6 +350,7 @@ export class EffectOGIClient implements EffectClient {
   private failAll(reason: string): void {
     this.closed ??= reason;
     this.hungUp.resolve(this.closed);
+    this.state.set('closed');
     const error = new ProtocolError({
       tag: ProtocolErrorTags.Disconnected,
       message: reason,

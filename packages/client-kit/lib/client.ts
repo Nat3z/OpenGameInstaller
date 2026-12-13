@@ -1,13 +1,16 @@
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import {
   type CallDef,
+  type Download,
   type Group,
   Groups,
+  type LibraryEntry,
   type ProtocolError,
   type Result,
   type StreamDef,
 } from '@ogi-sdk/protocol';
 import { Cause, Effect, Exit, Fiber, Option, Scope, Stream } from 'effect';
+import { downloadsReducer, latest, libraryReducer } from './lists';
 import {
   type EffectClient,
   EffectOGIClient,
@@ -34,6 +37,14 @@ export type PromiseGroupClient<G extends Group> = {
       : never;
 };
 
+type Collection<A> = {
+  /** The full list on subscription, after each change and after reconnect. */
+  readonly subscribe: (
+    onList: (items: ReadonlyArray<A>) => void,
+    onError?: (error: ProtocolError) => void
+  ) => () => void;
+};
+
 type AnyMethod = (...args: unknown[]) => unknown;
 
 /**
@@ -46,11 +57,17 @@ type AnyMethod = (...args: unknown[]) => unknown;
  *   const stop = ogi.library.watch((event) => render(event));
  */
 export class OGIClient {
-  readonly library: PromiseGroupClient<Groups['library']>;
-  readonly downloads: PromiseGroupClient<Groups['downloads']>;
+  readonly library: PromiseGroupClient<Groups['library']> &
+    Collection<LibraryEntry>;
+  readonly downloads: PromiseGroupClient<Groups['downloads']> &
+    Collection<Download>;
   readonly prompts: PromiseGroupClient<Groups['prompts']>;
   readonly events: PromiseGroupClient<Groups['events']>;
   readonly addons: PromiseGroupClient<Groups['addons']>;
+
+  get connection(): EffectClient['connection'] {
+    return this.effect.connection;
+  }
 
   /** Settles with the reason once the client is done for good. */
   get disconnected(): Promise<string> {
@@ -66,8 +83,18 @@ export class OGIClient {
     readonly effect: EffectClient,
     private readonly scope: Scope.CloseableScope
   ) {
-    this.library = wrap(Groups.library, effect.library);
-    this.downloads = wrap(Groups.downloads, effect.downloads);
+    const library = wrap(Groups.library, effect.library);
+    const downloads = wrap(Groups.downloads, effect.downloads);
+    this.library = {
+      ...library,
+      subscribe: (onList, onError) =>
+        library.watch(latest(libraryReducer, onList), onError),
+    };
+    this.downloads = {
+      ...downloads,
+      subscribe: (onList, onError) =>
+        downloads.watch(latest(downloadsReducer, onList), onError),
+    };
     this.prompts = wrap(Groups.prompts, effect.prompts);
     this.events = wrap(Groups.events, effect.events);
     this.addons = wrap(Groups.addons, effect.addons);

@@ -27,11 +27,6 @@ import {
   getUmuLaunchEnvironment,
   getUmuRedistributableEnvironment,
 } from '@/electron/handlers/helpers.app/umu-environment.js';
-import {
-  type LaunchArgumentToken,
-  parseLaunchArgumentTokens,
-  resolveLaunchCommandTokens,
-} from '@/electron/lib/launch-command.js';
 import { resolveSpawnInvocation } from '@/electron/lib/spawn-shell.js';
 import {
   resolveLegacyPrefixSource,
@@ -47,6 +42,11 @@ import {
 import { Library } from '@/electron/services/index.js';
 import { downloadLatestUmu } from '@/electron/startup.js';
 import { ElectronRpc } from '@/lib/electron-rpc.js';
+import {
+  type LaunchArgumentToken,
+  parseLaunchArgumentTokens,
+  resolveLaunchCommandTokens,
+} from '@/lib/launch-command.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
@@ -81,7 +81,7 @@ function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
-export { parseLaunchArgumentTokens } from '@/electron/lib/launch-command.js';
+export { parseLaunchArgumentTokens } from '@/lib/launch-command.js';
 
 function isKnownLaunchEnvAssignment(token: string): boolean {
   const separatorIndex = token.indexOf('=');

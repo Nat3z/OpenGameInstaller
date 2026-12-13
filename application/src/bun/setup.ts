@@ -1,0 +1,333 @@
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readdir,
+  readlink,
+  rename,
+  rm,
+} from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { LibraryInfo, SetupEventResponse } from '@ogi-sdk/connect';
+import { Downloads, Installer, Library, SetupFiles } from '@ogi-sdk/core';
+import { FileSystemError, formatError, LibraryError } from '@ogi-sdk/errors';
+import { Effect, Layer } from 'effect';
+import { extraction } from 'ogi-addon';
+import { safePath } from './paths';
+
+/** Where an update parks a game's previous files until it succeeds. */
+const OLD_FILES = 'old_files';
+/** Guard against a pathological single-child folder chain. */
+const MAX_CONTENT_ROOT_DEPTH = 10;
+
+const fsTry = <A>(path: string, run: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: run,
+    catch: (cause) =>
+      new FileSystemError({ message: formatError(cause), path, cause }),
+  });
+
+const isMissing = (error: unknown): boolean =>
+  (error as NodeJS.ErrnoException).code === 'ENOENT';
+
+const exists = (path: string): Promise<boolean> =>
+  lstat(path).then(
+    () => true,
+    (error: unknown) => (isMissing(error) ? false : Promise.reject(error))
+  );
+
+/**
+ * Removes symlinks the archive pointed outside `folder`: everything after
+ * setup trusts that the game folder only refers to itself.
+ */
+const dropEscapingLinks = async (folder: string): Promise<string[]> => {
+  const dropped: string[] = [];
+  for (const entry of await readdir(folder, { withFileTypes: true })) {
+    const path = join(folder, entry.name);
+    if (entry.isDirectory()) dropped.push(...(await dropEscapingLinks(path)));
+    if (!entry.isSymbolicLink()) continue;
+    const target = resolve(dirname(path), await readlink(path));
+    const child = relative(folder, target);
+    if (child === '..' || child.startsWith(`..${sep}`) || isAbsolute(child)) {
+      await rm(path, { force: true });
+      dropped.push(path);
+    }
+  }
+  return dropped;
+};
+
+/**
+ * Setup's filesystem steps and installer for the portable host. Every path
+ * must sit strictly under `root` with no symlink on the way (see `safePath`),
+ * so nothing outside the download root is moved, extracted into or deleted.
+ * `root` should be canonical: a symlinked root is refused by the guard.
+ */
+export const nativeSetup = (
+  root: string
+): Layer.Layer<SetupFiles | Installer, never, Library | Downloads> => {
+  const base = resolve(root);
+  // Strict descendants only, so no step can ever act on the root itself.
+  const guard = (path: string) => fsTry(path, () => safePath(base, path));
+  /** A guarded folder's `old_files`; the folder itself must pass too. */
+  const oldFiles = (directory: string) =>
+    Effect.map(guard(directory), (folder) => join(folder, OLD_FILES));
+
+  const files = Layer.effect(
+    SetupFiles,
+    Effect.map(Downloads, (downloads) => ({
+      stageOldFiles: (directory, keep) =>
+        Effect.gen(function* () {
+          const folder = yield* guard(directory);
+          const kept = new Set([...keep, OLD_FILES]);
+          const entries = (yield* fsTry(folder, () => readdir(folder))).filter(
+            (entry) => !kept.has(entry)
+          );
+          if (entries.length === 0) return { staged: false, failed: 0 };
+          const target = join(folder, OLD_FILES);
+          yield* fsTry(target, () => mkdir(target, { recursive: true }));
+          // A failed move is counted, never fatal: the pipeline reverts a
+          // partial stage rather than continuing on a half-moved folder.
+          let failed = 0;
+          for (const entry of entries)
+            yield* fsTry(entry, () =>
+              rename(join(folder, entry), join(target, entry))
+            ).pipe(Effect.catchAll(() => Effect.sync(() => failed++)));
+          return { staged: true, failed };
+        }),
+      revertOldFiles: (directory) =>
+        Effect.gen(function* () {
+          const source = yield* oldFiles(directory);
+          if (!(yield* fsTry(source, () => exists(source)))) return true;
+          const folder = dirname(source);
+          let moved = true;
+          for (const entry of yield* fsTry(source, () => readdir(source)))
+            yield* fsTry(entry, () =>
+              rename(join(source, entry), join(folder, entry))
+            ).pipe(Effect.catchAll(() => Effect.sync(() => (moved = false))));
+          if (moved)
+            yield* fsTry(source, () => rm(source, { recursive: true }));
+          return moved;
+        }),
+      discardOldFiles: (directory) =>
+        oldFiles(directory).pipe(
+          Effect.flatMap((target) =>
+            fsTry(target, () => rm(target, { recursive: true, force: true }))
+          )
+        ),
+      contentRoot: (directory) =>
+        Effect.gen(function* () {
+          let current = (yield* guard(directory)).replace(/[/\\]+$/, '');
+          for (let depth = 0; depth < MAX_CONTENT_ROOT_DEPTH; depth++) {
+            const folder = current;
+            const entries = yield* fsTry(folder, () =>
+              readdir(folder, { withFileTypes: true })
+            );
+            // Dirents don't follow links, so a linked folder ends the descent.
+            const [only] = entries;
+            if (entries.length !== 1 || !only?.isDirectory()) break;
+            current = join(current, only.name);
+          }
+          return current;
+        }),
+      findArchive: (path, kind) =>
+        Effect.gen(function* () {
+          const target = yield* guard(path);
+          const suffix = `.${kind}`;
+          const stat = yield* fsTry(target, () =>
+            lstat(target).catch((error: unknown) =>
+              isMissing(error) ? null : Promise.reject(error)
+            )
+          );
+          if (!stat) return null;
+          if (stat.isFile())
+            return target.toLowerCase().endsWith(suffix) ? target : null;
+          if (!stat.isDirectory()) return null;
+          // Sorted so a multi-part RAR starts from its first part.
+          const match = (yield* fsTry(target, () =>
+            readdir(target, { withFileTypes: true })
+          ))
+            .filter(
+              (entry) =>
+                entry.isFile() && entry.name.toLowerCase().endsWith(suffix)
+            )
+            .map((entry) => entry.name)
+            .sort()[0];
+          return match ? join(target, match) : null;
+        }),
+      extract: (id, archive, outputDir) =>
+        Effect.gen(function* () {
+          const source = yield* guard(archive);
+          const output = yield* guard(outputDir);
+          const stat = yield* fsTry(source, () => lstat(source));
+          if (!stat.isFile())
+            return yield* new FileSystemError({
+              message: 'Archive is not a regular file',
+              path: source,
+            });
+          yield* downloads.log(id, [`Extracting ${source}`]);
+          // ogi-addon picks the platform tool (unzip, unrar/unar, 7-Zip) and
+          // extracts into a staging folder inside `output` first.
+          // Per-file callbacks fire thousands of times; stage changes and
+          // completion always get through.
+          let last = 0;
+          let lastStage = '';
+          yield* fsTry(output, () =>
+            extraction(source, output, (progress, stage) => {
+              const now = Date.now();
+              if (stage === lastStage && progress !== 1 && now - last < 100)
+                return;
+              last = now;
+              lastStage = stage;
+              Effect.runFork(
+                downloads.report(id, {
+                  phase:
+                    stage === 'moving' ? 'Moving files' : 'Extracting archive',
+                  progress,
+                })
+              );
+            })
+          );
+          const dropped = yield* fsTry(output, () =>
+            // Re-check: the staging move must not have swapped in a link.
+            safePath(base, output).then(() => dropEscapingLinks(output))
+          );
+          if (dropped.length)
+            yield* downloads.log(id, [
+              `Removed ${dropped.length} link(s) pointing outside the game`,
+            ]);
+          yield* downloads.report(id, { phase: null });
+          return output;
+        }),
+      remove: (paths) =>
+        Effect.forEach(
+          paths,
+          (path) =>
+            guard(path).pipe(
+              Effect.flatMap((target) =>
+                fsTry(target, () =>
+                  rm(target, { recursive: true, force: true })
+                )
+              ),
+              // One bad path must not keep the rest on disk.
+              Effect.ignore
+            ),
+          { discard: true }
+        ),
+    }))
+  );
+
+  /**
+   * A setup result this host can launch: no UMU, no Windows executable off
+   * Windows, and a regular file under the root. On POSIX the file gets its
+   * execute bits, since plain HTTP downloads arrive without them.
+   */
+  const launchable = (
+    appID: number,
+    setup: Pick<LibraryInfo, 'cwd' | 'launchExecutable' | 'umu'>
+  ) =>
+    Effect.gen(function* () {
+      const reject = (message: string) =>
+        new LibraryError({ gameId: appID, message });
+      if (setup.umu) return yield* reject('UMU games require the desktop host');
+      if (
+        process.platform !== 'win32' &&
+        setup.launchExecutable.toLowerCase().endsWith('.exe')
+      )
+        return yield* reject(
+          'Windows games need UMU/Proton, which only the desktop host sets up'
+        );
+      yield* Effect.tryPromise({
+        try: async () => {
+          const cwd = await safePath(base, setup.cwd);
+          if (!(await lstat(cwd)).isDirectory())
+            throw new Error(`Not a folder: ${cwd}`);
+          const executable = await safePath(
+            base,
+            resolve(cwd, setup.launchExecutable)
+          );
+          const stat = await lstat(executable);
+          if (!stat.isFile()) throw new Error(`Not a file: ${executable}`);
+          // Give execute to whoever can read it, as `chmod +x` would.
+          if (process.platform !== 'win32' && (stat.mode & 0o100) === 0)
+            await chmod(executable, stat.mode | ((stat.mode & 0o444) >> 2));
+        },
+        catch: (cause) => reject(`Cannot launch game: ${formatError(cause)}`),
+      });
+    });
+
+  const installer = Layer.effect(
+    Installer,
+    Effect.map(Library, (library) => {
+      const save = (info: LibraryInfo) =>
+        library.save(info).pipe(
+          Effect.mapError(
+            (error) =>
+              new LibraryError({
+                gameId: info.appID,
+                message: formatError(error),
+              })
+          )
+        );
+      return {
+        install: ({ redistributables, ...info }) =>
+          Effect.gen(function* () {
+            if (redistributables?.length)
+              return yield* new LibraryError({
+                gameId: info.appID,
+                message:
+                  'This game needs redistributables, which only the desktop host installs',
+              });
+            yield* launchable(info.appID, info);
+            yield* save(info);
+            return 'installed' as const;
+          }),
+        update: (
+          appID: number,
+          setup: SetupEventResponse,
+          addonSource: string
+        ) =>
+          Effect.gen(function* () {
+            const existing = yield* library.get(appID).pipe(
+              Effect.mapError(
+                (error) =>
+                  new LibraryError({
+                    gameId: appID,
+                    message: formatError(error),
+                  })
+              )
+            );
+            if (!existing)
+              return yield* new LibraryError({
+                gameId: appID,
+                message: 'App not found in library',
+              });
+            const next: LibraryInfo = {
+              ...existing,
+              version: setup.version,
+              cwd: setup.cwd,
+              launchExecutable: setup.launchExecutable,
+              addonsource: addonSource,
+              ...(setup.launchArguments !== undefined && {
+                launchArguments: setup.launchArguments,
+              }),
+              ...(setup.launchEnv !== undefined && {
+                launchEnv: setup.launchEnv,
+              }),
+              ...(setup.umu !== undefined && { umu: setup.umu }),
+            };
+            yield* launchable(appID, next);
+            yield* save(next);
+          }),
+        redistributables: (appID: number) =>
+          Effect.fail(
+            new LibraryError({
+              gameId: appID,
+              message: 'Redistributables require the desktop host',
+            })
+          ),
+      };
+    })
+  );
+
+  return Layer.merge(files, installer);
+};

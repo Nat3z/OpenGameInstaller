@@ -1,0 +1,217 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { LibraryInfo } from '@ogi-sdk/connect';
+import {
+  DownloadsLive,
+  Installer,
+  LibraryLive,
+  LibraryStore,
+  SetupFiles,
+} from '@ogi-sdk/core';
+import { Effect, Layer } from 'effect';
+import { nativeSetup } from './setup';
+
+let root: string;
+let outside: string;
+let saved: Map<number, LibraryInfo>;
+
+const run = <A, E>(effect: Effect.Effect<A, E, SetupFiles | Installer>) =>
+  Effect.runPromise(
+    effect.pipe(
+      Effect.provide(
+        nativeSetup(root).pipe(
+          Layer.provide(DownloadsLive),
+          Layer.provide(
+            LibraryLive.pipe(
+              Layer.provide(
+                Layer.succeed(LibraryStore, {
+                  get: (id) => Effect.sync(() => saved.get(id) ?? null),
+                  list: Effect.sync(() => [...saved.values()]),
+                  save: (info) =>
+                    Effect.sync(() => void saved.set(info.appID, info)),
+                  markLaunched: () => Effect.void,
+                  stageRemoval: () => Effect.die('unused'),
+                })
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+const files = Effect.flatMap(SetupFiles, Effect.succeed);
+const installer = Effect.flatMap(Installer, Effect.succeed);
+
+const game = (cwd: string, launchExecutable: string): LibraryInfo => ({
+  name: 'Game',
+  version: '1',
+  cwd,
+  appID: 7,
+  launchExecutable,
+  capsuleImage: '',
+  coverImage: '',
+  storefront: 'steam',
+  addonsource: 'addon',
+});
+
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-setup-')));
+  outside = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-outside-')));
+  writeFileSync(join(outside, 'keep'), 'x');
+  saved = new Map();
+});
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+  rmSync(outside, { recursive: true, force: true });
+});
+
+describe('path guard', () => {
+  test('refuses the root, escapes and symlinked parents', async () => {
+    symlinkSync(outside, join(root, 'link'));
+    for (const path of [
+      root,
+      join(root, '..'),
+      outside,
+      join(root, 'link', 'keep'),
+    ])
+      await expect(
+        run(Effect.flatMap(files, (f) => f.discardOldFiles(path)))
+      ).rejects.toThrow();
+    await run(
+      Effect.flatMap(files, (f) => f.remove([join(root, 'link', 'keep'), root]))
+    );
+    expect(existsSync(join(outside, 'keep'))).toBe(true);
+    expect(existsSync(root)).toBe(true);
+  });
+});
+
+describe('staging', () => {
+  test('stages, reverts and discards old files', async () => {
+    const folder = join(root, 'Game');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'old.bin'), 'old');
+    writeFileSync(join(folder, 'new.zip'), 'new');
+    const staged = await run(
+      Effect.flatMap(files, (f) => f.stageOldFiles(folder, ['new.zip']))
+    );
+    expect(staged).toEqual({ staged: true, failed: 0 });
+    expect(readdirSync(folder).sort()).toEqual(['new.zip', 'old_files']);
+
+    expect(
+      await run(Effect.flatMap(files, (f) => f.revertOldFiles(folder)))
+    ).toBe(true);
+    expect(readdirSync(folder).sort()).toEqual(['new.zip', 'old.bin']);
+
+    await run(
+      Effect.flatMap(files, (f) => f.stageOldFiles(folder, ['new.zip']))
+    );
+    await run(Effect.flatMap(files, (f) => f.discardOldFiles(folder)));
+    expect(readdirSync(folder)).toEqual(['new.zip']);
+  });
+});
+
+describe('extraction', () => {
+  test('extracts a zip and finds its content root', async () => {
+    const folder = join(root, 'Game');
+    mkdirSync(join(folder, 'src', 'Inner'), { recursive: true });
+    writeFileSync(join(folder, 'src', 'Inner', 'run.sh'), '#!/bin/sh\n');
+    Bun.spawnSync(
+      [
+        'python3',
+        '-I',
+        '-m',
+        'zipfile',
+        '-c',
+        join(folder, 'game.zip'),
+        'Inner',
+      ],
+      {
+        cwd: join(folder, 'src'),
+      }
+    );
+    rmSync(join(folder, 'src'), { recursive: true });
+
+    const archive = await run(
+      Effect.flatMap(files, (f) => f.findArchive(folder, 'zip'))
+    );
+    expect(archive).toBe(join(folder, 'game.zip'));
+    const output = await run(
+      Effect.flatMap(files, (f) =>
+        f.extract('dl', join(folder, 'game.zip'), join(folder, 'game'))
+      )
+    );
+    const content = await run(
+      Effect.flatMap(files, (f) => f.contentRoot(output))
+    );
+    expect(content).toBe(join(folder, 'game', 'Inner'));
+    expect(existsSync(join(content, 'run.sh'))).toBe(true);
+  });
+});
+
+describe('installer', () => {
+  test('saves a native game and makes its executable runnable', async () => {
+    const folder = join(root, 'Game');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'run.sh'), '#!/bin/sh\n', { mode: 0o644 });
+    expect(
+      await run(
+        Effect.flatMap(installer, (i) => i.install(game(folder, 'run.sh')))
+      )
+    ).toBe('installed');
+    expect(saved.get(7)?.cwd).toBe(folder);
+    if (process.platform !== 'win32')
+      expect(statSync(join(folder, 'run.sh')).mode & 0o111).toBe(0o111);
+
+    writeFileSync(join(folder, 'run2.sh'), '#!/bin/sh\n');
+    await run(
+      Effect.flatMap(installer, (i) =>
+        i.update(
+          7,
+          { version: '2', cwd: folder, launchExecutable: 'run2.sh' },
+          'addon'
+        )
+      )
+    );
+    expect(saved.get(7)).toMatchObject({
+      version: '2',
+      launchExecutable: 'run2.sh',
+      name: 'Game',
+    });
+  });
+
+  test('rejects what this host cannot run', async () => {
+    const folder = join(root, 'Game');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'run.sh'), '');
+    symlinkSync(join(outside, 'keep'), join(folder, 'escape'));
+    const rejected = [
+      { ...game(folder, 'run.sh'), umu: { umuId: 'umu:7' } },
+      {
+        ...game(folder, 'run.sh'),
+        redistributables: [{ name: 'vc', path: 'vc.exe' }],
+      },
+      game(folder, '../../outside'),
+      game(folder, 'escape'),
+      game(folder, 'missing'),
+      game(outside, 'keep'),
+      ...(process.platform === 'win32' ? [] : [game(folder, 'Game.exe')]),
+    ];
+    for (const info of rejected)
+      await expect(
+        run(Effect.flatMap(installer, (i) => i.install(info)))
+      ).rejects.toThrow();
+    expect(saved.size).toBe(0);
+  });
+});

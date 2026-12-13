@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir } from 'node:fs/promises';
+import { mkdir, readdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { type AddonConnection, AddonServer } from '@ogi-sdk/addon-server';
@@ -78,11 +78,17 @@ export const addonRuntime = (directory: string) =>
       const prompts = yield* Prompts;
       const events = yield* Events;
       const root = join(directory, 'addons');
+      // Addon folders may be symlinks (e.g. a dev checkout); broken links are skipped.
       const folders = yield* Effect.tryPromise(async () => {
         await mkdir(root, { recursive: true, mode: 0o700 });
-        return (await readdir(root, { withFileTypes: true })).filter(
-          (entry) => entry.isDirectory() && !entry.name.startsWith('.')
-        );
+        const names: string[] = [];
+        for (const entry of await readdir(root)) {
+          if (entry.startsWith('.')) continue;
+          const info = await stat(join(root, entry)).catch(() => null);
+          if (!info) logger.sync.warn(`[addons] Skipped broken link ${entry}`);
+          else if (info.isDirectory()) names.push(entry);
+        }
+        return names;
       });
 
       const config = Bun.file(join(directory, 'addon-config.json'));
@@ -132,7 +138,7 @@ export const addonRuntime = (directory: string) =>
           throw new Error('Missing addon server port');
         yield* Effect.forEach(
           folders,
-          ({ name }) =>
+          (name) =>
             startAddon(join(root, name), name, server, address.port).pipe(
               Effect.flatMap(ready),
               Effect.catchAll((error) =>

@@ -26,9 +26,10 @@ import { type AppEffect, runElectronEffect } from '@/electron/runtime.js';
 import { getAddonServer } from '@/electron/server/addon-server.js';
 import { configureConnection } from '@/electron/server/addons-adapter.js';
 import { Database, Settings } from '@/electron/services/index.js';
-import type {
-  DownloadStatusAndInfo,
-  FailedSetup,
+import {
+  type DownloadStatusAndInfo,
+  type FailedSetup,
+  toPersistedDownload,
 } from '@/lib/download-state.js';
 
 /** Runs an app effect from an adapter, keeping failures typed. */
@@ -179,34 +180,6 @@ export const InstallerFromLibrary = Layer.succeed(Installer, {
 
 // ---- persistence -----------------------------------------------------------------
 
-/**
- * Core's records live in the existing `downloads` table, under the
- * `pipeline` key of `download_info`. The setup path guards already trust
- * that table's `downloadPath`, so recorded downloads stay writable.
- */
-type StoredInfo = DownloadStatusAndInfo & { pipeline?: DownloadRecord };
-
-const toRow = (record: DownloadRecord): StoredInfo =>
-  ({
-    ...record.request,
-    id: record.id,
-    appID: record.appID,
-    status: record.error ? 'error' : 'paused',
-    progress: 0,
-    downloadPath: record.path,
-    files: record.files.map((file) => ({
-      name: file.path.split(/[/\\]/).pop() ?? '',
-      path: file.path,
-      downloadURL: file.link,
-      headers: file.headers,
-    })),
-    downloadSpeed: 0,
-    downloadSize: 0,
-    capsuleImage: record.request.capsuleImage ?? '',
-    coverImage: record.request.coverImage ?? '',
-    pipeline: record,
-  }) as StoredInfo;
-
 /** The request part of a renderer-era row (everything but live state). */
 const legacyRequest = (info: DownloadStatusAndInfo): DownloadRequest => {
   const {
@@ -291,7 +264,7 @@ export const DownloadStoreFromDatabase = Layer.succeed(DownloadStore, {
   ).pipe(
     Effect.map(([rows, failed]) => {
       const records = rows.flatMap((row) => {
-        const info = row.downloadInfo as StoredInfo;
+        const info = row.downloadInfo;
         if (info.pipeline) return [info.pipeline];
         // Raw addon downloads never had a setup; nothing to resume into.
         if (info.isAddonDownload || info.status === 'setup-complete') return [];
@@ -332,11 +305,7 @@ export const DownloadStoreFromDatabase = Layer.succeed(DownloadStore, {
         // location change must still allow its folder and `old_files`.
         const { fileDownloadLocation } = yield* (yield* Settings).get;
         yield* (yield* Database).downloads.save(
-          {
-            id: record.id,
-            updatedAt: record.updatedAt,
-            downloadInfo: toRow(record),
-          },
+          toPersistedDownload(record),
           downloadRootOf(fileDownloadLocation)
         );
       }),

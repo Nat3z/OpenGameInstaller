@@ -1,4 +1,5 @@
 import type { SearchResult, SetupCommandData } from '@ogi-sdk/connect';
+import type { DownloadRecord } from '@ogi-sdk/core';
 
 // Download and recovery records are shared by the renderer (live state) and
 // the main process (persistence), so they live outside both trees.
@@ -84,9 +85,40 @@ export type RedistributableInstall = {
 export interface PersistedDownload {
   id: string;
   updatedAt: number;
-  downloadInfo: DownloadStatusAndInfo;
+  downloadInfo: DownloadStatusAndInfo & { pipeline?: DownloadRecord };
   redistributableInstall?: RedistributableInstall;
 }
+
+/**
+ * Core's records live in the existing `downloads` table, under the
+ * `pipeline` key of `download_info`. The setup path guards already trust
+ * that table's `downloadPath`, so recorded downloads stay writable.
+ */
+export const toPersistedDownload = (
+  record: DownloadRecord
+): PersistedDownload => ({
+  id: record.id,
+  updatedAt: record.updatedAt,
+  downloadInfo: {
+    ...record.request,
+    id: record.id,
+    appID: record.appID,
+    status: record.error ? 'error' : 'paused',
+    progress: 0,
+    downloadPath: record.path,
+    files: record.files.map((file) => ({
+      name: file.path.split(/[/\\]/).pop() ?? '',
+      path: file.path,
+      downloadURL: file.link,
+      headers: file.headers,
+    })),
+    downloadSpeed: 0,
+    downloadSize: 0,
+    capsuleImage: record.request.capsuleImage ?? '',
+    coverImage: record.request.coverImage ?? '',
+    pipeline: record,
+  },
+});
 
 /** A setup that failed (or was interrupted) and can be retried from disk. */
 export type FailedSetup = {

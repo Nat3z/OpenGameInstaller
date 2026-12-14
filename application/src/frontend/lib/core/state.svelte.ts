@@ -22,7 +22,10 @@ function assign<A extends object>(target: A, source: A): void {
   Object.assign(target, source);
 }
 
-/** Fails after a few attempts; callers must not treat the defaults as real. */
+/**
+ * Fails after a few attempts, or when the host never answers (calls wait for
+ * a connection); callers must not treat the defaults as real.
+ */
 export function loadPersistedState() {
   return Effect.gen(function* () {
     const [nextSettings, nextAppState] = yield* Effect.all([
@@ -34,6 +37,10 @@ export function loadPersistedState() {
     assign(appState, nextAppState as AppState);
   }).pipe(
     Effect.retry(Schedule.intersect(Schedule.recurs(3), Schedule.spaced(500))),
+    Effect.timeoutFail({
+      duration: '45 seconds',
+      onTimeout: () => new Error('The OpenGameInstaller host did not answer'),
+    }),
     Effect.tapError((error) => logger.error('Failed to load state:', error))
   );
 }

@@ -13,6 +13,7 @@ on:
       - "packages/all-debrid/package.json"
       - "packages/client-kit/package.json"
       - "packages/connection/package.json"
+      - "packages/core/package.json"
       - "packages/executor/package.json"
       - "packages/real-debrid/package.json"
       - "packages/ogi/package.json"
@@ -31,6 +32,7 @@ on:
           - packages/all-debrid
           - packages/client-kit
           - packages/connection
+          - packages/core
           - packages/executor
           - packages/real-debrid
           - packages/ogi
@@ -53,6 +55,7 @@ jobs:
             {"dir":"packages/all-debrid","tag-prefix":"all-debrid-js"},
             {"dir":"packages/client-kit","tag-prefix":"ogi-sdk-client-kit"},
             {"dir":"packages/connection","tag-prefix":"ogi-sdk-connect"},
+            {"dir":"packages/core","tag-prefix":"ogi-sdk-core"},
             {"dir":"packages/executor","tag-prefix":"ogi-sdk-executor"},
             {"dir":"packages/real-debrid","tag-prefix":"real-debrid-js"},
             {"dir":"packages/ogi","tag-prefix":"ogi-kit"}
@@ -199,6 +202,7 @@ jobs:
             packages/all-debrid \
             packages/client-kit \
             packages/connection \
+            packages/core \
             packages/executor \
             packages/real-debrid \
             packages/ogi; do
@@ -227,6 +231,7 @@ jobs:
             'all-debrid-js',
             '@ogi-sdk/client-kit',
             '@ogi-sdk/connect',
+            '@ogi-sdk/core',
             '@ogi-sdk/executor',
             'real-debrid-js',
             'ogi-kit',
@@ -342,7 +347,8 @@ jobs:
         run: bun run build
 
       # Matrix packages publish in parallel, so wait for sibling packages this one
-      # depends on (e.g. ogi-kit on @ogi-sdk/executor) to reach npm first.
+      # depends on (e.g. ogi-kit on @ogi-sdk/executor, core on @ogi-sdk/connect)
+      # to reach npm first. Shared ones (core's @ogi-sdk/protocol) already did.
       - name: Wait for workspace dependencies on npm
         if: steps.version-check.outputs.changed == 'true'
         env:

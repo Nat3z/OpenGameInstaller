@@ -416,17 +416,6 @@ document.addEventListener('addon:update-available', (event) => {
     });
   }
 });
-document.addEventListener('all-addons-started', async () => {
-  if ($addonUpdates.length > 0) {
-    await runFrontendEffect(ogi.effect.addons.update());
-    createNotification({
-      id: Math.random().toString(36).substring(7),
-      message: 'Addons updated successfully',
-      type: 'success',
-    });
-    addonUpdates.set([]);
-  }
-});
 document.addEventListener('addon:updated', (event) => {
   if (event instanceof CustomEvent) {
     const { detail } = event;

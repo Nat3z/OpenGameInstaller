@@ -65,6 +65,70 @@ export const LibraryChange = Schema.Union(
 );
 export type LibraryChange = typeof LibraryChange.Type;
 
+/** A game folder whose manifest is not (or no longer) in the library. */
+export const FoundGame = Schema.Struct({
+  path: Schema.String,
+  game: LibraryEntry,
+  /** The entry's old, now missing, folder when the game was moved. */
+  movedFrom: Schema.optional(Schema.String),
+});
+export type FoundGame = typeof FoundGame.Type;
+
+/** Progress of a background file deletion started by `library.remove`. */
+export const GameRemoval = Schema.Struct({
+  id: Schema.String,
+  appID: Schema.Number,
+  gameName: Schema.String,
+  status: Schema.Literal('running', 'completed', 'error'),
+  progress: Schema.Number,
+  deleted: Schema.Number,
+  total: Schema.Number,
+  error: Schema.optional(Schema.String),
+});
+export type GameRemoval = typeof GameRemoval.Type;
+
+/** What adding a game did; `prefix-required` means its UMU prefix is missing. */
+export const AddOutcome = Schema.Literal(
+  'setup-success',
+  'setup-redistributables-success',
+  'setup-failed',
+  'setup-prefix-required'
+);
+export type AddOutcome = typeof AddOutcome.Type;
+
+/** The user-editable launch settings of a game. */
+export const GameConfig = Schema.Struct({
+  appID: Schema.Number,
+  cwd: Schema.String,
+  launchExecutable: Schema.String,
+  launchArguments: Schema.optional(Schema.String),
+  dllOverrides: Schema.optional(Schema.Array(Schema.String)),
+  protonVersion: Schema.optional(Schema.String),
+});
+export type GameConfig = typeof GameConfig.Type;
+
+const Cancelled = Schema.TaggedStruct('Cancelled', { message: Schema.String });
+
+export const RemoveResult = Schema.Union(
+  Schema.TaggedStruct('Removed', {
+    warning: Schema.optional(Schema.String),
+    /** Set when file deletion continues in the background (`removals`). */
+    removalId: Schema.optional(Schema.String),
+  }),
+  Cancelled
+);
+export type RemoveResult = typeof RemoveResult.Type;
+
+export const SteamShortcutResult = Schema.Union(
+  Schema.TaggedStruct('Added', {
+    steamAppId: Schema.optional(Schema.Number),
+    installation: Schema.Literal('native', 'flatpak'),
+    warning: Schema.optional(Schema.String),
+  }),
+  Cancelled
+);
+export type SteamShortcutResult = typeof SteamShortcutResult.Type;
+
 export const LibraryGroup = group('library', {
   /** Every game, most recently launched first. */
   list: call({ params: Schema.Void, result: Schema.Array(LibraryEntry) }),
@@ -77,12 +141,63 @@ export const LibraryGroup = group('library', {
   }),
   /** Runs pre hooks, starts the game; post hooks run when it exits. */
   launch: call({ params: AppID, result: Schema.Void }),
-  // TODO(pass: library) implement once removal moves into core.
-  uninstall: call({
+  /** Saves an installed game and prepares it to run (UMU prefix, redists). */
+  add: call({ params: LibraryEntry, result: AddOutcome }),
+  configure: call({ params: GameConfig, result: Schema.Void }),
+  /**
+   * Removes a game and deletes its files in the background. `onlyIfMissing`
+   * drops just the entry, and only while its folder is still gone.
+   */
+  remove: call({
     params: Schema.Struct({
       appID: Schema.Number,
-      deleteFiles: Schema.Boolean,
+      onlyIfMissing: Schema.optional(Schema.Boolean),
     }),
+    result: RemoveResult,
+  }),
+  /** Background deletions: the current list, then each progress report. */
+  removals: stream({
+    params: Schema.Void,
+    snapshot: Schema.Array(GameRemoval),
+    update: GameRemoval,
+  }),
+  /** Forgets finished removals. */
+  clearRemovals: call({
+    params: Schema.Struct({ ids: Schema.Array(Schema.String) }),
     result: Schema.Void,
   }),
+  /** Games whose install folder is gone. */
+  missing: call({ params: Schema.Void, result: Schema.Array(LibraryEntry) }),
+  /**
+   * Game manifests on disk that are not in the library: download locations,
+   * installed games' parent folders, and `folder` when given.
+   */
+  scan: call({
+    params: Schema.Struct({ folder: Schema.optional(Schema.String) }),
+    result: Schema.Array(FoundGame),
+  }),
+  /** Imports games found by `scan`; other paths are refused. */
+  import: call({
+    params: Schema.Struct({ paths: Schema.Array(Schema.String) }),
+    result: Schema.Struct({
+      imported: Schema.Number,
+      errors: Schema.Array(Schema.String),
+    }),
+  }),
+  /** DLLs in the game folder, for Wine overrides. */
+  dlls: call({ params: AppID, result: Schema.Array(Schema.String) }),
+  installRedistributables: call({
+    params: AppID,
+    result: Schema.Literal('success', 'partial', 'failed', 'not-found'),
+  }),
+  /** Adds (or re-adds, replacing `oldSteamAppId`) a Steam shortcut. */
+  addToSteam: call({
+    params: Schema.Struct({
+      appID: Schema.Number,
+      oldSteamAppId: Schema.optional(Schema.Number),
+    }),
+    result: SteamShortcutResult,
+  }),
+  /** Moves a game to UMU, replacing its old Steam shortcut. */
+  migrateToUmu: call({ params: AppID, result: Schema.Void }),
 });

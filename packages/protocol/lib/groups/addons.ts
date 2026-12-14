@@ -25,6 +25,30 @@ const Game = {
   storefront: Schema.String,
 };
 
+const AddonId = Schema.Struct({ addonId: Schema.String });
+
+/** An addon's saved option values, keyed by option id. */
+export const AddonConfig = Schema.Record({
+  key: Schema.String,
+  value: Schema.Union(Schema.String, Schema.Number, Schema.Boolean),
+});
+export type AddonConfig = typeof AddonConfig.Type;
+
+/** A deferred addon task (setup, download request, custom task). */
+export const AddonTask = Schema.Struct({
+  id: Schema.String,
+  addonOwner: Schema.String,
+  finished: Schema.Boolean,
+  progress: Schema.Number,
+  logs: Schema.Array(Schema.String),
+  failed: Schema.optional(Schema.String),
+  resolved: Schema.Boolean,
+});
+export type AddonTask = typeof AddonTask.Type;
+
+/** Links are addon links as stored in settings (git URLs or local paths). */
+const Links = Schema.Struct({ links: Schema.Array(Schema.String) });
+
 export const AddonsGroup = group('addons', {
   list: call({ params: Schema.Void, result: Schema.Array(ConnectedAddon) }),
   /** Download options one addon offers for a game. */
@@ -37,8 +61,45 @@ export const AddonsGroup = group('addons', {
     params: Schema.Struct(Game),
     result: Schema.NullOr(Schema.Unknown),
   }),
-  catalog: call({
-    params: Schema.Struct({ addonId: Schema.String }),
-    result: Schema.Unknown,
+  catalog: call({ params: AddonId, result: Schema.Unknown }),
+  /** Games in one addon's store matching `query` (`BasicLibraryInfo[]`). */
+  librarySearch: call({
+    params: Schema.Struct({ addonId: Schema.String, query: Schema.String }),
+    result: Schema.Array(Schema.Unknown),
   }),
+  checkForUpdates: call({
+    params: Schema.Struct({ ...Game, currentVersion: Schema.String }),
+    result: Schema.Struct({
+      available: Schema.Boolean,
+      version: Schema.String,
+    }),
+  }),
+  /** Addon icon as a data URL; not cached, so reloads show a new icon. */
+  icon: call({ params: AddonId, result: Schema.NullOr(Schema.String) }),
+  /** Saved option values, or null before the addon was configured. */
+  config: call({ params: AddonId, result: Schema.NullOr(AddonConfig) }),
+  /**
+   * Saves option values after the addon accepts them. Rejected values come
+   * back as per-option errors and are not saved.
+   */
+  configure: call({
+    params: Schema.Struct({ addonId: Schema.String, values: AddonConfig }),
+    result: Schema.Struct({
+      ok: Schema.Boolean,
+      errors: Schema.Record({ key: Schema.String, value: Schema.String }),
+    }),
+  }),
+  /** Every deferred task the addons are running or have finished. */
+  tasks: call({ params: Schema.Void, result: Schema.Array(AddonTask) }),
+  // ---- management -----------------------------------------------------------
+  /** Installs addons and adds them to settings; returns the links installed. */
+  install: call({ params: Links, result: Schema.Array(Schema.String) }),
+  /** Pulls every installed addon; `AddonUpdated` events report each one. */
+  update: call({ params: Schema.Void, result: Schema.Void }),
+  /** Reinstalls the given addons from scratch. */
+  clean: call({ params: Links, result: Schema.Void }),
+  /** Deletes an installed addon and removes it from settings. */
+  remove: call({ params: AddonId, result: Schema.Void }),
+  /** Restarts the addon server and every addon. */
+  restart: call({ params: Schema.Void, result: Schema.Void }),
 });

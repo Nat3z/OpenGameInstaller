@@ -454,11 +454,15 @@ async function handleRemoteLaunchRequest(
     const wrapper = payload.wrapperCommand?.trim() || undefined;
     // The window shows the game as launching until the host reports it.
     publishShellEvent({ _tag: 'GameLaunchRequested', appID: payload.gameId });
-    await library.launch({
-      appID: payload.gameId,
-      wrapper,
-      env: payload.launchEnv,
-    });
+    // Steam runs a wrapped game in front; the window steps aside until it
+    // exits. Watched before launching so a quick exit is never missed.
+    const shown = wrapper ? hideUntilExit(payload.gameId) : undefined;
+    await library
+      .launch({ appID: payload.gameId, wrapper, env: payload.launchEnv })
+      .catch((error: unknown) => {
+        shown?.();
+        throw error;
+      });
     return { success: true };
   } catch (error) {
     if (!payload.noLaunch)
@@ -467,6 +471,29 @@ async function handleRemoteLaunchRequest(
   }
 }
 
+/** Hides the window until `appID` exits; the result brings it back early. */
+function hideUntilExit(appID: number): () => void {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+  let done = false;
+  const show = () => {
+    if (done) return;
+    done = true;
+    stop();
+    focusMainWindow();
+  };
+  // A later snapshot is a reconnect: the host may have lost the session.
+  let snapshots = 0;
+  const library = hostClient().library;
+  const stop = library.watch((event) => {
+    if (event._tag === 'Update') {
+      if (event.value._tag === 'Exited' && event.value.appID === appID) show();
+    } else if (++snapshots > 1)
+      library.running().then((running) => {
+        if (!running.includes(appID)) show();
+      }, show);
+  });
+  return show;
+}
 
 // the lock is scoped to userData, so a separate data directory (e.g. `ogi dev`)
 // gets its own instead of quitting into an installed OpenGameInstaller

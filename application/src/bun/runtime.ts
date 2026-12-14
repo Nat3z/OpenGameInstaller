@@ -14,7 +14,7 @@ import { directEngines } from './engines';
 import { nativeLaunch } from './library';
 import { protocolServices } from './services';
 import { nativeSetup } from './setup';
-import { Settings, storage } from './storage';
+import { Database, downloadRoots, Settings, storage } from './storage';
 import { withTorrents } from './torrents';
 
 const sleepLock = Layer.scoped(
@@ -59,21 +59,28 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
     PromptsLive,
     DownloadsLive
   );
-  // Read once at startup, like the desktop app's download manager.
+  // Read per operation, so a changed location (or OOBE) applies to the next
+  // download while records under earlier ones stay writable.
   const adapters = Layer.unwrapEffect(
     Effect.gen(function* () {
       const settings = yield* Settings;
-      const root = (yield* settings.get).fileDownloadLocation;
+      const database = yield* Database;
+      const writable = () =>
+        Effect.runPromise(
+          downloadRoots(directory).pipe(
+            Effect.provideService(Database, database)
+          )
+        );
       return Layer.mergeAll(
         addonRuntime(directory),
-        withTorrents(root, directEngines(root)),
+        withTorrents(writable, directEngines(writable)),
         debridFromSettings(directory),
-        nativeSetup(root, directory),
+        nativeSetup(writable, directory),
         sleepLock,
         Layer.succeed(PipelineConfig, {
           get: settings.get.pipe(
-            Effect.map(({ torrentClient }) => ({
-              downloadRoot: root,
+            Effect.map(({ fileDownloadLocation, torrentClient }) => ({
+              downloadRoot: fileDownloadLocation,
               torrents: torrentMode(torrentClient),
             })),
             Effect.orDie

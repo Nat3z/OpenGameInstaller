@@ -14,7 +14,7 @@ import WebTorrent from 'webtorrent';
 import { Settings } from '../lib/settings-service';
 import type { Settings as SettingsRow } from '../lib/state';
 import { getTorrentInfoHash } from '../lib/torrent-hash';
-import { safePath } from './paths';
+import { type DownloadRoots, safePath } from './paths';
 
 /** WebTorrent client options; tests turn peer discovery off to stay offline. */
 export type WebTorrentOptions = WebTorrent.Options & {
@@ -129,7 +129,7 @@ async function qbittorrent(
 
 async function webtorrent(
   client: WebTorrent.Instance,
-  root: string,
+  roots: readonly string[],
   hash: string,
   source: string | Uint8Array<ArrayBuffer>,
   folder: string
@@ -156,7 +156,7 @@ async function webtorrent(
   // Every file has to land under the download root.
   torrent.on('metadata', () => {
     Promise.all(
-      torrent.files.map((file) => safePath(root, join(folder, file.path)))
+      torrent.files.map((file) => safePath(roots, join(folder, file.path)))
     ).catch((cause) => {
       error = formatError(cause);
       torrent.pause();
@@ -285,7 +285,7 @@ const startFailed = (cause: unknown) =>
  * other id goes to `http`.
  */
 export const withTorrents = (
-  root: string,
+  roots: DownloadRoots,
   http: Layer.Layer<Engines | DownloadControl, never, Downloads>,
   options: WebTorrentOptions = {}
 ): Layer.Layer<Engines | DownloadControl, never, Downloads | Settings> =>
@@ -327,7 +327,8 @@ export const withTorrents = (
           const current = yield* settings.get.pipe(
             Effect.mapError(startFailed)
           );
-          const target = yield* attempt(() => safePath(root, folder));
+          const allowed = yield* attempt(roots);
+          const target = yield* attempt(() => safePath(allowed, folder));
           const source =
             kind === 'magnet' ? link : yield* attempt(() => fetchTorrent(link));
           const hash = yield* getTorrentInfoHash(source).pipe(
@@ -367,7 +368,7 @@ export const withTorrents = (
                 const shared = local;
                 const torrent = await webtorrent(
                   shared.client,
-                  root,
+                  allowed,
                   hash,
                   source,
                   target

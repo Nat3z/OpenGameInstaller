@@ -29,35 +29,33 @@ import { nativeSetup } from './setup';
 let root: string;
 let outside: string;
 let saved: Map<number, LibraryInfo>;
+/** The download roots as the host reads them per step; `root` by default. */
+let roots: () => string[];
 
-const run = <A, E>(effect: Effect.Effect<A, E, SetupFiles | Installer>) =>
-  Effect.runPromise(
-    effect.pipe(
-      Effect.provide(
-        nativeSetup(root, root).pipe(
-          Layer.provide(EventsLive),
-          Layer.provide(DownloadsLive),
-          Layer.provide(PromptsLive),
-          // Only a Steam lookup reads settings; these tests never reach one.
-          Layer.provide(Layer.succeed(Settings, {} as Settings['Type'])),
-          Layer.provide(
-            LibraryLive.pipe(
-              Layer.provide(
-                Layer.succeed(LibraryStore, {
-                  get: (id) => Effect.sync(() => saved.get(id) ?? null),
-                  list: Effect.sync(() => [...saved.values()]),
-                  save: (info) =>
-                    Effect.sync(() => void saved.set(info.appID, info)),
-                  markLaunched: () => Effect.void,
-                  stageRemoval: () => Effect.die('unused'),
-                })
-              )
-            )
-          )
+const setupLayer = () =>
+  nativeSetup(async () => roots(), root).pipe(
+    Layer.provide(EventsLive),
+    Layer.provide(DownloadsLive),
+    Layer.provide(PromptsLive),
+    // Only a Steam lookup reads settings; these tests never reach one.
+    Layer.provide(Layer.succeed(Settings, {} as Settings['Type'])),
+    Layer.provide(
+      LibraryLive.pipe(
+        Layer.provide(
+          Layer.succeed(LibraryStore, {
+            get: (id) => Effect.sync(() => saved.get(id) ?? null),
+            list: Effect.sync(() => [...saved.values()]),
+            save: (info) => Effect.sync(() => void saved.set(info.appID, info)),
+            markLaunched: () => Effect.void,
+            stageRemoval: () => Effect.die('unused'),
+          })
         )
       )
     )
   );
+
+const run = <A, E>(effect: Effect.Effect<A, E, SetupFiles | Installer>) =>
+  Effect.runPromise(effect.pipe(Effect.provide(setupLayer())));
 const files = Effect.flatMap(SetupFiles, Effect.succeed);
 const installer = Effect.flatMap(Installer, Effect.succeed);
 
@@ -78,6 +76,7 @@ beforeEach(() => {
   outside = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-outside-')));
   writeFileSync(join(outside, 'keep'), 'x');
   saved = new Map();
+  roots = () => [root];
 });
 afterEach(() => {
   rmSync(root, { recursive: true, force: true });
@@ -101,6 +100,43 @@ describe('path guard', () => {
     );
     expect(existsSync(join(outside, 'keep'))).toBe(true);
     expect(existsSync(root)).toBe(true);
+  });
+});
+
+describe('download roots', () => {
+  test('are read per step and include earlier locations', async () => {
+    const before = join(outside, 'Old');
+    mkdirSync(before);
+    writeFileSync(join(before, 'old.bin'), 'old');
+    await expect(
+      run(Effect.flatMap(files, (f) => f.stageOldFiles(before, [])))
+    ).rejects.toThrow();
+    // A record started under `outside`, then the location moved to `root`.
+    roots = () => [root, outside];
+    expect(
+      await run(Effect.flatMap(files, (f) => f.stageOldFiles(before, [])))
+    ).toEqual({ staged: true, failed: 0 });
+  });
+
+  test('a symlinked root (a game folder on another drive) works', async () => {
+    const linked = join(outside, 'Games');
+    symlinkSync(root, linked);
+    roots = () => [linked];
+    const folder = join(linked, 'Game');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'old.bin'), 'old');
+    expect(
+      await run(Effect.flatMap(files, (f) => f.stageOldFiles(folder, [])))
+    ).toEqual({ staged: true, failed: 0 });
+    // Links below the root are still refused.
+    symlinkSync(outside, join(linked, 'escape'));
+    await expect(
+      run(
+        Effect.flatMap(files, (f) =>
+          f.discardOldFiles(join(linked, 'escape', 'x'))
+        )
+      )
+    ).rejects.toThrow();
   });
 });
 

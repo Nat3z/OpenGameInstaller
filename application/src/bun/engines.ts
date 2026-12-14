@@ -19,7 +19,7 @@ import {
 } from '@ogi-sdk/core';
 import { DownloadError, formatError } from '@ogi-sdk/errors';
 import { Context, Effect, Layer } from 'effect';
-import { safePath } from './paths';
+import { type DownloadRoots, safePath } from './paths';
 
 /** Network trouble worth another attempt, as opposed to a bad response. */
 class Transient extends Error {}
@@ -42,7 +42,7 @@ class Transfer {
   private stop?: 'cancel' | 'shutdown';
 
   constructor(
-    private readonly root: string,
+    private readonly downloadRoots: DownloadRoots,
     private readonly report: (patch: DownloadPatch) => Promise<void>
   ) {}
 
@@ -69,13 +69,15 @@ class Transfer {
     /** Targets already swapped out, with where the original went. */
     const replaced = new Map<string, string>();
     let completedBytes = 0;
+    let roots: readonly string[] = [];
     try {
       if (!files.length) throw new Error('No files to download');
+      roots = await this.downloadRoots();
       for (const [index, file] of files.entries()) {
-        const target = await safePath(this.root, file.path);
+        const target = await safePath(roots, file.path);
         if (staged.has(target)) throw new Error('Duplicate download filename');
         await mkdir(dirname(target), { recursive: true });
-        const part = await safePath(this.root, partOf(target));
+        const part = await safePath(roots, partOf(target));
         // No symlink may stand in for the part file between check and open.
         const output = await open(
           part,
@@ -105,8 +107,8 @@ class Transfer {
       if (this.stop) return { _tag: 'Cancelled' };
       for (const [target, part] of staged) {
         if (this.stop) throw new Error('Cancelled');
-        await safePath(this.root, part);
-        await safePath(this.root, target);
+        await safePath(roots, part);
+        await safePath(roots, target);
         const current = await lstat(target).catch(() => null);
         if (current && !current.isFile())
           throw new Error(`Not a file: ${target}`);
@@ -130,7 +132,7 @@ class Transfer {
         await rename(backup, target).catch(() => {});
       if (this.stop !== 'shutdown')
         for (const part of staged.values()) {
-          await safePath(this.root, part)
+          await safePath(roots, part)
             .then((path) => rm(path, { force: true }))
             .catch(() => {});
         }
@@ -309,7 +311,7 @@ class Transfer {
 }
 
 export const directEngines = (
-  root: string
+  roots: DownloadRoots
 ): Layer.Layer<Engines | DownloadControl, never, Downloads> =>
   Layer.scopedContext(
     Effect.gen(function* () {
@@ -352,7 +354,7 @@ export const directEngines = (
         direct: (files) =>
           Effect.sync(() => {
             const id = randomUUID();
-            const transfer = new Transfer(root, (patch) =>
+            const transfer = new Transfer(roots, (patch) =>
               Effect.runPromise(downloads.report(id, patch))
             );
             const done = transfer.run(files).finally(() => active.delete(id));

@@ -105,7 +105,7 @@ const http = Layer.succeed(Engines, {
 
 const host = () =>
   ManagedRuntime.make(
-    withTorrents(root, http, offline).pipe(
+    withTorrents(async () => [root], http, offline).pipe(
       Layer.provideMerge(DownloadsLive),
       Layer.provide(
         Layer.succeed(Settings, {

@@ -27,7 +27,7 @@ import { addDeckGameToSteam } from '../lib/steam-service';
 import { installRedistributables, withUmuConfig } from '../lib/umu';
 import { partOf } from './engines';
 import { ensureUmuGame } from './games';
-import { safePath } from './paths';
+import { type DownloadRoots, safePath } from './paths';
 
 /** Where an update parks a game's previous files until it succeeds. */
 const OLD_FILES = 'old_files';
@@ -138,22 +138,21 @@ const dropEscapingLinks = async (
 
 /**
  * Setup's filesystem steps and installer for the portable host. UMU and its
- * prefixes live under `dataDir`. Every path
- * must sit strictly under `root` with no symlink on the way (see `safePath`),
- * so nothing outside the download root is moved, extracted into or deleted.
- * `root` should be canonical: a symlinked root is refused by the guard.
+ * prefixes live under `dataDir`. Every path must sit strictly under one of
+ * `roots` (read per step) with no symlink on the way (see `safePath`), so
+ * nothing outside the download roots is moved, extracted into or deleted.
  */
 export const nativeSetup = (
-  root: string,
+  roots: DownloadRoots,
   dataDir: string
 ): Layer.Layer<
   SetupFiles | Installer,
   never,
   Library | Downloads | Events | Settings | Prompts
 > => {
-  const base = resolve(root);
-  // Strict descendants only, so no step can ever act on the root itself.
-  const guard = (path: string) => fsTry(path, () => safePath(base, path));
+  // Strict descendants only, so no step can ever act on a root itself.
+  const guard = (path: string) =>
+    fsTry(path, async () => safePath(await roots(), path));
   /** A guarded folder's `old_files`, which must not be a link either. */
   const oldFiles = (directory: string) =>
     Effect.flatMap(guard(directory), (folder) =>
@@ -286,10 +285,11 @@ export const nativeSetup = (
               })
             );
           }
-          const dropped = yield* fsTry(output, () =>
+          const dropped = yield* fsTry(output, async () => {
             // Re-check: the staging move must not have swapped in a link.
-            safePath(base, output).then(() => dropEscapingLinks(output))
-          );
+            await safePath(await roots(), output);
+            return dropEscapingLinks(output);
+          });
           if (dropped.length)
             yield* downloads.log(id, [
               `Removed ${dropped.length} link(s) pointing outside the game`,
@@ -317,7 +317,7 @@ export const nativeSetup = (
   );
 
   /**
-   * A setup result this host can launch: a regular file under the root. A
+   * A setup result this host can launch: a regular file under the download roots. A
    * Windows executable needs UMU, so only Linux and Windows take one. On
    * POSIX a native file gets its execute bits, since plain HTTP downloads
    * arrive without them.
@@ -334,11 +334,11 @@ export const nativeSetup = (
         return yield* reject('Windows games are not supported on macOS');
       yield* Effect.tryPromise({
         try: async () => {
-          const cwd = await safePath(base, setup.cwd);
+          const cwd = await safePath(await roots(), setup.cwd);
           if (!(await lstat(cwd)).isDirectory())
             throw new Error(`Not a folder: ${cwd}`);
           const executable = await safePath(
-            base,
+            await roots(),
             resolve(cwd, setup.launchExecutable)
           );
           const stat = await lstat(executable);

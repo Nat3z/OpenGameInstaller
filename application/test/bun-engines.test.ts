@@ -13,7 +13,7 @@ import { directEngines } from '../src/bun/engines';
 
 const host = (root: string) =>
   ManagedRuntime.make(
-    directEngines(root).pipe(Layer.provideMerge(DownloadsLive))
+    directEngines(async () => [root]).pipe(Layer.provideMerge(DownloadsLive))
   );
 
 let root: string;

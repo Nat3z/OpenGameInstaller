@@ -46,7 +46,9 @@ const download = (link: string, path: string) =>
     Effect.flatMap(Engines, (engines) =>
       engines.direct([{ link, path }]).pipe(Effect.flatMap((d) => d.done))
     ).pipe(
-      Effect.provide(directEngines(root).pipe(Layer.provide(DownloadsLive))),
+      Effect.provide(
+        directEngines(async () => [root]).pipe(Layer.provide(DownloadsLive))
+      ),
       Effect.scoped
     )
   );

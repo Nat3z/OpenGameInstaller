@@ -5,6 +5,7 @@ import type { LibraryInfo } from '@ogi-sdk/connect';
 import {
   DownloadStore,
   findManifests,
+  isUnsafeDownloadLocation,
   LibraryStore,
   relocateGame,
 } from '@ogi-sdk/core';
@@ -29,7 +30,11 @@ const downloadStore = Layer.effect(
     // second job for a game. Rows from before the pipeline are converted.
     list: Effect.all([downloads.list, failedSetups.list]).pipe(
       Effect.orDie,
-      Effect.map(([rows, failed]) => toDownloadRecords(rows, failed))
+      Effect.map(([rows, failed]) =>
+        toDownloadRecords(rows, failed, (folder) =>
+          existsSync(join(folder, 'old_files'))
+        )
+      )
     ),
     save: (record) =>
       settings.get.pipe(
@@ -90,6 +95,32 @@ const importManifests = (db: AppDatabase, games: readonly LibraryInfo[]) => {
     db.saveGame(current ? relocateGame(current, game.cwd) : game);
   }
 };
+
+/**
+ * Where host steps may write: the download location, the locations persisted
+ * records started under, and their folders. Locations covering home or the
+ * profile are dropped however they were stored.
+ */
+export const downloadRoots = (dataDir: string) =>
+  Effect.gen(function* () {
+    const db = yield* Database;
+    const { fileDownloadLocation } = yield* db.settings.get;
+    const [stored, rows, failed] = yield* Effect.all([
+      db.downloadRoots.list,
+      db.downloads.list,
+      db.failedSetups.list,
+    ]);
+    return [
+      ...new Set([
+        fileDownloadLocation,
+        ...stored,
+        ...rows.map((row) => row.downloadInfo.downloadPath),
+        ...failed.map((setup) => setup.downloadInfo.downloadPath),
+      ]),
+    ].filter(
+      (root) => root.trim() !== '' && !isUnsafeDownloadLocation(root, dataDir)
+    );
+  });
 
 /**
  * The desktop profile's ogi.sqlite, opened and migrated the same way Electron

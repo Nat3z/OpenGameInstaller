@@ -14,7 +14,7 @@ import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect } from 'effect';
 import { AppDatabase } from '../lib/database/database.js';
 import { prepareProfile } from '../lib/database/profile.js';
-import { Settings, storage } from './storage';
+import { Database, downloadRoots, Settings, storage } from './storage';
 
 const migrations = join(import.meta.dir, '../../drizzle');
 let scratch: string;
@@ -224,4 +224,74 @@ test('a copied game folder does not stop startup', async () => {
       expect.objectContaining({ appID: 5, cwd: current }),
     ]);
   }
+});
+
+test("legacy rows rebuild each file path and find a failed update's backup", async () => {
+  scratch = mkdtempSync(join(tmpdir(), 'ogi-profile-'));
+  const directory = join(scratch, 'profile');
+  const downloads = join(scratch, 'games');
+  const folder = join(downloads, 'Legacy');
+  mkdirSync(directory);
+  mkdirSync(join(folder, 'old_files'), { recursive: true });
+  const desktop = new Sqlite(join(directory, 'ogi.sqlite'));
+  const seeded = new AppDatabase(drizzle(desktop), migrations);
+  prepareProfile(directory, seeded);
+  seeded.updateSettings({ fileDownloadLocation: downloads });
+  const info = {
+    ...legacyInfo('paused', `${folder}/`),
+    // No per-file paths (older rows), and one that tries to escape.
+    files: [
+      { name: 'part1.rar', downloadURL: 'https://example.com/1' },
+      { name: 'part2.rar', downloadURL: 'https://example.com/2' },
+      { name: '../x', path: '../../x', downloadURL: 'https://example.com/3' },
+    ],
+  };
+  seeded.saveDownload({ id: 'paused', updatedAt: 1, downloadInfo: info });
+  seeded.saveFailedSetup({
+    id: 'update',
+    timestamp: 2,
+    retryCount: 0,
+    downloadInfo: { ...info, id: 'update', isUpdate: true, updateVersion: '2' },
+    setupData: { path: `${folder}/` } as never,
+    error: 'boom',
+    should: 'call-addon',
+  });
+  desktop.close();
+
+  const records = await Effect.runPromise(
+    Effect.flatMap(DownloadStore, (store) => store.list).pipe(
+      Effect.provide(storage(directory)),
+      Effect.scoped
+    )
+  );
+  expect(records[0]?.files.map((file) => file.path)).toEqual([
+    join(folder, 'part1.rar'),
+    join(folder, 'part2.rar'),
+    join(folder, 'x'),
+  ]);
+  expect(records[1]).toMatchObject({ id: 'update', staged: folder });
+});
+
+test('download roots follow the setting and keep earlier locations', async () => {
+  scratch = mkdtempSync(join(tmpdir(), 'ogi-profile-'));
+  const directory = join(scratch, 'profile');
+  const [before, after] = [join(scratch, 'before'), join(scratch, 'after')];
+  mkdirSync(directory);
+  const roots = await Effect.runPromise(
+    Effect.gen(function* () {
+      const db = yield* Database;
+      yield* db.settings.update({ fileDownloadLocation: before });
+      yield* db.downloads.save(
+        {
+          id: 'old',
+          updatedAt: 1,
+          downloadInfo: legacyInfo('old', join(before, 'Game')),
+        },
+        before
+      );
+      yield* db.settings.update({ fileDownloadLocation: after });
+      return yield* downloadRoots(directory);
+    }).pipe(Effect.provide(storage(directory)), Effect.scoped)
+  );
+  expect(roots).toEqual([after, before, join(before, 'Game')]);
 });

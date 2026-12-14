@@ -30,10 +30,9 @@ jobs:
             target: bun-linux-x64
           - os: windows-latest
             target: bun-windows-x64
+          # The mac app ships arm64 only, so no intel host is built.
           - os: macos-latest
             target: bun-darwin-arm64
-          - os: macos-15-intel
-            target: bun-darwin-x64
 
     steps:
       - name: Check out Git repository

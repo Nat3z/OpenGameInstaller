@@ -464,13 +464,9 @@ export const addonHost = Layer.scoped(
               },
             ])
           ),
+          // No deadline: a task (a big copy, say) takes as long as it takes.
           Effect.mapError((cause) =>
             addonError(`Task failed: ${formatError(cause)}`, addonId)
-          ),
-          Effect.raceFirst(
-            addonDeadline(addonId, '30 minutes', () =>
-              addonError(`${addonId} did not finish ${taskName}`, addonId)
-            )
           ),
           Effect.asVoid
         ),

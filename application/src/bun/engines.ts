@@ -24,6 +24,8 @@ import { type DownloadRoots, safePath } from './paths';
 
 /** Network trouble worth another attempt, as opposed to a bad response. */
 class Transient extends Error {}
+/** A link that can never work (a 404, a dead host scheme): no resume helps. */
+class Dead extends Error {}
 
 const RETRIES = 5;
 /** Statuses a server sends when it is briefly overloaded or restarting. */
@@ -187,7 +189,11 @@ class Transfer {
     } catch (cause) {
       return this.stop
         ? { _tag: 'Cancelled' }
-        : { _tag: 'Failed', error: formatError(cause) };
+        : {
+            _tag: 'Failed',
+            error: formatError(cause),
+            retryable: !(cause instanceof Dead),
+          };
     } finally {
       for (const { target, part, backup } of swapped.reverse()) {
         await rename(target, part).catch(() => {});
@@ -225,7 +231,7 @@ class Transfer {
   ): Promise<number> {
     const url = new URL(file.link);
     if (url.protocol !== 'http:' && url.protocol !== 'https:')
-      throw new Error('Only HTTP and HTTPS downloads are supported');
+      throw new Dead('Only HTTP and HTTPS downloads are supported');
     const headers = new Headers(file.headers);
     headers.delete('OGI-Parallel-Limit');
     headers.set('Accept-Encoding', 'identity');
@@ -328,7 +334,8 @@ class Transfer {
           await response.body?.cancel();
           throw new Transient(`Download failed with HTTP ${response.status}`);
         } else {
-          throw new Error(`Download failed with HTTP ${response.status}`);
+          await response.body?.cancel();
+          throw new Dead(`Download failed with HTTP ${response.status}`);
         }
         // Saved before any byte lands, so a crash never leaves an
         // unidentified part that looks resumable.
@@ -492,6 +499,7 @@ export const directEngines = (
           Effect.tryPromise(async () => removeParts(await roots(), files)).pipe(
             Effect.ignore
           ),
+        release: () => Effect.void,
       }).pipe(
         Context.add(DownloadControl, {
           pause: (id) => control(id, 'pause'),

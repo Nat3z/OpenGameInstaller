@@ -270,3 +270,18 @@ test('only a trusted file may land outside the download roots', async () => {
     rmSync(elsewhere, { recursive: true, force: true });
   }
 });
+
+test('a dead link fails as not retryable', async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  server = Bun.serve({
+    port: 0,
+    fetch: () => new Response('gone', { status: 404 }),
+  });
+  expect(
+    await download(`http://127.0.0.1:${server.port}/x`, join(root, 'x'))
+  ).toEqual({
+    _tag: 'Failed',
+    error: 'Download failed with HTTP 404',
+    retryable: false,
+  });
+});

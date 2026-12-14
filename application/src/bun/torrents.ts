@@ -25,6 +25,8 @@ export type WebTorrentOptions = WebTorrent.Options & {
 /** Marks qBittorrent torrents this host added (not adopted, see `claimOf`). */
 const TAG = 'ogi';
 const POLL_MS = 500;
+/** How often a finished seed is polled (only its ratio still changes). */
+const SEED_POLL_MS = 15_000;
 /** Polls to wait for qBittorrent to list a torrent it accepted. */
 const LOOKUP_POLLS = 60;
 
@@ -49,6 +51,8 @@ type Client = {
    * with the installed game, so the pipeline decides what it owns.
    */
   readonly remove: () => Promise<void>;
+  /** Stops it writing, for a host shutdown; a restart resumes it. */
+  readonly halt: () => Promise<void>;
 };
 
 const finite = (value: number): number => (Number.isFinite(value) ? value : 0);
@@ -74,8 +78,8 @@ async function fetchTorrent(link: string): Promise<Uint8Array<ArrayBuffer>> {
 /**
  * Whether a torrent qBittorrent already has is ours to pick up (after a
  * restart). One the old backend (or the user) started is untagged: saving
- * into the same folder lets it be adopted, never removed. A different
- * folder is the user's.
+ * into the same folder lets it be adopted, and like ours it is only ever
+ * dropped with its files kept. A different folder is the user's.
  */
 export const claimOf = (
   existing: { readonly tags: string; readonly save_path: string },
@@ -86,18 +90,36 @@ export const claimOf = (
   return tags.includes(TAG) ? 'ours' : 'adopt';
 };
 
+const qbitClient = (settings: SettingsRow): QBittorrent =>
+  new QBittorrent({
+    baseUrl: `${settings.qbitHost}:${settings.qbitPort}`,
+    username: settings.qbitUsername,
+    password: settings.qbitPassword,
+    timeout: 10_000,
+  });
+
+/**
+ * Drops (keeping files) every torrent qBittorrent saves into `folder` that
+ * this host may touch: its own, or an adopted one. The user's own torrents
+ * elsewhere stay.
+ */
+async function releaseQbittorrent(
+  settings: SettingsRow,
+  folder: string
+): Promise<void> {
+  const client = qbitClient(settings);
+  for (const torrent of await client.listTorrents())
+    if (claimOf(torrent, folder) !== 'foreign')
+      await client.removeTorrent(torrent.hash, false);
+}
+
 async function qbittorrent(
   settings: SettingsRow,
   hash: string,
   source: string | Uint8Array<ArrayBuffer>,
   folder: string
 ): Promise<Client> {
-  const client = new QBittorrent({
-    baseUrl: `${settings.qbitHost}:${settings.qbitPort}`,
-    username: settings.qbitUsername,
-    password: settings.qbitPassword,
-    timeout: 10_000,
-  });
+  const client = qbitClient(settings);
   const find = async () => (await client.listTorrents({ hashes: hash }))[0];
 
   const existing = await find();
@@ -138,9 +160,12 @@ async function qbittorrent(
     resume: async () => {
       await client.startTorrent(hash);
     },
-    // An adopted torrent was never ours to drop; it stays in qBittorrent.
+    // Files always stay; the pipeline decides what it owns.
     remove: async () => {
-      if (claim === 'ours') await client.removeTorrent(hash, false);
+      await client.removeTorrent(hash, false);
+    },
+    halt: async () => {
+      await client.stopTorrent(hash);
     },
   };
 }
@@ -208,6 +233,7 @@ async function webtorrent(
       torrent.resume();
     },
     remove: () => destroy(torrent),
+    halt: () => destroy(torrent),
   };
 }
 
@@ -240,7 +266,10 @@ class TorrentJob {
     await this.report({ status: this.seeding ? 'seeding' : 'downloading' });
   }
 
-  /** A cancel drops the torrent (never its files); a shutdown leaves it. */
+  /**
+   * A cancel drops the torrent (never its files); a shutdown stops an
+   * unfinished one from writing and leaves it for the next start.
+   */
   end(reason: 'cancel' | 'shutdown'): void {
     this.stop ??= reason;
     this.wake.resolve();
@@ -275,7 +304,10 @@ class TorrentJob {
             this.downloaded.resolve({ _tag: 'Completed' });
           }
         } else {
-          const paused = this.paused || snapshot.paused;
+          // The client's own state wins: a torrent stopped or started there
+          // (or adopted while stopped) shows as it really is.
+          this.paused = snapshot.paused;
+          const paused = snapshot.paused;
           await this.report({
             status: paused ? 'paused' : 'downloading',
             progress: snapshot.progress,
@@ -284,14 +316,27 @@ class TorrentJob {
             ratio: snapshot.ratio,
           });
         }
-        await Promise.race([Bun.sleep(POLL_MS), this.wake.promise]);
+        await Promise.race([
+          Bun.sleep(this.seeding ? SEED_POLL_MS : POLL_MS),
+          this.wake.promise,
+        ]);
       }
     } catch (cause) {
-      if (!this.stop) outcome = { _tag: 'Failed', error: formatError(cause) };
+      if (!this.stop)
+        outcome = {
+          _tag: 'Failed',
+          error: formatError(cause),
+          retryable: true,
+        };
     }
-    if (this.stop === 'shutdown')
-      outcome = { _tag: 'Failed', error: 'The torrent engine stopped' };
-    else await this.client.remove().catch(() => {});
+    if (this.stop === 'shutdown') {
+      outcome = {
+        _tag: 'Failed',
+        error: 'The torrent engine stopped',
+        retryable: true,
+      };
+      if (!this.seeding) await this.client.halt().catch(() => {});
+    } else await this.client.remove().catch(() => {});
     // No-op once completed: a seed's end is not the download's outcome.
     this.downloaded.resolve(outcome);
   }
@@ -322,7 +367,7 @@ export const withTorrents = (
       const settings = yield* Settings;
       const active = new Map<
         string,
-        { hash: string; job: TorrentJob; done: Promise<void> }
+        { hash: string; folder: string; job: TorrentJob; done: Promise<void> }
       >();
       type Local = { client: WebTorrent.Instance; error?: string };
       let local: Local | undefined;
@@ -420,7 +465,7 @@ export const withTorrents = (
           );
           // Registered until seeding stops, so its controls still reach it.
           const done = job.run().finally(() => active.delete(id));
-          active.set(id, { hash, job, done });
+          active.set(id, { hash, folder: target, job, done });
           return { id, done: Effect.promise(() => job.downloaded.promise) };
         });
 
@@ -449,11 +494,31 @@ export const withTorrents = (
           });
         };
 
+      /**
+       * Before the pipeline deletes `folder`: the running job saving there
+       * ends, and qBittorrent drops any it still lists (after a restart no
+       * job is running for it).
+       */
+      const release = (folder: string) =>
+        Effect.gen(function* () {
+          for (const [id, task] of active)
+            if (samePath(task.folder, folder)) yield* cancel(id);
+          const current = yield* settings.get.pipe(Effect.option);
+          if (
+            current._tag === 'Some' &&
+            current.value.torrentClient === 'qbittorrent'
+          )
+            yield* Effect.tryPromise(() =>
+              releaseQbittorrent(current.value, folder)
+            ).pipe(Effect.ignore);
+        });
+
       return Context.make(Engines, {
         direct: engines.direct,
         torrent: start,
         cancel,
         discard: engines.discard,
+        release,
       }).pipe(
         Context.add(DownloadControl, {
           pause: route('pause'),

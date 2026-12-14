@@ -41,13 +41,6 @@ export let appUpdates = $state({
   updateSweepResolving: false,
 });
 
-export function queueRequiredReadd(appID: number, steamAppId?: number): void {
-  appUpdates.requiredReadds = [
-    ...appUpdates.requiredReadds.filter((entry) => entry.appID !== appID),
-    { appID, steamAppId },
-  ];
-}
-
 export function getRequiredReadd(appID: number): RequiredReadd | undefined {
   return appUpdates.requiredReadds.find((entry) => entry.appID === appID);
 }

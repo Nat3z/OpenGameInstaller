@@ -3,7 +3,6 @@ import type { LibraryInfo, SearchResult } from '@ogi-sdk/connect';
 import { formatError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
-import { ConfigurationBuilder } from 'ogi-addon/config';
 import { onDestroy, onMount, tick } from 'svelte';
 import { quintOut } from 'svelte/easing';
 import { fly, slide } from 'svelte/transition';
@@ -22,7 +21,6 @@ import {
   appUpdates,
   completeRequiredReadd,
   getRequiredReadd,
-  queueRequiredReadd,
   updatesManager,
 } from '@/frontend/states.svelte';
 import {
@@ -262,38 +260,21 @@ onDestroy(() => {
   clearHeaderBackButton();
 });
 
-function showUmuMigrationCompletePrompt() {
-  document.dispatchEvent(
-    new CustomEvent('input-asked', {
-      detail: {
-        config: new ConfigurationBuilder().build(false),
-        id: `umu-migration-complete-${libraryInfo.appID}`,
-        name: 'UMU Migration Complete',
-        description:
-          "Prefix migration is complete. Remove this game's existing Steam shortcut, then use Add to Steam in OpenGameInstaller so it can be re-added with UMU launch compatibility.",
-      },
-    })
-  );
-}
-
 async function migrateToUmu() {
   if (isMigratingToUmu) return;
   isMigratingToUmu = true;
 
   await runFrontendEffect(
     Effect.gen(function* () {
-      // The host finds and replaces the game's old Steam shortcut itself.
+      // The host finds and replaces the game's old Steam shortcut itself; if
+      // that fails the game keeps `steamShortcutReaddId` and the banner shows.
       yield* ogi.effect.library.migrateToUmu({ appID: libraryInfo.appID });
-
-      // Queue the Steam re-add so the existing banner appears.
-      queueRequiredReadd(libraryInfo.appID);
 
       createNotification({
         id: Math.random().toString(36).substring(7),
         type: 'success',
         message: 'Successfully migrated game prefix to UMU',
       });
-      showUmuMigrationCompletePrompt();
     }).pipe(
       Effect.catchAll((error) =>
         Effect.sync(() => {

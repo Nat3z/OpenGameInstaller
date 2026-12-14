@@ -36,11 +36,41 @@ let isWrapperLaunch = $state(false);
 const timeouts: ReturnType<typeof setTimeout>[] = [];
 let isMounted = false;
 let unsubscribeLaunchState: (() => void) | null = null;
+let unsubscribeReconnect: (() => void) | null = null;
+let quitHeld = false;
 
 // While held, a quit (e.g. Steam stopping the game) waits for the launch flow
 // so post-launch hooks still run before the app exits.
 function setQuitHold(active: boolean) {
+  quitHeld = active;
   runDetached(electronRpc.app.setQuitHold(active), 'Failed to set quit hold');
+}
+
+// The host runs post hooks itself (and finishes them before it stops), so
+// the hold ends with the game: on its exit, or, when it exited while the
+// host was unreachable (no exit event), on the reconnect that finds it gone.
+const onExit = (event: Event): void => {
+  if ((event as CustomEvent<{ id: number }>).detail.id === gameId)
+    setQuitHold(false);
+};
+
+function releaseHoldWithGame() {
+  document.addEventListener('game:exit', onExit);
+  let dropped = false;
+  unsubscribeReconnect = ogi.connection.subscribe((status) => {
+    if (status !== 'connected') {
+      dropped = true;
+      return;
+    }
+    if (!dropped) return;
+    dropped = false;
+    void runFrontendEffect(
+      ogi.effect.library.running().pipe(Effect.either)
+    ).then((running) => {
+      if (running._tag === 'Right' && !running.right.includes(gameId))
+        setQuitHold(false);
+    });
+  });
 }
 
 onMount(async () => {
@@ -72,6 +102,7 @@ onMount(async () => {
     gameName = libraryInfo.name;
     status = 'running';
     setQuitHold(true);
+    releaseHoldWithGame();
 
     if (isHookOnly && hookType) {
       // Hook-only mode: the host runs one stage's addon hooks, no game.
@@ -201,6 +232,9 @@ onMount(async () => {
 
 onDestroy(() => {
   isMounted = false;
+  if (quitHeld) setQuitHold(false);
+  document.removeEventListener('game:exit', onExit);
+  unsubscribeReconnect?.();
   unsubscribeLaunchState?.();
   for (const id of timeouts) clearTimeout(id);
   timeouts.length = 0;

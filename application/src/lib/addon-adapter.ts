@@ -72,6 +72,7 @@ const describe = (connection: AddonConnection) => {
         description: info.description,
         storefronts: info.storefronts ?? [],
         events: connection.eventsAvailable.map(String),
+        configTemplate: connection.configTemplate,
       }
     : null;
 };

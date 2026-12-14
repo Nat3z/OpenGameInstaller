@@ -9,7 +9,7 @@ import {
   resolve,
 } from 'node:path';
 import type { AddonConnection } from '@ogi-sdk/addon-server';
-import type { ConfigurationFile } from '@ogi-sdk/connect';
+import type { ConfigurationFile, LibraryInfo } from '@ogi-sdk/connect';
 import { AddonHost, Events } from '@ogi-sdk/core';
 import { AddonError, formatError } from '@ogi-sdk/errors';
 import { Addon } from '@ogi-sdk/executor';
@@ -85,7 +85,7 @@ const readIcon = async (addonPath: string): Promise<string | null> => {
 export const addonHost = Layer.scoped(
   AddonHost,
   Effect.gen(function* () {
-    const { server, root, restart } = yield* AddonRuntime;
+    const { server, root, securityCheck, restart } = yield* AddonRuntime;
     const database = yield* Database;
     const events = yield* Events;
     const context = yield* Effect.context<Events>();
@@ -414,6 +414,40 @@ export const addonHost = Layer.scoped(
           );
           return { ok: true, errors: {} };
         }),
+
+      // A tracked deferred task, so `tasks` reports its progress and logs.
+      runTask: ({
+        addonId,
+        taskName,
+        manifest,
+        downloadPath,
+        name,
+        libraryInfo,
+      }) =>
+        connection(addonId).pipe(
+          Effect.flatMap((c) =>
+            c.deferred('task-run', [
+              {
+                taskName,
+                manifest: { ...manifest, __taskName: taskName },
+                downloadPath,
+                name,
+                libraryInfo: libraryInfo as LibraryInfo | undefined,
+              },
+            ])
+          ),
+          Effect.mapError((cause) =>
+            addonError(`Task failed: ${formatError(cause)}`, addonId)
+          ),
+          Effect.raceFirst(
+            addonDeadline(addonId, '30 minutes', () =>
+              addonError(`${addonId} did not finish ${taskName}`, addonId)
+            )
+          ),
+          Effect.asVoid
+        ),
+
+      securityCheck: () => Effect.succeed(securityCheck),
 
       tasks: () =>
         Effect.sync(() =>

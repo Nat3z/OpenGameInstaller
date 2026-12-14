@@ -87,6 +87,8 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
   {
     readonly server: AddonServer;
     readonly root: string;
+    /** False when settings disable the addon secret check. */
+    readonly securityCheck: boolean;
     /** Stops every addon process, then starts the installed ones again. */
     readonly restart: Effect.Effect<void>;
   }
@@ -129,11 +131,20 @@ export const addonRuntime = (directory: string) =>
           )
         : undefined;
 
+      // Read once: the addon server is built with it and lives for the host.
+      const securityCheck = !(yield* database.settings.get.pipe(
+        Effect.map((settings) => settings.disableSecretCheck),
+        Effect.orElseSucceed(() => false)
+      ));
+      if (!securityCheck)
+        logger.sync.warn(
+          'WARNING Security check is disabled. THIS IS A MAJOR SECURITY RISK.'
+        );
       const http = createServer();
       const server = new AddonServer({
         port: 0,
         localOnly: true,
-        securityCheck: true,
+        securityCheck,
         askInput: (title, description, config, id) =>
           prompts.ask({ _tag: 'Input', title, description, config }).pipe(
             Effect.map((answer) =>
@@ -206,7 +217,7 @@ export const addonRuntime = (directory: string) =>
         Addons,
         addonAdapter(() => server, database)
       ).pipe(
-        Context.add(AddonRuntime, { server, root, restart }),
+        Context.add(AddonRuntime, { server, root, securityCheck, restart }),
         Context.add(AddonCalls, addonCalls(lookup)),
         Context.add(LaunchHooks, {
           run: (libraryInfo, launchType) =>

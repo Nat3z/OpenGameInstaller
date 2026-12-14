@@ -291,6 +291,10 @@ describe('native extraction', () => {
     writeFileSync(join(inner, 'lib', 'libfoo.so'), '');
     symlinkSync('../lib/libfoo.so', join(inner, 'bin', 'libfoo.so'));
     symlinkSync(join(outside, 'keep'), join(inner, 'bin', 'escape'));
+    // Textually `game` itself, really its parent: `self` is `bin`.
+    symlinkSync('.', join(inner, 'bin', 'self'));
+    symlinkSync('self/../../..', join(inner, 'bin', 'chain'));
+    symlinkSync('missing', join(inner, 'bin', 'broken'));
     Bun.spawnSync(['tar', '-cf', join(folder, 'game.tar'), 'Inner'], {
       cwd: join(folder, 'src'),
     });
@@ -299,7 +303,10 @@ describe('native extraction', () => {
         f.extract('dl', join(folder, 'game.tar'), join(folder, 'game'))
       )
     );
-    expect(readdirSync(join(output, 'Inner', 'bin'))).toEqual(['libfoo.so']);
+    expect(readdirSync(join(output, 'Inner', 'bin')).sort()).toEqual([
+      'libfoo.so',
+      'self',
+    ]);
   });
 
   const sevenZip = ['7z', '7zz', '7za'].find((name) => Bun.which(name));

@@ -5,7 +5,6 @@ import {
   mkdir,
   mkdtemp,
   readdir,
-  readlink,
   realpath,
   rename,
   rm,
@@ -144,27 +143,29 @@ const exists = (path: string): Promise<boolean> =>
   );
 
 /**
- * Removes symlinks the archive pointed outside `root`: everything after
- * setup trusts that the game folder only refers to itself. Links between
- * its own folders (`bin/lib.so -> ../lib/lib.so`) stay.
+ * Removes symlinks the archive pointed outside `root`, or at nothing:
+ * everything after setup trusts that the game folder only refers to itself.
+ * Each is resolved for real, so a chain through other links (`a -> .`,
+ * `b -> a/a/../..`) can't sneak out. Links between its own folders
+ * (`bin/lib.so -> ../lib/lib.so`) stay.
  */
-const dropEscapingLinks = async (
-  root: string,
-  folder = root
-): Promise<string[]> => {
+const dropEscapingLinks = async (root: string): Promise<string[]> => {
+  const base = await realpath(root);
   const dropped: string[] = [];
-  for (const entry of await readdir(folder, { withFileTypes: true })) {
-    const path = join(folder, entry.name);
-    if (entry.isDirectory())
-      dropped.push(...(await dropEscapingLinks(root, path)));
-    if (!entry.isSymbolicLink()) continue;
-    const target = resolve(dirname(path), await readlink(path));
-    const child = relative(root, target);
-    if (child === '..' || child.startsWith(`..${sep}`) || isAbsolute(child)) {
-      await rm(path, { force: true });
-      dropped.push(path);
+  const walk = async (folder: string): Promise<void> => {
+    for (const entry of await readdir(folder, { withFileTypes: true })) {
+      const path = join(folder, entry.name);
+      if (entry.isDirectory()) await walk(path);
+      if (!entry.isSymbolicLink()) continue;
+      const target = await realpath(path).catch(() => null);
+      const child = target === null ? '..' : relative(base, target);
+      if (child === '..' || child.startsWith(`..${sep}`) || isAbsolute(child)) {
+        await rm(path, { force: true });
+        dropped.push(path);
+      }
     }
-  }
+  };
+  await walk(root);
   return dropped;
 };
 

@@ -212,11 +212,15 @@ test("the old backend's untagged torrent in the same folder is adopted", async (
     state: 'downloading',
   });
   const engines = await runtime.runPromise(Engines);
-  await runtime.runPromise(
+  const { id } = await runtime.runPromise(
     engines.torrent('magnet', magnet, join(root, 'game'))
   );
-  expect(calls).toContain('/torrents/addTags');
   expect(calls).not.toContain('/torrents/add');
+  // Not tagged, so never ours to remove, even after a restart.
+  await runtime.runPromise(engines.cancel(id));
+  expect(calls).not.toContain('/torrents/addTags');
+  expect(calls.some((call) => call.startsWith('/torrents/delete'))).toBe(false);
+  expect(torrents).toHaveLength(1);
 });
 
 test('an existing user torrent is never adopted or deleted', async () => {

@@ -19,7 +19,10 @@ import {
   setQuitHold,
   waitForQuitRelease,
 } from '@/electron/lib/quit-hold.js';
-import { flushRendererEvents } from '@/electron/lib/renderer-events.js';
+import {
+  flushRendererEvents,
+  publishShellEvent,
+} from '@/electron/lib/renderer-events.js';
 import {
   createSingleInstanceData,
   type LaunchForwardPayload,
@@ -428,6 +431,8 @@ async function handleRemoteLaunchRequest(
       return { success: true };
     }
     const wrapper = payload.wrapperCommand?.trim() || undefined;
+    // The window shows the game as launching until the host reports it.
+    publishShellEvent({ _tag: 'GameLaunchRequested', appID: payload.gameId });
     await library.launch({
       appID: payload.gameId,
       wrapper,
@@ -435,6 +440,8 @@ async function handleRemoteLaunchRequest(
     });
     return { success: true };
   } catch (error) {
+    if (!payload.noLaunch)
+      publishShellEvent({ _tag: 'GameLaunchFailed', appID: payload.gameId });
     return { success: false, error: formatError(error) };
   }
 }

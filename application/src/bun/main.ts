@@ -7,13 +7,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   AddonsHandlers,
   DownloadsHandlers,
   EventsHandlers,
-  findManifests,
   Launcher,
   LaunchHandlers,
   Library,
@@ -24,6 +22,7 @@ import {
   type ServerSocket,
 } from '@ogi-sdk/core';
 import { Context, Effect, Layer } from 'effect';
+import { dataDirectory } from './paths';
 import { hostServices } from './runtime';
 
 type SocketData = { message?: (text: string) => void; close?: () => void };
@@ -73,26 +72,13 @@ const removeOwnedFile = (path: string, contents: string) =>
   );
 
 const run = Effect.gen(function* () {
-  const directory = resolve(
-    process.env.OGI_DIRECTORY || join(homedir(), '.ogi', 'host')
-  );
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const roots = process.argv.slice(2);
-  if (!roots.length) {
-    const games = join(directory, 'games');
-    mkdirSync(games, { recursive: true, mode: 0o700 });
-    roots.push(games);
-  }
+  const directory = dataDirectory();
+  mkdirSync(directory, { recursive: true });
+  const roots = process.argv.slice(2).map((root) => resolve(root));
   for (const root of roots) {
     if (!statSync(root).isDirectory())
       throw new Error(`Not a game directory: ${root}`);
   }
-  const manifests = yield* findManifests(roots);
-  const games = manifests.map(({ game }) => game);
-  if (new Set(games.map((game) => game.appID)).size !== games.length)
-    throw new Error(
-      'Duplicate app IDs in game folders. Select a single installation of each game.'
-    );
 
   const token = randomBytes(32).toString('hex');
   const file = join(directory, 'client.json');
@@ -122,7 +108,7 @@ const run = Effect.gen(function* () {
       );
     rmSync(file);
   }
-  const services = yield* Layer.build(hostServices(directory, games));
+  const services = yield* Layer.build(hostServices(directory, roots));
   const server = yield* OGIServer.make({
     token,
     implementations: [

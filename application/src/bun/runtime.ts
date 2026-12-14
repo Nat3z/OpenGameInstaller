@@ -1,4 +1,3 @@
-import { join } from 'node:path';
 import {
   DownloadsLive,
   EventsLive,
@@ -8,7 +7,7 @@ import {
   PromptsLive,
   SleepLock,
 } from '@ogi-sdk/core';
-import { Effect, Layer, Schema } from 'effect';
+import { Effect, Layer } from 'effect';
 import { debridFromSettings, torrentMode } from '../lib/debrid';
 import { addonRuntime } from './addons';
 import { directEngines } from './engines';
@@ -16,30 +15,6 @@ import { nativeLaunch } from './library';
 import { nativeSetup } from './setup';
 import { Settings, storage } from './storage';
 import { withTorrents } from './torrents';
-
-// Only the host controls filesystem locations. Provider settings are local
-// and never sent to frontends or included in the websocket credentials.
-const ProviderSettings = Schema.parseJson(
-  Schema.Struct({
-    torrentClient: Schema.Literal(
-      'disable',
-      'qbittorrent',
-      'webtorrent',
-      'real-debrid',
-      'all-debrid',
-      'torbox',
-      'premiumize'
-    ),
-    qbitHost: Schema.optional(Schema.String),
-    qbitPort: Schema.optional(Schema.String),
-    qbitUsername: Schema.optional(Schema.String),
-    qbitPassword: Schema.optional(Schema.String),
-    debridApiKey: Schema.optional(Schema.String),
-    alldebridApiKey: Schema.optional(Schema.String),
-    premiumizeApiKey: Schema.optional(Schema.String),
-    torboxApiKey: Schema.optional(Schema.String),
-  })
-);
 
 const sleepLock = Layer.scoped(
   SleepLock,
@@ -75,51 +50,37 @@ const sleepLock = Layer.scoped(
   })
 );
 
-export const hostServices = (
-  directory: string,
-  games: Parameters<typeof storage>[1]
-) => {
-  const root = join(directory, 'games');
+/** Every host service, downloading into the profile's download location. */
+export const hostServices = (directory: string, roots: readonly string[]) => {
   const base = Layer.mergeAll(
-    storage(directory, games),
+    storage(directory, roots),
     EventsLive,
     PromptsLive,
     DownloadsLive
   );
-  const settings = Layer.effectDiscard(
+  // Read once at startup, like the desktop app's download manager.
+  const adapters = Layer.unwrapEffect(
     Effect.gen(function* () {
-      const file = Bun.file(join(directory, 'providers.json'));
-      if (yield* Effect.promise(() => file.exists())) {
-        const values = yield* Schema.decode(ProviderSettings)(
-          yield* Effect.tryPromise(() => file.text())
-        );
-        yield* (yield* Settings).update(values);
-      }
+      const settings = yield* Settings;
+      const root = (yield* settings.get).fileDownloadLocation;
+      return Layer.mergeAll(
+        addonRuntime(directory),
+        withTorrents(root, directEngines(root)),
+        debridFromSettings(directory),
+        nativeSetup(root),
+        sleepLock,
+        Layer.succeed(PipelineConfig, {
+          get: settings.get.pipe(
+            Effect.map(({ torrentClient }) => ({
+              downloadRoot: root,
+              torrents: torrentMode(torrentClient),
+            })),
+            Effect.orDie
+          ),
+        })
+      );
     })
-  );
-  const adapters = Layer.mergeAll(
-    addonRuntime(directory),
-    withTorrents(root, directEngines(root)),
-    debridFromSettings(directory),
-    nativeSetup(root),
-    sleepLock,
-    Layer.effect(
-      PipelineConfig,
-      Effect.map(Settings, (settings) => ({
-        get: settings.get.pipe(
-          Effect.map(({ torrentClient }) => ({
-            downloadRoot: root,
-            torrents: torrentMode(torrentClient),
-          })),
-          Effect.orDie
-        ),
-      }))
-    )
-  ).pipe(
-    Layer.provideMerge(
-      Layer.merge(LibraryLive, settings).pipe(Layer.provideMerge(base))
-    )
-  );
+  ).pipe(Layer.provideMerge(LibraryLive.pipe(Layer.provideMerge(base))));
   return Layer.merge(PipelineLive, nativeLaunch).pipe(
     Layer.provideMerge(adapters)
   );

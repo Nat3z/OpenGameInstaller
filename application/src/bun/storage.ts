@@ -1,12 +1,13 @@
 import { Database as Sqlite } from 'bun:sqlite';
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
-import { DownloadStore, LibraryStore } from '@ogi-sdk/core';
+import { DownloadStore, findManifests, LibraryStore } from '@ogi-sdk/core';
 import { DatabaseError, DownloadError } from '@ogi-sdk/errors';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect, Layer } from 'effect';
-import { AppDatabase } from '../electron/database/database.js';
+import { AppDatabase } from '../lib/database/database.js';
+import { DATABASE_FILENAME, prepareProfile } from '../lib/database/profile.js';
 import { Database, makeDatabase } from '../lib/database-service.js';
 import { toPersistedDownload } from '../lib/download-state.js';
 import { Settings, SettingsLive } from '../lib/settings-service.js';
@@ -16,16 +17,15 @@ export { Database, Settings };
 const downloadStore = Layer.effect(
   DownloadStore,
   Effect.map(Database, ({ downloads, settings }) => ({
-    // The Bun profile has only pipeline records. A failed read must stop
-    // startup, otherwise the pipeline might start a second job for a game.
+    // A failed read must stop startup, otherwise the pipeline might start a
+    // second job for a game. Desktop downloads without a pipeline record
+    // belong to Electron's own download manager and are left alone.
     list: downloads.list.pipe(
       Effect.orDie,
       Effect.map((rows) =>
-        rows.map(({ downloadInfo, id }) => {
-          if (!downloadInfo.pipeline)
-            throw new Error(`Missing pipeline record for ${id}`);
-          return downloadInfo.pipeline;
-        })
+        rows.flatMap(({ downloadInfo }) =>
+          downloadInfo.pipeline ? [downloadInfo.pipeline] : []
+        )
       )
     ),
     save: (record) =>
@@ -46,46 +46,30 @@ const downloadStore = Layer.effect(
   }))
 );
 
-const importManifests = (
-  db: AppDatabase,
-  root: string,
-  games: readonly LibraryInfo[]
-): void => {
-  // Only games in this profile are installed here. Other roots are a
-  // per-run selection, refreshed on each scan without touching their files.
-  const owned = (game: LibraryInfo) => {
-    const path = resolve(game.cwd);
-    return path === root || path.startsWith(root + sep);
-  };
-  const scanned = new Set(games.map((game) => game.appID));
-  for (const game of db.listGames()) {
-    if (!owned(game) && !scanned.has(game.appID))
-      db.stageGameRemoval(game.appID).commit();
-  }
+const importManifests = (db: AppDatabase, games: readonly LibraryInfo[]) => {
+  // The library is shared with the desktop app, so scans only add games.
+  // A delayed manifest write must not undo an install or update; a moved
+  // installation can still be rediscovered if its old folder disappeared.
   for (const game of games) {
     const current = db.getGame(game.appID);
-    // A delayed manifest write must not undo an install or update. A moved
-    // installation can still be rediscovered if its old folder disappeared.
-    if (
-      current &&
-      owned(current) &&
-      (current.cwd === game.cwd || existsSync(current.cwd))
-    )
+    if (current && (current.cwd === game.cwd || existsSync(current.cwd)))
       continue;
     db.saveGame(game);
   }
 };
 
-/** The desktop schema and services, with a private Bun SQLite connection. */
+/**
+ * The desktop profile's ogi.sqlite, opened and migrated the same way Electron
+ * does. Games found under the download location and `roots` join the library.
+ */
 export const storage = (
   directory: string,
-  games: readonly LibraryInfo[]
+  roots: readonly string[] = []
 ): Layer.Layer<
   Database | Settings | LibraryStore | DownloadStore,
   DatabaseError
 > => {
-  const filename = join(directory, 'host.sqlite');
-  const root = resolve(directory, 'games');
+  const filename = join(directory, DATABASE_FILENAME);
   const onError = (cause: unknown) =>
     new DatabaseError({
       message: `Could not open ${filename}: ${String(cause)}`,
@@ -98,36 +82,41 @@ export const storage = (
       const client = yield* Effect.acquireRelease(
         Effect.try({
           try: () => {
-            mkdirSync(root, { recursive: true, mode: 0o700 });
+            mkdirSync(directory, { recursive: true });
             return new Sqlite(filename);
           },
           catch: onError,
         }),
         (client) => Effect.sync(() => client.close())
       );
-      return yield* Effect.try({
+      const db = yield* Effect.try({
         try: () => {
-          chmodSync(filename, 0o600);
-          client.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000');
+          client.exec(
+            'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000'
+          );
           const db = new AppDatabase(
             drizzle(client),
             join(import.meta.dir, '../../drizzle')
           );
-          db.transaction(() => {
-            const settings = db.getSettings();
-            if (settings.fileDownloadLocation !== root)
-              db.updateSettings({
-                fileDownloadLocation: root,
-                ...(settings.fileDownloadLocation === './downloads' && {
-                  torrentClient: 'disable',
-                }),
-              });
-            importManifests(db, root, games);
-          });
-          return makeDatabase(() => db);
+          prepareProfile(directory, db);
+          return db;
         },
         catch: onError,
       });
+      const found = yield* findManifests([
+        db.getSettings().fileDownloadLocation,
+        ...roots,
+      ]);
+      const games = found.map(({ game }) => game);
+      if (new Set(games.map((game) => game.appID)).size !== games.length)
+        return yield* onError(
+          'Duplicate app IDs in game folders. Select a single installation of each game.'
+        );
+      yield* Effect.try({
+        try: () => db.transaction(() => importManifests(db, games)),
+        catch: onError,
+      });
+      return makeDatabase(() => db);
     })
   );
   return Layer.mergeAll(

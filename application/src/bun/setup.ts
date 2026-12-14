@@ -67,10 +67,14 @@ const nativeExtractor = (
   return (into) => [sevenZip, 'x', '-y', `-o${into}`, archive];
 };
 
-/** Runs a tar/7z command into a staging folder, then moves its entries out. */
+/**
+ * Runs a tar/7z command into a staging folder, then moves its entries out.
+ * An abort kills the command and settles only once it has exited.
+ */
 const extractNative = async (
   command: (into: string) => string[],
-  output: string
+  output: string,
+  signal: AbortSignal
 ): Promise<void> => {
   await mkdir(output, { recursive: true });
   const staging = await mkdtemp(join(output, '.ogi-extract-'));
@@ -78,8 +82,11 @@ const extractNative = async (
     const child = Bun.spawn(command(staging), {
       stdout: 'ignore',
       stderr: 'pipe',
+      signal,
     });
-    if ((await child.exited) !== 0)
+    const code = await child.exited;
+    signal.throwIfAborted();
+    if (code !== 0)
       throw new Error(
         `Extraction failed: ${(await new Response(child.stderr).text()).trim()}`
       );
@@ -100,6 +107,29 @@ const fsTry = <A>(path: string, run: () => Promise<A>) =>
     try: run,
     catch: (cause) =>
       new FileSystemError({ message: formatError(cause), path, cause }),
+  });
+
+/**
+ * Like `fsTry` for work that spawns a process: an interrupt (a cancel)
+ * aborts it and waits until it settles, so nothing writes into a folder the
+ * cancel is about to delete.
+ */
+const abortable = <A>(path: string, run: (signal: AbortSignal) => Promise<A>) =>
+  Effect.async<A, FileSystemError>((resume) => {
+    const controller = new AbortController();
+    const settled = run(controller.signal).then(
+      (value) => resume(Effect.succeed(value)),
+      (cause) =>
+        resume(
+          Effect.fail(
+            new FileSystemError({ message: formatError(cause), path, cause })
+          )
+        )
+    );
+    return Effect.promise(() => {
+      controller.abort();
+      return settled;
+    });
   });
 
 const isMissing = (error: unknown): boolean =>
@@ -260,29 +290,36 @@ export const nativeSetup = (
               phase: 'Extracting archive',
               progress: null,
             });
-            yield* fsTry(output, () => extractNative(command, output));
+            yield* abortable(output, (signal) =>
+              extractNative(command, output, signal)
+            );
           } else {
             // Per-file callbacks fire thousands of times; stage changes and
             // completion always get through.
             let last = 0;
             let lastStage = '';
-            yield* fsTry(output, () =>
-              extraction(source, output, (progress, stage) => {
-                const now = Date.now();
-                if (stage === lastStage && progress !== 1 && now - last < 100)
-                  return;
-                last = now;
-                lastStage = stage;
-                Effect.runFork(
-                  downloads.report(id, {
-                    phase:
-                      stage === 'moving'
-                        ? 'Moving files'
-                        : 'Extracting archive',
-                    progress,
-                  })
-                );
-              })
+            yield* abortable(output, (signal) =>
+              extraction(
+                source,
+                output,
+                (progress, stage) => {
+                  const now = Date.now();
+                  if (stage === lastStage && progress !== 1 && now - last < 100)
+                    return;
+                  last = now;
+                  lastStage = stage;
+                  Effect.runFork(
+                    downloads.report(id, {
+                      phase:
+                        stage === 'moving'
+                          ? 'Moving files'
+                          : 'Extracting archive',
+                      progress,
+                    })
+                  );
+                },
+                signal
+              )
             );
           }
           const dropped = yield* fsTry(output, async () => {

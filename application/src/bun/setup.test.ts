@@ -22,7 +22,7 @@ import {
   PromptsLive,
   SetupFiles,
 } from '@ogi-sdk/core';
-import { Effect, Layer } from 'effect';
+import { Effect, Fiber, Layer } from 'effect';
 import { Settings } from '../lib/settings-service';
 import { nativeSetup } from './setup';
 
@@ -234,6 +234,40 @@ const extractWith = async (kind: '7z' | 'tar', name: string) => {
   expect(readdirSync(output)).toEqual(['Inner']);
   expect(existsSync(join(output, 'Inner', 'run.sh'))).toBe(true);
 };
+
+describe('cancelled extraction', () => {
+  test('kills the extractor before the folder can be removed', async () => {
+    // A fake 7z that would keep writing: only a kill stops it.
+    const bin = join(outside, 'bin');
+    mkdirSync(bin);
+    const marker = join(outside, 'started');
+    writeFileSync(
+      join(bin, '7z'),
+      `#!/bin/sh\ntouch "${marker}"\nwhile :; do sleep 0.05; done\n`,
+      { mode: 0o755 }
+    );
+    const folder = join(root, 'Game');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'game.7z'), '');
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const fiber = Effect.runFork(
+        Effect.flatMap(files, (f) =>
+          f.extract('dl', join(folder, 'game.7z'), join(folder, 'game'))
+        ).pipe(Effect.provide(setupLayer()))
+      );
+      while (!existsSync(marker)) await Bun.sleep(10);
+      await Effect.runPromise(Fiber.interrupt(fiber));
+      const running = Bun.spawnSync(['pgrep', '-f', `${bin}/7z`]);
+      expect(running.stdout.toString().trim()).toBe('');
+      // Its staging folder is gone too, so nothing is left writing into it.
+      expect(readdirSync(join(folder, 'game'))).toEqual([]);
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+});
 
 describe('native extraction', () => {
   beforeEach(() => {

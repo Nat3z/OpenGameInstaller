@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
 import {
-  existsSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -27,6 +26,7 @@ import {
 } from '@ogi-sdk/core';
 import { Context, Effect, Layer } from 'effect';
 import { dataDirectory } from './paths';
+import { lockProfile, profileReplaced } from './profile-lock';
 import { hostServices } from './runtime';
 
 type SocketData = { message?: (text: string) => void; close?: () => void };
@@ -59,15 +59,6 @@ const listen = (serve: (socket: ServerSocket) => void) =>
     },
   });
 
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
-  }
-};
-
 const removeOwnedFile = (path: string, contents: string) =>
   Effect.addFinalizer(() =>
     Effect.try(() => {
@@ -88,30 +79,9 @@ const run = Effect.gen(function* () {
   const file = join(directory, 'client.json');
   // Reserve the profile before touching storage or starting addons. Publish
   // the endpoint only after all startup and recovery work has been scheduled.
-  const lock = join(directory, 'host.pid');
-  const pid = String(process.pid);
-  if (existsSync(lock)) {
-    const previous = Number(readFileSync(lock, 'utf8'));
-    if (Number.isSafeInteger(previous) && previous > 0 && !alive(previous))
-      rmSync(lock);
-  }
-  writeFileSync(lock, pid, { mode: 0o600, flag: 'wx' });
-  yield* removeOwnedFile(lock, pid);
-  if (existsSync(file)) {
-    const { hostPid } = JSON.parse(readFileSync(file, 'utf8')) as {
-      hostPid?: number;
-    };
-    if (
-      !hostPid ||
-      !Number.isSafeInteger(hostPid) ||
-      hostPid <= 0 ||
-      alive(hostPid)
-    )
-      throw new Error(
-        'This profile belongs to another host. Choose a separate OGI_DIRECTORY.'
-      );
-    rmSync(file);
-  }
+  yield* lockProfile(directory);
+  // Holding the lock means any client.json is a dead host's.
+  rmSync(file, { force: true });
   const services = yield* Layer.build(hostServices(directory, roots));
   const server = yield* OGIServer.make({
     token,
@@ -140,8 +110,19 @@ const run = Effect.gen(function* () {
   console.log(
     `OGI listening at ${url} · ${count} game${count === 1 ? '' : 's'} · OGI_DIRECTORY=${directory}`
   );
+  // A deleted or replaced profile (rm -rf while running) would leave this
+  // host writing to unlinked files next to a new host, so it stops instead.
+  const replaced = profileReplaced(directory);
   yield* Effect.async<void>((resume) => {
-    const stop = () => resume(Effect.void);
+    const stop = () => {
+      clearInterval(watch);
+      resume(Effect.void);
+    };
+    const watch = setInterval(() => {
+      if (!replaced()) return;
+      console.error('Profile directory was removed or replaced; stopping.');
+      stop();
+    }, 2000);
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
   });

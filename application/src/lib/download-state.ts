@@ -130,3 +130,114 @@ export type FailedSetup = {
   error: string;
   should: 'call-addon' | 'call-unrar' | 'call-unzip';
 };
+
+/** The request part of a renderer-era row (everything but live state). */
+const legacyRequest = (info: DownloadStatusAndInfo): DownloadRecord['request'] => {
+  const {
+    id: _id,
+    appID: _appID,
+    status: _status,
+    progress: _progress,
+    processingPhase: _phase,
+    error: _error,
+    usedDebridService: _debrid,
+    downloadPath: _path,
+    files,
+    downloadSpeed: _speed,
+    downloadSize: _size,
+    ratio: _ratio,
+    part: _part,
+    totalParts: _totalParts,
+    queuePosition: _queuePosition,
+    originalDownloadURL,
+    originalFiles,
+    pausedAt: _pausedAt,
+    isUpdate: _isUpdate,
+    updateVersion: _updateVersion,
+    isAddonDownload: _isAddonDownload,
+    ...request
+  } = info;
+  // A direct download's `files` were its request too (setup reads their
+  // names); a debrid one's `originalFiles` were, when it had them.
+  const requestFiles =
+    originalFiles ?? (info.downloadType === 'direct' ? files : undefined);
+  return {
+    ...request,
+    ...(originalDownloadURL ? { downloadURL: originalDownloadURL } : {}),
+    ...(requestFiles ? { files: requestFiles } : {}),
+  } as DownloadRecord['request'];
+};
+
+/** A renderer-era record, picked up where it was left. */
+const fromLegacy = (
+  info: DownloadStatusAndInfo,
+  step: DownloadRecord['step'],
+  extra: Partial<DownloadRecord> = {}
+): DownloadRecord => ({
+  id: info.id,
+  appID: info.appID,
+  request: legacyRequest(info),
+  update:
+    info.isUpdate && info.updateVersion
+      ? { version: info.updateVersion }
+      : undefined,
+  path: info.downloadPath,
+  files: info.files.map((file) => ({
+    link: file.downloadURL,
+    path: file.path ?? info.downloadPath,
+    headers: file.headers,
+  })),
+  debrid:
+    info.usedDebridService && info.usedDebridService !== 'none'
+      ? info.usedDebridService
+      : undefined,
+  step,
+  part: info.part,
+  retryCount: 0,
+  updatedAt: Date.now(),
+  ...extra,
+});
+
+const legacyStep: Record<FailedSetup['should'], DownloadRecord['step']> = {
+  'call-addon': 'setup',
+  'call-unrar': 'extract-rar',
+  'call-unzip': 'extract-zip',
+};
+
+/**
+ * Core's records from the `downloads` and `failed_setups` tables. Rows from
+ * before the pipeline still show up: a download as paused (it resumes by
+ * downloading again), a failed setup as a failed setup.
+ */
+export const toDownloadRecords = (
+  rows: readonly PersistedDownload[],
+  failed: readonly FailedSetup[]
+): DownloadRecord[] => {
+  const records = rows.flatMap((row): DownloadRecord[] => {
+    const info = row.downloadInfo;
+    if (info.pipeline) return [info.pipeline];
+    // Raw addon downloads never had a setup; nothing to resume into.
+    if (info.isAddonDownload || info.status === 'setup-complete') return [];
+    // The game is installed; only its redistributables were running. Pick up
+    // there (keeping a failure for retry), not with a fresh download.
+    const redist = row.redistributableInstall;
+    if (redist || info.status === 'installing-redistributables')
+      return [fromLegacy(info, 'redistributables', { error: redist?.error })];
+    return [fromLegacy(info, 'download')];
+  });
+  // A retried legacy setup was saved as a pipeline row; that one wins.
+  const known = new Set(records.map((record) => record.id));
+  return [
+    ...records,
+    ...failed
+      .filter((setup) => !known.has(setup.id))
+      .map((setup) =>
+        fromLegacy(setup.downloadInfo, legacyStep[setup.should], {
+          path: setup.setupData.path,
+          error: setup.error,
+          retryCount: setup.retryCount,
+          updatedAt: setup.timestamp,
+        })
+      ),
+  ];
+};

@@ -9,24 +9,22 @@ import { Effect, Layer } from 'effect';
 import { AppDatabase } from '../lib/database/database.js';
 import { DATABASE_FILENAME, prepareProfile } from '../lib/database/profile.js';
 import { Database, makeDatabase } from '../lib/database-service.js';
-import { toPersistedDownload } from '../lib/download-state.js';
+import {
+  toDownloadRecords,
+  toPersistedDownload,
+} from '../lib/download-state.js';
 import { Settings, SettingsLive } from '../lib/settings-service.js';
 
 export { Database, Settings };
 
 const downloadStore = Layer.effect(
   DownloadStore,
-  Effect.map(Database, ({ downloads, settings }) => ({
+  Effect.map(Database, ({ downloads, failedSetups, settings }) => ({
     // A failed read must stop startup, otherwise the pipeline might start a
-    // second job for a game. Desktop downloads without a pipeline record
-    // belong to Electron's own download manager and are left alone.
-    list: downloads.list.pipe(
+    // second job for a game. Rows from before the pipeline are converted.
+    list: Effect.all([downloads.list, failedSetups.list]).pipe(
       Effect.orDie,
-      Effect.map((rows) =>
-        rows.flatMap(({ downloadInfo }) =>
-          downloadInfo.pipeline ? [downloadInfo.pipeline] : []
-        )
-      )
+      Effect.map(([rows, failed]) => toDownloadRecords(rows, failed))
     ),
     save: (record) =>
       settings.get.pipe(
@@ -42,7 +40,11 @@ const downloadStore = Layer.effect(
             })
         )
       ),
-    remove: (id) => downloads.delete(id).pipe(Effect.orDie),
+    remove: (id) =>
+      Effect.all([downloads.delete(id), failedSetups.delete(id)]).pipe(
+        Effect.orDie,
+        Effect.asVoid
+      ),
   }))
 );
 

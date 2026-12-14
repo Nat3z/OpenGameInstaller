@@ -1,6 +1,6 @@
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { createNotification } from '@/frontend/store.svelte';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
@@ -22,19 +22,19 @@ export function addToSteam({
   return Effect.sync(() => {
     button.disabled = true;
   }).pipe(
-    Effect.flatMap(() => electronRpc.app.addToSteam(appID, oldSteamAppId)),
+    Effect.flatMap(() =>
+      ogi.effect.library.addToSteam({ appID, oldSteamAppId })
+    ),
     Effect.tap((result) =>
       Effect.sync(() => {
-        if (result.status === 'success') {
+        if (result._tag === 'Added') {
           onSuccess(result.warning);
           return;
         }
-
         createNotification({
           id: Math.random().toString(36).substring(7),
-          message:
-            result.status === 'cancelled' ? result.message : result.error,
-          type: result.status === 'cancelled' ? 'info' : 'error',
+          message: result.message,
+          type: 'info',
         });
       })
     ),

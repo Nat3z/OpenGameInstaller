@@ -1,3 +1,4 @@
+import type { GameRemoval } from '@ogi-sdk/client-kit';
 import type { BasicLibraryInfo } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Either, Schema } from 'effect';
@@ -16,7 +17,6 @@ import type {
   FailedSetup,
   RedistributableInstall,
 } from '@/lib/download-state';
-import type { GameRemovalProgress } from '@/lib/electron-rpc.js';
 import { DEFAULT_MARKETPLACE_SOURCES } from '@/lib/state';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
@@ -51,7 +51,7 @@ export type DeferredTask = {
 };
 
 /** Background game-file deletion started by a lazy library removal. */
-export type GameRemovalTask = GameRemovalProgress & { timestamp: number };
+export type GameRemovalTask = GameRemoval & { timestamp: number };
 
 export interface Notification {
   message: string;

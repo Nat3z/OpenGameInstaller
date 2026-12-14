@@ -1,4 +1,5 @@
 <script lang="ts">
+import type { LibraryEntry } from '@ogi-sdk/client-kit';
 import type { ConfigurationFile } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
@@ -12,8 +13,8 @@ import Modal from '@/frontend/components/modal/Modal.svelte';
 import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
 import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
 import {
   createNotification,
   notificationHistory,
@@ -31,11 +32,9 @@ let showEventsPerSec = $state(false);
 let showNotificationSideView = $state(false);
 let showInsertAppModal = $state(false);
 
-function insertDebugApp(
-  app: Parameters<typeof electronRpc.app.insertApp>[0]
-): Promise<void> {
+function insertDebugApp(app: LibraryEntry): Promise<void> {
   return runFrontendEffect(
-    electronRpc.app.insertApp(app).pipe(
+    ogi.effect.library.add(app).pipe(
       Effect.tap((result) =>
         Effect.sync(() => {
           const succeeded = result.includes('success');
@@ -219,7 +218,7 @@ onMount(() => {
       text="Insert Test App with Dependencies"
       variant="primary"
       onclick={async () => {
-        const mockAppData: Parameters<typeof electronRpc.app.insertApp>[0] = {
+        const mockAppData: LibraryEntry = {
           name: 'Test Game with Dependencies',
           version: '1.0.0',
           cwd: '/path/to/game',
@@ -249,7 +248,7 @@ onMount(() => {
       text="Insert Test App without Dependencies"
       variant="secondary"
       onclick={async () => {
-        const mockAppData: Parameters<typeof electronRpc.app.insertApp>[0] = {
+        const mockAppData: LibraryEntry = {
           name: 'Test Game (No Dependencies)',
           version: '1.0.0',
           cwd: '/path/to/game',

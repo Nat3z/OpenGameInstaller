@@ -1,4 +1,5 @@
 <script lang="ts">
+import type { FoundGame } from '@ogi-sdk/client-kit';
 import type { LibraryInfo } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { onDestroy, onMount, tick } from 'svelte';
@@ -21,7 +22,6 @@ import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import { updatesManager } from '@/frontend/states.svelte';
 import { createNotification, gameFocused } from '@/frontend/store.svelte';
-import type { FoundGame } from '@/lib/electron-rpc.js';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 const connection = ogi.connection;

@@ -18,6 +18,7 @@ import CheckboxModal from '@/frontend/components/modal/CheckboxModal.svelte';
 import InputModal from '@/frontend/components/modal/InputModal.svelte';
 import Modal from '@/frontend/components/modal/Modal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { addToSteam as addToSteamEffect } from '@/frontend/lib/core/steam';
 import { forgetGameDownloads } from '@/frontend/lib/downloads/protocol';
@@ -67,12 +68,12 @@ $effect(() => {
 $effect(() => {
   if (!canEditDllOverrides) return;
   runFrontendEffect(
-    electronRpc.app
-      .getSteamCompatibilityTools()
+    ogi.effect.tools
+      .compatibilityTools()
       .pipe(
         Effect.catchAll(() =>
           Effect.succeed(
-            [] as { id: string; name: string; installPath: string }[]
+            [] as readonly { id: string; name: string; installPath: string }[]
           )
         )
       )
@@ -220,14 +221,14 @@ async function removeFromList() {
   removeBusy = true;
   try {
     const result = await runFrontendEffect(
-      electronRpc.app.removeApp(gameInfo.appID)
+      ogi.effect.library.remove({ appID: gameInfo.appID })
     );
     showRemoveConfirm = false;
-    if (result.status !== 'success') {
+    if (result._tag === 'Cancelled') {
       createNotification({
         id: Math.random().toString(36).substring(7),
-        message: result.status === 'cancelled' ? result.message : result.error,
-        type: result.status === 'cancelled' ? 'info' : 'error',
+        message: result.message,
+        type: 'info',
       });
       return;
     }
@@ -235,10 +236,10 @@ async function removeFromList() {
     completeRequiredReadd(gameInfo.appID);
     void forgetGameDownloads(gameInfo.appID);
 
-    if (result.deletionTaskId) {
+    if (result.removalId) {
       // Files are deleted lazily in the background; keep the window open to
       // show progress. Closing it leaves the deletion visible as a task.
-      removalTaskId = result.deletionTaskId;
+      removalTaskId = result.removalId;
       if (result.warning) {
         createNotification({
           id: Math.random().toString(36).substring(7),

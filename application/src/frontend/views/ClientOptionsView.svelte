@@ -13,6 +13,7 @@ import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
 import RangeInput from '@/frontend/components/RangeInput.svelte';
 import ThemePicker from '@/frontend/components/ThemePicker.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import {
   settings,
@@ -535,7 +536,7 @@ async function installAddons() {
     return;
   }
   updateConfig();
-  await runFrontendEffect(electronRpc.installAddons(addons));
+  await runFrontendEffect(ogi.effect.addons.install({ links: addons }));
   isInstallingAddons = false;
 }
 
@@ -551,20 +552,20 @@ async function cleanAddons() {
     isCleaningAddons = false;
     return;
   }
-  await runFrontendEffect(electronRpc.cleanAddons(addons));
+  await runFrontendEffect(ogi.effect.addons.clean({ links: addons }));
   isCleaningAddons = false;
 }
 
 async function updateAddons() {
   isUpdatingAddons = true;
-  await runFrontendEffect(electronRpc.updateAddons());
+  await runFrontendEffect(ogi.effect.addons.update());
   isUpdatingAddons = false;
 }
 
 async function restartAddonServer() {
   isRestartingServer = true;
   await runFrontendEffect(
-    electronRpc.restartAddonServer().pipe(
+    ogi.effect.addons.restart().pipe(
       Effect.catchAll((error) =>
         logger.error('Failed to restart addon server:', error)
       ),
@@ -585,7 +586,7 @@ async function saveSteamGridDbKey(): Promise<void> {
     'steamgriddb-api-key'
   ) as HTMLInputElement | null;
   const saved = await runFrontendEffect(
-    electronRpc.oobe.setSteamGridDBKey(input?.value.trim() ?? '')
+    ogi.effect.tools.setSteamGridDBKey({ key: input?.value.trim() ?? '' })
   );
   if (saved) {
     doSteamGridDBReconfigure = false;
@@ -690,17 +691,19 @@ function handleCompatibilityToolChange(detail: { selectedId: string }) {
 }
 
 async function loadCompatibilityTools() {
-  const tools: { id: string; name: string }[] = await runFrontendEffect(
-    electronRpc.app
-      .getSteamCompatibilityTools()
-      .pipe(
-        Effect.catchAll((error) =>
-          logger
-            .error('Failed to list Steam compatibility tools:', error)
-            .pipe(Effect.as([]))
+  const tools: { id: string; name: string }[] = [
+    ...(await runFrontendEffect(
+      ogi.effect.tools
+        .compatibilityTools()
+        .pipe(
+          Effect.catchAll((error) =>
+            logger
+              .error('Failed to list Steam compatibility tools:', error)
+              .pipe(Effect.as([]))
+          )
         )
-      )
-  );
+    )),
+  ];
   // Keep a chosen tool selectable even if its directory is gone. The stored
   // default is skipped so an empty scan shows the no-tools hint.
   const storedTool = settings.steamCompatibilityTool;

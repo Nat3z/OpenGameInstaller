@@ -4,6 +4,7 @@ import {
   LaunchLive,
   type LaunchOptions,
   Library,
+  Prompts,
 } from '@ogi-sdk/core';
 import { LibraryError } from '@ogi-sdk/errors';
 import { Effect, Layer } from 'effect';
@@ -16,7 +17,9 @@ const nativeRunner = (dataDir: string) =>
   Layer.effect(
     GameRunner,
     Effect.gen(function* () {
-      const context = yield* Effect.context<Library | Events | Settings>();
+      const context = yield* Effect.context<
+        Library | Events | Settings | Prompts
+      >();
       return {
         start: (appID: number, options?: LaunchOptions) =>
           Effect.gen(function* () {

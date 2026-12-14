@@ -19,9 +19,11 @@ import {
   Installer,
   LibraryLive,
   LibraryStore,
+  PromptsLive,
   SetupFiles,
 } from '@ogi-sdk/core';
 import { Effect, Layer } from 'effect';
+import { Settings } from '../lib/settings-service';
 import { nativeSetup } from './setup';
 
 let root: string;
@@ -35,6 +37,9 @@ const run = <A, E>(effect: Effect.Effect<A, E, SetupFiles | Installer>) =>
         nativeSetup(root, root).pipe(
           Layer.provide(EventsLive),
           Layer.provide(DownloadsLive),
+          Layer.provide(PromptsLive),
+          // Only a Steam lookup reads settings; these tests never reach one.
+          Layer.provide(Layer.succeed(Settings, {} as Settings['Type'])),
           Layer.provide(
             LibraryLive.pipe(
               Layer.provide(

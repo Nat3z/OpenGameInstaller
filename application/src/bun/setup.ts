@@ -15,16 +15,15 @@ import {
   Events,
   Installer,
   Library,
+  Prompts,
   SetupFiles,
 } from '@ogi-sdk/core';
 import { FileSystemError, formatError, LibraryError } from '@ogi-sdk/errors';
 import { Effect, Layer } from 'effect';
 import { extraction } from 'ogi-addon';
-import {
-  installRedistributables,
-  migrateToUmu,
-  withUmuConfig,
-} from '../lib/umu';
+import { Settings } from '../lib/settings-service';
+import { installRedistributables, withUmuConfig } from '../lib/umu';
+import { ensureUmuGame } from './games';
 import { safePath } from './paths';
 
 /** Where an update parks a game's previous files until it succeeds. */
@@ -130,7 +129,11 @@ const dropEscapingLinks = async (
 export const nativeSetup = (
   root: string,
   dataDir: string
-): Layer.Layer<SetupFiles | Installer, never, Library | Downloads | Events> => {
+): Layer.Layer<
+  SetupFiles | Installer,
+  never,
+  Library | Downloads | Events | Settings | Prompts
+> => {
   const base = resolve(root);
   // Strict descendants only, so no step can ever act on the root itself.
   const guard = (path: string) => fsTry(path, () => safePath(base, path));
@@ -348,6 +351,9 @@ export const nativeSetup = (
       const library = yield* Library;
       const events = yield* Events;
       const downloads = yield* Downloads;
+      const context = yield* Effect.context<
+        Library | Events | Settings | Prompts
+      >();
       const save = (info: LibraryInfo) =>
         library.save(info).pipe(
           Effect.mapError(
@@ -407,18 +413,12 @@ export const nativeSetup = (
             };
             yield* launchable(appID, next);
             const configured = yield* configure(appID, next);
-            // A game turning Windows on Linux keeps any legacy Wine prefix.
+            // A game turning Windows on Linux keeps any legacy Wine prefix
+            // and Steam compatdata, and gets its Steam shortcut back.
             if (configured.umu && !existing.umu)
-              return yield* migrateToUmu(appID, dataDir, {
+              return yield* ensureUmuGame(appID, dataDir, {
                 updates: { ...next, umu: configured.umu },
-              }).pipe(
-                Effect.provideService(Library, library),
-                Effect.asVoid,
-                Effect.mapError(
-                  (error) =>
-                    new LibraryError({ gameId: appID, message: error.message })
-                )
-              );
+              }).pipe(Effect.provide(context), Effect.asVoid);
             yield* save(configured);
           }),
         redistributables: (appID: number, downloadId: string) =>

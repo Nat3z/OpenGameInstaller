@@ -98,28 +98,51 @@ const moveAside = async (from: string, to: string): Promise<boolean> => {
 };
 
 /**
- * Legacy Windows games (no `umu`) move onto UMU, keeping their Wine prefix,
- * before they launch or anything Proton-related runs.
+ * Legacy Windows games (no `umu`) move onto UMU, keeping their Wine prefix and
+ * Steam compatdata, before they launch or anything Proton-related runs. A game
+ * that had a Steam shortcut gets it back pointing at UMU (unless `readd` is
+ * off); if that fails it stays flagged for a manual re-add.
  */
 export const ensureUmuGame = (
   appID: number,
   dataDir: string,
-  oldSteamAppId?: number
+  options: {
+    oldSteamAppId?: number;
+    /** Applied with the migration (an update turning the game Windows). */
+    updates?: Partial<LibraryInfo>;
+    readd?: boolean;
+  } = {}
 ) =>
   Effect.gen(function* () {
     const game = yield* (yield* Library).require(appID);
-    if (
-      !isLinux() ||
-      game.umu ||
-      !game.launchExecutable.toLowerCase().endsWith('.exe')
-    )
-      return game;
-    const steamAppId = oldSteamAppId ?? (yield* findSteamAppIdForGame(appID));
-    return yield* migrateToUmu(appID, dataDir, {
+    const executable =
+      options.updates?.launchExecutable ?? game.launchExecutable;
+    const windows =
+      options.updates?.umu !== undefined ||
+      executable.toLowerCase().endsWith('.exe');
+    if (!isLinux() || game.umu || !windows) return game;
+    const steamAppId =
+      options.oldSteamAppId ?? (yield* findSteamAppIdForGame(appID));
+    const migrated = yield* migrateToUmu(appID, dataDir, {
       oldSteamAppId: steamAppId,
       compatDataDir:
         steamAppId === undefined ? undefined : getCompatDataDir(steamAppId),
+      updates: options.updates,
     });
+    if (steamAppId === undefined || options.readd === false) return migrated;
+    const readded = yield* Effect.either(
+      runSteamMutation('add', { appID, oldSteamAppId: steamAppId })
+    );
+    if (readded._tag === 'Left')
+      yield* notify(
+        'warning',
+        `${migrated.name} moved to UMU, but its Steam shortcut could not be updated: ${readded.left.message}`
+      );
+    else if (readded.right.status === 'cancelled')
+      logger.sync.warn(
+        `[umu] Steam shortcut re-add for ${appID} was cancelled; it stays flagged for a re-add`
+      );
+    return yield* (yield* Library).require(appID);
   }).pipe(Effect.mapError(asLibraryError(appID)));
 
 /**
@@ -583,7 +606,10 @@ export const games = (dataDir: string) =>
           Effect.gen(function* () {
             if (!isLinux())
               return yield* fail('Only available on Linux', appID);
-            yield* ensureUmuGame(appID, dataDir, oldSteamAppId);
+            yield* ensureUmuGame(appID, dataDir, {
+              oldSteamAppId,
+              readd: false,
+            });
             return toShortcutResult(
               yield* runSteamMutation('add', { appID, oldSteamAppId })
             );

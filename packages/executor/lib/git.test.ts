@@ -49,6 +49,17 @@ afterEach(() => {
 });
 
 describe('Git refs', () => {
+  test('fetch reports whether the upstream moved past HEAD', async () => {
+    const { sourcePath, clonePath } = await createRepository();
+    const git = new Git({ path: clonePath });
+    expect((await Effect.runPromise(git.fetch())).alreadyUpToDate).toBe(true);
+
+    await Bun.write(join(sourcePath, 'addon.json'), '{"v":2}');
+    runGit(sourcePath, ['commit', '-am', 'update']);
+    runGit(sourcePath, ['push', 'origin', 'HEAD:main']);
+    expect((await Effect.runPromise(git.fetch())).alreadyUpToDate).toBe(false);
+  });
+
   test('ignores Steam loader injection when parsing Git output', async () => {
     const { clonePath } = await createRepository();
     const expectedHash = runGit(clonePath, ['rev-parse', 'HEAD']);

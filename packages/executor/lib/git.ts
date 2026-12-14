@@ -65,7 +65,7 @@ const runGitProcess = (
             )
           );
         } else {
-          // Git progress and "Already up to date" often land on stderr.
+          // Git progress often lands on stderr.
           resume(Effect.succeed((stdout + stderr).trim()));
         }
       });
@@ -104,16 +104,23 @@ export class Git {
     return runGitProcess(dirname(target), args, 'clone').pipe(Effect.asVoid);
   }
 
+  /**
+   * Fetches, then compares HEAD with its upstream (`git fetch` never says
+   * "Already up to date"; only a merge does). A checkout with no upstream
+   * (detached, or a local branch) has nothing to pull, so it is up to date.
+   */
   public fetch(
     extraArgs: string[] = []
   ): Effect.Effect<{ readonly alreadyUpToDate: boolean }, AddonError> {
-    return this.execGit(['fetch', ...extraArgs], 'fetch').pipe(
-      Effect.map((result) => ({
-        alreadyUpToDate:
-          result.includes('Already up to date.') ||
-          result.includes('Already up-to-date.'),
-      }))
-    );
+    return Effect.gen(this, function* () {
+      yield* this.execGit(['fetch', ...extraArgs], 'fetch');
+      const upstream = yield* this.execGit(
+        ['rev-parse', '--verify', '--quiet', '@{upstream}'],
+        'resolve upstream'
+      ).pipe(Effect.orElseSucceed(() => undefined));
+      if (!upstream) return { alreadyUpToDate: true };
+      return { alreadyUpToDate: upstream === (yield* this.getCurrentHash()) };
+    });
   }
 
   public fetchRef(

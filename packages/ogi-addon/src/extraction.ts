@@ -20,6 +20,8 @@ const logger = createLogger(LOGGER_PREFIXES.addon);
 
 const sevenZipPath = 'C:\\Program Files\\7-Zip\\7z.exe';
 const progressPollIntervalMs = 150;
+/** How long an aborted extractor gets to exit before it is SIGKILLed. */
+const killDeadlineMs = 5000;
 type ExtractionError = FileSystemError | PlatformError;
 
 export type ExtractionProgress = number | null;
@@ -80,13 +82,19 @@ const waitForChildProcess = (
     child.once('error', onError);
     child.once('close', onClose);
     // An interrupt settles only once the child is gone, so nothing writes
-    // into a folder the caller is about to delete.
+    // into a folder the caller is about to delete. One that ignores the
+    // polite signal is killed outright after a deadline.
     return Effect.async<void>((exited) => {
       cleanup();
       if (child.exitCode !== null || child.signalCode !== null)
         return exited(Effect.void);
-      child.once('close', () => exited(Effect.void));
-      child.once('error', () => exited(Effect.void));
+      const deadline = setTimeout(() => child.kill('SIGKILL'), killDeadlineMs);
+      const done = (): void => {
+        clearTimeout(deadline);
+        exited(Effect.void);
+      };
+      child.once('close', done);
+      child.once('error', done);
       child.kill();
     });
   });

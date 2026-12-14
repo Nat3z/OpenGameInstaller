@@ -172,6 +172,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       const engines = yield* Engines;
       const files = yield* SetupFiles;
       const fibers = yield* FiberMap.make<string>();
+      // One transfer at a time, like the old download queue; the rest wait
+      // as queued. Later steps (extract, setup) run alongside.
+      const transfers = yield* Effect.makeSemaphore(1);
       // Runs before the fibers are interrupted: a shutdown leaves engines to
       // their own finalizers, which keep partial files for the next start.
       let closing = false;
@@ -360,6 +363,12 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
         !record.debrid && isTorrentType(record.request.downloadType);
 
       const download = (record: DownloadRecord) =>
+        Effect.gen(function* () {
+          yield* show(record, 'queued');
+          return yield* transfers.withPermits(1)(transfer(record));
+        });
+
+      const transfer = (record: DownloadRecord) =>
         Effect.gen(function* () {
           // Starting and aliasing can't be interrupted apart: a cancel during
           // the handshake would otherwise leave an engine nobody can find.

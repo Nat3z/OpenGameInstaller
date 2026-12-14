@@ -647,6 +647,23 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test('transfers run one at a time; the next waits as queued', async () => {
+    const h = harness({ engine: 'hold' });
+    const first = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    const second = await h.pipeline((p) =>
+      p.enqueue({ appID: 8, request: direct })
+    );
+    await h.until(first, (d) => d.status === 'downloading');
+    await h.until(second, (d) => d.status === 'queued');
+    expect(h.calls.filter((call) => call.startsWith('direct'))).toHaveLength(1);
+    await Effect.runPromise(Deferred.succeed(h.release, { _tag: 'Completed' }));
+    await h.until(second, (d) => d.status === 'completed');
+    expect(h.calls.filter((call) => call.startsWith('direct'))).toHaveLength(2);
+    await h.runtime.dispose();
+  });
+
   test('a second download of the same game is refused', async () => {
     const h = harness({ engine: 'hold' });
     const id = await h.pipeline((p) =>

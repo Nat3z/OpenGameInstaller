@@ -139,8 +139,29 @@ export const LibraryGroup = group('library', {
     snapshot: Schema.Array(LibraryEntry),
     update: LibraryChange,
   }),
-  /** Runs pre hooks, starts the game; post hooks run when it exits. */
-  launch: call({ params: AppID, result: Schema.Void }),
+  /**
+   * Runs pre hooks, starts the game; post hooks run when it exits.
+   * `wrapper` is a Steam launch command (`... waitforexitandrun ...`) to run
+   * the game under; `env` is added to the game's environment.
+   */
+  launch: call({
+    params: Schema.Struct({
+      appID: Schema.Number,
+      wrapper: Schema.optional(Schema.String),
+      env: Schema.optional(
+        Schema.Record({ key: Schema.String, value: Schema.String })
+      ),
+    }),
+    result: Schema.Void,
+  }),
+  /** Runs only the addon hooks of one stage, for hook-only Steam launches. */
+  hooks: call({
+    params: Schema.Struct({
+      appID: Schema.Number,
+      stage: Schema.Literal('pre', 'post'),
+    }),
+    result: Schema.Void,
+  }),
   /** Saves an installed game and prepares it to run (UMU prefix, redists). */
   add: call({ params: LibraryEntry, result: AddOutcome }),
   configure: call({ params: GameConfig, result: Schema.Void }),

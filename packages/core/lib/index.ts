@@ -37,6 +37,7 @@ export {
   LaunchHooks,
   type LaunchHooksShape,
   LaunchLive,
+  type LaunchOptions,
 } from './launch/launch';
 export * from './library/delete-guards';
 export { Games, GamesHandlers, type GamesShape } from './library/games';

@@ -2,7 +2,8 @@ import type { LibraryInfo } from '@ogi-sdk/connect';
 import { LibraryError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { LibraryGroup } from '@ogi-sdk/protocol';
-import { Context, Effect, FiberSet, Layer, Stream } from 'effect';
+import { Context, Effect, FiberSet, Layer, Option, Stream } from 'effect';
+import { Events } from '../events/events';
 import { Library } from '../library/library';
 import { Prompts } from '../prompts/prompts';
 import { type Implementation, implement } from '../server/router';
@@ -30,8 +31,17 @@ export class LaunchHooks extends Context.Tag('@ogi-sdk/core/LaunchHooks')<
  * reports start and exit through `Library.notifyLaunched/notifyExited`,
  * which is what triggers post-launch hooks.
  */
+export type LaunchOptions = {
+  /** A Steam launch command to run the game under. */
+  readonly wrapper?: string;
+  readonly env?: Readonly<Record<string, string>>;
+};
+
 export type GameRunnerShape = {
-  readonly start: (appID: number) => Effect.Effect<void, LibraryError>;
+  readonly start: (
+    appID: number,
+    options?: LaunchOptions
+  ) => Effect.Effect<void, LibraryError>;
 };
 
 export class GameRunner extends Context.Tag('@ogi-sdk/core/GameRunner')<
@@ -46,8 +56,14 @@ export class GameRunner extends Context.Tag('@ogi-sdk/core/GameRunner')<
  */
 export type LauncherShape = {
   readonly launch: (
-    appID: number
+    appID: number,
+    options?: LaunchOptions
   ) => Effect.Effect<void, LibraryError, Library | Prompts>;
+  /** Runs one stage's hooks without launching (hook-only Steam launches). */
+  readonly hooks: (
+    appID: number,
+    stage: 'pre' | 'post'
+  ) => Effect.Effect<void, LibraryError>;
   /** Settles once no post hooks are running; a host awaits it before quitting. */
   readonly idle: Effect.Effect<void>;
 };
@@ -72,6 +88,7 @@ export const LaunchLive: Layer.Layer<
     const hooks = yield* LaunchHooks;
     const runner = yield* GameRunner;
     const library = yield* Library;
+    const events = yield* Effect.serviceOption(Events);
 
     // Post hooks in flight; they end with the layer, and `idle` waits on them.
     const ending = yield* FiberSet.make();
@@ -85,7 +102,14 @@ export const LaunchLive: Layer.Layer<
         ),
         // The game stays owned until here, so a relaunch can't run its pre
         // hooks (a save restore) while these (a save backup) still run.
-        Effect.ensuring(library.endHooks(appID))
+        Effect.ensuring(library.endHooks(appID)),
+        Effect.ensuring(
+          Option.match(events, {
+            onNone: () => Effect.void,
+            onSome: (events) =>
+              events.publish({ _tag: 'GameSessionEnded', appID }),
+          })
+        )
       );
 
     // Lives as long as the layer. `managed` exits come only from sessions
@@ -102,7 +126,7 @@ export const LaunchLive: Layer.Layer<
     );
 
     // Pre hooks (asking whether to go on if they fail), then the game.
-    const startClaimed = (game: LibraryInfo) =>
+    const startClaimed = (game: LibraryInfo, options?: LaunchOptions) =>
       Effect.gen(function* () {
         const pre = yield* Effect.either(hooks.run(game, 'pre'));
         if (pre._tag === 'Left') {
@@ -128,12 +152,19 @@ export const LaunchLive: Layer.Layer<
 
         // Once starting, finish: a client hanging up mid-start must not drop
         // the claim while the host can still spawn the game.
-        yield* Effect.uninterruptible(runner.start(game.appID));
+        yield* Effect.uninterruptible(runner.start(game.appID, options));
       });
 
     return {
       idle: FiberSet.awaitEmpty(ending),
-      launch: (appID) =>
+      hooks: (appID, stage) =>
+        library.require(appID).pipe(
+          Effect.mapError(
+            (cause) => new LibraryError({ message: cause.message, gameId: appID })
+          ),
+          Effect.flatMap((game) => hooks.run(game, stage))
+        ),
+      launch: (appID, options) =>
         Effect.gen(function* () {
           const game = yield* library.require(appID).pipe(
             Effect.mapError(
@@ -157,7 +188,7 @@ export const LaunchLive: Layer.Layer<
                 gameId: appID,
               })
             );
-          yield* startClaimed(game).pipe(
+          yield* startClaimed(game, options).pipe(
             // Whatever stops the launch (hooks, cancel, runner) frees the
             // claim; a game that did start keeps it (`releaseHooks` only drops
             // a claim still pending) until its own exit.
@@ -170,6 +201,8 @@ export const LaunchLive: Layer.Layer<
 
 export const LaunchHandlers: Implementation<Launcher | Library | Prompts> =
   implement<typeof LibraryGroup, Launcher | Library | Prompts>(LibraryGroup, {
-    launch: ({ appID }) =>
-      Effect.flatMap(Launcher, (launcher) => launcher.launch(appID)),
+    launch: ({ appID, ...options }) =>
+      Effect.flatMap(Launcher, (launcher) => launcher.launch(appID, options)),
+    hooks: ({ appID, stage }) =>
+      Effect.flatMap(Launcher, (launcher) => launcher.hooks(appID, stage)),
   });

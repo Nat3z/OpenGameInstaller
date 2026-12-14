@@ -225,7 +225,10 @@ that port answers. The app's host serves `/client` on that profile as usual
 (`client.json` has the url) and its addon server
 (`application/src/bun/addons.ts`) listens on that port and accepts that
 secret, so the dev addon is one of the host's own; its `input-asked` goes to
-core `Prompts`, so any client can answer.
+core `Prompts`, so any client can answer. `OGI_DEV_ADDONS` lists each dev
+addon's own secret and folder, so the host maps its connection to its
+`addon.json` (the icon). Releases before 5.0 have no Bun host, so for those
+`ogi dev` still hosts the addon server itself.
 
 ### Done: Bun host
 

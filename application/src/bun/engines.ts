@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { type FileHandle, mkdir, open, rename, rm } from 'node:fs/promises';
+import {
+  type FileHandle,
+  lstat,
+  mkdir,
+  open,
+  rename,
+  rm,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   DownloadControl,
@@ -43,6 +50,8 @@ class Transfer {
 
   async run(files: readonly FileJob[]): Promise<EngineOutcome> {
     const staged = new Map<string, string>();
+    /** Targets already swapped out, with where the original went. */
+    const replaced = new Map<string, string>();
     let completedBytes = 0;
     try {
       if (!files.length) throw new Error('No files to download');
@@ -66,21 +75,36 @@ class Transfer {
         }
       }
 
-      // A failed HTTP response must never replace a working installation.
+      // A failed HTTP response must never replace a working installation,
+      // so targets are all replaced or none: each one is set aside first
+      // and put back if a later one fails or the download is cancelled.
+      while (this.paused) await this.paused.promise;
+      if (this.cancelled) return { _tag: 'Cancelled' };
       for (const [target, temp] of staged) {
-        while (this.paused) await this.paused.promise;
-        if (this.cancelled) return { _tag: 'Cancelled' };
+        if (this.cancelled) throw new Error('Cancelled');
         await safePath(this.root, temp);
         await safePath(this.root, target);
+        const current = await lstat(target).catch(() => null);
+        if (current && !current.isFile())
+          throw new Error(`Not a file: ${target}`);
+        if (current) {
+          const backup = join(dirname(target), `.ogi-${randomUUID()}.bak`);
+          await rename(target, backup);
+          replaced.set(target, backup);
+        }
         await rename(temp, target);
         staged.delete(target);
       }
+      for (const backup of replaced.values()) await rm(backup, { force: true });
+      replaced.clear();
       return { _tag: 'Completed' };
     } catch (cause) {
       return this.cancelled
         ? { _tag: 'Cancelled' }
         : { _tag: 'Failed', error: formatError(cause) };
     } finally {
+      for (const [target, backup] of replaced)
+        await rename(backup, target).catch(() => {});
       for (const temp of staged.values()) {
         await safePath(this.root, temp)
           .then((path) => rm(path, { force: true }))

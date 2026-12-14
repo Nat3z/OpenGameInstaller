@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { mkdtemp, readdir, rm, stat, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -124,4 +124,16 @@ test('a symlinked parent cannot redirect a download outside the root', async () 
   );
   expect((await runtime.runPromise(done))._tag).toBe('Failed');
   expect(requests).toHaveLength(0);
+});
+
+test('a target that cannot be replaced restores the ones before it', async () => {
+  const engines = await runtime.runPromise(Engines);
+  const small = file('small');
+  const blocked = { ...file('small'), path: join(root, 'blocked') };
+  await Bun.write(small.path, 'existing');
+  await mkdir(join(blocked.path, 'inside'), { recursive: true });
+  const { done } = await runtime.runPromise(engines.direct([small, blocked]));
+  expect((await runtime.runPromise(done))._tag).toBe('Failed');
+  expect(await Bun.file(small.path).text()).toBe('existing');
+  expect((await readdir(root)).sort()).toEqual(['blocked', 'small']);
 });

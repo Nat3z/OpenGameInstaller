@@ -492,7 +492,7 @@ export const addonHost = Layer.scoped(
           Effect.asVoid
         ),
 
-      securityCheck: () => Effect.succeed(securityCheck),
+      securityCheck: () => securityCheck,
 
       tasks: () =>
         Effect.sync(() =>
@@ -509,39 +509,45 @@ export const addonHost = Layer.scoped(
           )
         ),
 
+      // In the lane, stopped: git and setup rewrite checkouts, and the
+      // settings read-modify-write can't interleave with another install.
+      // Leaving the lane starts the addons again.
       install: ({ links }) =>
-        Effect.gen(function* () {
-          let addons = yield* settingsLinks;
-          for (const raw of links.map((link) => link.trim()).filter(Boolean)) {
-            const link = yield* Effect.try({
-              try: () => parseAddonLink(raw),
-              catch: (cause) =>
-                addonError(`Invalid addon link ${raw}: ${String(cause)}`),
-            });
-            const result = yield* Effect.either(installOne(link));
-            if (result._tag === 'Left') {
-              logger.sync.error(
-                `[addons] Installing ${link.addonName} failed`,
-                result.left
-              );
+        whileStopped(
+          Effect.gen(function* () {
+            let addons = yield* settingsLinks;
+            for (const raw of links
+              .map((link) => link.trim())
+              .filter(Boolean)) {
+              const link = yield* Effect.try({
+                try: () => parseAddonLink(raw),
+                catch: (cause) =>
+                  addonError(`Invalid addon link ${raw}: ${String(cause)}`),
+              });
+              const result = yield* Effect.either(installOne(link));
+              if (result._tag === 'Left') {
+                logger.sync.error(
+                  `[addons] Installing ${link.addonName} failed`,
+                  result.left
+                );
+                yield* toast(
+                  'error',
+                  `An error occurred when installing ${link.addonName}`
+                );
+                continue;
+              }
               yield* toast(
-                'error',
-                `An error occurred when installing ${link.addonName}`
+                result.right ? 'success' : 'info',
+                result.right
+                  ? `Addon ${link.addonName} installed successfully.`
+                  : `Addon ${link.addonName} already installed and setup.`
               );
-              continue;
+              addons = replaceAddonLink(addons, link.normalized);
             }
-            yield* toast(
-              result.right ? 'success' : 'info',
-              result.right
-                ? `Addon ${link.addonName} installed successfully.`
-                : `Addon ${link.addonName} already installed and setup.`
-            );
-            addons = replaceAddonLink(addons, link.normalized);
-          }
-          yield* saveLinks(addons);
-          yield* restart;
-          return addons;
-        }),
+            yield* saveLinks(addons);
+            return addons;
+          })
+        ),
 
       update: () => update,
 

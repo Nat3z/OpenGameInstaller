@@ -1,11 +1,19 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { AddonConnection } from '@ogi-sdk/addon-server';
+import type { LibraryInfo } from '@ogi-sdk/connect';
 import { EventsLive, PromptsLive } from '@ogi-sdk/core';
 import { Effect, Layer } from 'effect';
-import { AddonRuntime, addonRuntime, devAddonServer } from './addons';
+import {
+  AddonRuntime,
+  addonRuntime,
+  devAddonServer,
+  installedFolders,
+  runLaunchHooks,
+} from './addons';
 import { storage } from './storage';
 
 let directory: string | undefined;
@@ -75,4 +83,66 @@ test("under ogi dev the host serves addons on the CLI's port and secret", async 
     )
   );
   expect(accepts).toBe(true);
+});
+
+test('only linked addons that finished setup start', async () => {
+  const profile = mkdtempSync(join(tmpdir(), 'ogi-addons-'));
+  directory = profile;
+  const root = join(profile, 'addons');
+  const addon = (path: string, installed: boolean) => {
+    mkdirSync(path, { recursive: true });
+    if (installed) writeFileSync(join(path, 'installation.log'), '');
+  };
+  addon(join(root, 'linked'), true);
+  addon(join(root, 'not-set-up'), false);
+  addon(join(root, 'unlinked'), true);
+  addon(join(profile, 'checkout'), true);
+  const folders = await Effect.runPromise(
+    installedFolders(root, [
+      'git@https://example.com/me/linked',
+      'git@https://example.com/me/not-set-up',
+      `local@${join(profile, 'checkout')}`,
+    ]).pipe(Effect.provide(EventsLive))
+  );
+  expect(folders.map(({ path }) => path).sort()).toEqual(
+    [join(root, 'linked'), join(profile, 'checkout')].sort()
+  );
+});
+
+test('every launch hook runs and their errors come back together', async () => {
+  const ran: string[] = [];
+  const addon = (
+    id: string,
+    events: string[],
+    statusError?: string
+  ): AddonConnection =>
+    ({
+      addonInfo: { id, name: id },
+      eventsAvailable: events,
+      events: {
+        launchApp: () =>
+          Effect.sync(() => {
+            ran.push(id);
+            return { statusError };
+          }),
+      },
+    }) as unknown as AddonConnection;
+  const result = await Effect.runPromise(
+    Effect.either(
+      runLaunchHooks(
+        [
+          addon('silent', []),
+          addon('broken', ['launch-app'], 'no saves'),
+          addon('other', ['launch-app'], 'offline'),
+          addon('fine', ['launch-app']),
+        ],
+        { appID: 1 } as LibraryInfo,
+        'pre'
+      )
+    )
+  );
+  expect(ran.sort()).toEqual(['broken', 'fine', 'other']);
+  expect(result._tag).toBe('Left');
+  if (result._tag === 'Left')
+    expect(result.left.message).toBe('broken: no saves\nother: offline');
 });

@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { type AddonConnection, AddonServer } from '@ogi-sdk/addon-server';
+import type { LibraryInfo } from '@ogi-sdk/connect';
 import {
   AddonCalls,
   Addons,
@@ -18,6 +20,7 @@ import { addonAdapter, addonCalls, readyAddon } from '../lib/addon-adapter';
 import { parseAddonLink } from '../lib/addon-links';
 import { addonDeadline, whileAsking } from '../lib/addon-prompts';
 import { Database } from '../lib/database-service';
+import { notify } from '../lib/umu';
 
 const logger = createLogger(LOGGER_PREFIXES.core);
 
@@ -61,8 +64,10 @@ const Overrides = Schema.parseJson(
   })
 );
 
-// An addon without `installation.log` (fresh restore, interrupted install)
-// runs its setup scripts once before it starts.
+const stripAnsi = (text: string): string =>
+  text.replace(new RegExp('\\x1b\\[[0-9;]*m', 'g'), '');
+
+/** Starts one installed addon and waits for it to connect. */
 const startAddon = (
   path: string,
   name: string,
@@ -71,17 +76,6 @@ const startAddon = (
 ) =>
   Effect.gen(function* () {
     const { scripts } = yield* Addon.Setup.loadAddonConfig(path);
-    const setup = new Addon.Setup({ path, name, scripts });
-    if (!(yield* setup.isInstalled())) {
-      logger.sync.info(`[addons] Setting up ${name}`);
-      const log = yield* setup.collectSetupLog();
-      yield* Effect.tryPromise(() =>
-        writeFile(
-          join(path, 'installation.log'),
-          log.replace(new RegExp('\\x1b\\[[0-9;]*m', 'g'), '')
-        )
-      );
-    }
     const secret = randomUUID();
     const addon = new Addon({ path, name, scripts, port, secret });
     server.allowSecret(secret);
@@ -118,8 +112,8 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
   {
     readonly server: AddonServer;
     readonly root: string;
-    /** False when settings disable the addon secret check. */
-    readonly securityCheck: boolean;
+    /** False when settings disabled the addon secret check at the last start. */
+    readonly securityCheck: Effect.Effect<boolean>;
     /** Stops every addon process, then starts the installed ones again. */
     readonly restart: Effect.Effect<void>;
     /** Runs `effect` with every addon stopped, then starts them again. */
@@ -130,19 +124,17 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
 >() {}
 
 /**
- * Addon folders to start: every folder under `root` (following links, e.g. a
- * dev checkout) plus each `local:` link in settings, which live elsewhere.
+ * Addon folders to start: each linked addon (its folder under `root`, or a
+ * `local:` link's own path) that finished setup, i.e. has `installation.log`.
+ * Setup only runs on install or update, never at startup.
  */
-const installedFolders = (root: string, links: readonly string[]) =>
-  Effect.tryPromise(async () => {
-    await mkdir(root, { recursive: true, mode: 0o700 });
+export const installedFolders = (
+  root: string,
+  links: readonly string[]
+): Effect.Effect<{ path: string; name: string }[], never, Events> =>
+  Effect.gen(function* () {
+    yield* Effect.promise(() => mkdir(root, { recursive: true, mode: 0o700 }));
     const folders = new Map<string, string>();
-    for (const entry of await readdir(root)) {
-      if (entry.startsWith('.')) continue;
-      const info = await stat(join(root, entry)).catch(() => null);
-      if (!info) logger.sync.warn(`[addons] Skipped broken link ${entry}`);
-      else if (info.isDirectory()) folders.set(resolve(root, entry), entry);
-    }
     for (const link of links) {
       let parsed: ReturnType<typeof parseAddonLink>;
       try {
@@ -150,13 +142,68 @@ const installedFolders = (root: string, links: readonly string[]) =>
       } catch {
         continue; // a bad link must not stop every other addon
       }
-      if (parsed.kind !== 'local') continue;
-      const info = await stat(parsed.path).catch(() => null);
-      if (info?.isDirectory())
-        folders.set(resolve(parsed.path), parsed.addonName);
-      else logger.sync.warn(`[addons] Local addon ${parsed.path} is missing`);
+      const path = resolve(
+        parsed.kind === 'local' ? parsed.path : join(root, parsed.addonName)
+      );
+      if (!existsSync(path)) {
+        logger.sync.error(`[addons] Addon ${path} does not exist`);
+        yield* notify('error', `Addon ${path} does not exist`);
+      } else if (!existsSync(join(path, 'installation.log')))
+        logger.sync.info(`[addons] Addon ${path} has not been installed yet`);
+      else folders.set(path, parsed.addonName);
     }
     return [...folders].map(([path, name]) => ({ path, name }));
+  });
+
+/**
+ * Runs every addon's `launch-app` hook for `stage`. Each one runs to the
+ * end; the errors of all that failed come back together.
+ */
+export const runLaunchHooks = (
+  connections: Iterable<AddonConnection>,
+  libraryInfo: LibraryInfo,
+  launchType: 'pre' | 'post'
+): Effect.Effect<void, LibraryError> =>
+  Effect.gen(function* () {
+    const hooked = [...connections].filter(
+      (connection) =>
+        connection.addonInfo?.id &&
+        connection.eventsAvailable.includes('launch-app')
+    );
+    const results = yield* Effect.forEach(
+      hooked,
+      (connection) => {
+        const id = connection.addonInfo!.id;
+        return connection.events.launchApp({ libraryInfo, launchType }).pipe(
+          Effect.raceFirst(
+            addonDeadline(
+              id,
+              '5 minutes',
+              () => new Error(`${id} launch hook timed out`)
+            )
+          ),
+          Effect.flatMap((reply) =>
+            reply.statusError
+              ? Effect.fail(new Error(reply.statusError))
+              : Effect.void
+          ),
+          Effect.mapError(
+            (cause) =>
+              `${connection.addonInfo?.name ?? id}: ${formatError(cause)}`
+          ),
+          Effect.either
+        );
+      },
+      { concurrency: 'unbounded' }
+    );
+    const errors = results.flatMap((result) =>
+      result._tag === 'Left' ? [result.left] : []
+    );
+    if (errors.length)
+      return yield* new LibraryError({
+        gameId: libraryInfo.appID,
+        message: errors.join('\n'),
+      });
   });
 
 /** A private addon server for this profile. Only the core API faces frontends. */
@@ -181,15 +228,20 @@ export const addonRuntime = (directory: string) =>
           )
         : undefined;
 
-      // Read once: the addon server is built with it and lives for the host.
-      const securityCheck = !(yield* database.settings.get.pipe(
-        Effect.map((settings) => settings.disableSecretCheck),
-        Effect.orElseSucceed(() => false)
-      ));
-      if (!securityCheck)
-        logger.sync.warn(
-          'WARNING Security check is disabled. THIS IS A MAJOR SECURITY RISK.'
-        );
+      // Read again on every (re)start, so the setting applies without a
+      // relaunch.
+      const readSecurityCheck = database.settings.get.pipe(
+        Effect.map((settings) => !settings.disableSecretCheck),
+        Effect.orElseSucceed(() => true),
+        Effect.tap((enabled) =>
+          enabled
+            ? Effect.void
+            : logger.warn(
+                'WARNING Security check is disabled. THIS IS A MAJOR SECURITY RISK.'
+              )
+        )
+      );
+      let securityCheck = yield* readSecurityCheck;
       const dev = devAddonServer();
       /** A started addon server on `port` (0 for any) and its http server. */
       const listen = (port: number) =>
@@ -232,6 +284,11 @@ export const addonRuntime = (directory: string) =>
           events.publish({ _tag: 'Notification', id, level: type, message })
         );
       });
+      const toast = (level: 'info' | 'error', message: string) =>
+        notify(level, message).pipe(Effect.provideService(Events, events));
+      server.on('disconnect', (reason) =>
+        Effect.runSync(toast('error', reason))
+      );
       const ready = (connection: AddonConnection) =>
         readyAddon(
           server,
@@ -250,14 +307,29 @@ export const addonRuntime = (directory: string) =>
           Effect.map((settings) => settings.addons),
           Effect.orElseSucceed((): readonly string[] => [])
         );
-        const folders = yield* installedFolders(root, links).pipe(Effect.orDie);
+        securityCheck = yield* readSecurityCheck;
+        server.setSecurityCheck(securityCheck);
+        const folders = yield* installedFolders(root, links).pipe(
+          Effect.provideService(Events, events)
+        );
         yield* Effect.forEach(
           folders,
           ({ path, name }) =>
             startAddon(path, name, server, address.port).pipe(
               Effect.flatMap(ready),
               Effect.catchAll((error) =>
-                logger.warn(`[addons] Skipped ${name}: ${formatError(error)}`)
+                Effect.gen(function* () {
+                  yield* logger.warn(
+                    `[addons] Failed to start ${name}: ${formatError(error)}`
+                  );
+                  yield* Effect.promise(() =>
+                    writeFile(
+                      join(path, 'run-crash.log'),
+                      stripAnsi(formatError(error))
+                    ).catch(() => {})
+                  );
+                  yield* toast('error', `Error running addon ${name}`);
+                })
               ),
               Scope.extend(processes)
             ),
@@ -266,19 +338,18 @@ export const addonRuntime = (directory: string) =>
         yield* events.publish({ _tag: 'AddonsStarted' });
         yield* events.publish({ _tag: 'AddonManifestsReady' });
       });
+      const stopAll = Effect.suspend(() => Scope.close(processes, Exit.void));
       const lane = yield* Effect.makeSemaphore(1);
       const whileStopped = <A, E>(effect: Effect.Effect<A, E>) =>
         lane.withPermits(1)(
           Effect.gen(function* () {
-            yield* Scope.close(processes, Exit.void);
+            yield* stopAll;
             processes = yield* Scope.make();
             return yield* effect;
           }).pipe(Effect.ensuring(startAll))
         );
       const restart = whileStopped(Effect.void);
-      yield* Effect.addFinalizer(() =>
-        Effect.suspend(() => Scope.close(processes, Exit.void))
-      );
+      yield* Effect.addFinalizer(() => stopAll);
       yield* lane.withPermits(1)(startAll);
 
       const lookup = (id: string) =>
@@ -297,44 +368,15 @@ export const addonRuntime = (directory: string) =>
         Context.add(AddonRuntime, {
           server,
           root,
-          securityCheck,
+          securityCheck: Effect.sync(() => securityCheck),
           restart,
           whileStopped,
         }),
         Context.add(AddonCalls, addonCalls(lookup)),
         Context.add(LaunchHooks, {
           run: (libraryInfo, launchType) =>
-            Effect.forEach(
-              server.getConnections(),
-              (connection) =>
-                Effect.gen(function* () {
-                  yield* ready(connection);
-                  const id = connection.addonInfo?.id;
-                  if (!id || !connection.eventsAvailable.includes('launch-app'))
-                    return;
-                  const reply = yield* connection.events
-                    .launchApp({ libraryInfo, launchType })
-                    .pipe(
-                      Effect.raceFirst(
-                        addonDeadline(
-                          id,
-                          '5 minutes',
-                          () => new Error(`${id} launch hook timed out`)
-                        )
-                      )
-                    );
-                  if (reply.statusError)
-                    return yield* Effect.fail(new Error(reply.statusError));
-                }),
-              { concurrency: 'unbounded', discard: true }
-            ).pipe(
-              Effect.mapError(
-                (error) =>
-                  new LibraryError({
-                    gameId: libraryInfo.appID,
-                    message: error.message,
-                  })
-              )
+            Effect.suspend(() =>
+              runLaunchHooks(server.getConnections(), libraryInfo, launchType)
             ),
         })
       );

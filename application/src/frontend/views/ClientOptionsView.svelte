@@ -273,13 +273,6 @@ let options: OptionsCategory[] = [
         value: false,
         type: 'boolean',
       },
-      clientSdkUrl: {
-        displayName: 'Client SDK URL',
-        description: 'The URL of the client SDK',
-        defaultValue: 'ws://127.0.0.1:7654',
-        value: '',
-        type: 'string',
-      },
       showEventsPerSec: {
         displayName: 'Show Events Per Sec',
         description: 'Show the number of events processed per second',

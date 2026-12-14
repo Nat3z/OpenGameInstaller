@@ -96,7 +96,7 @@ export const storage = (
           );
           const db = new AppDatabase(
             drizzle(client),
-            join(import.meta.dir, '../../drizzle')
+            process.env.OGI_MIGRATIONS ?? join(import.meta.dir, '../../drizzle')
           );
           prepareProfile(directory, db);
           return db;

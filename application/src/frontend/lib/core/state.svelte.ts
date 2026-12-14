@@ -1,7 +1,7 @@
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect, Schedule } from 'effect';
 import { ogi } from '@/frontend/lib/core/ogi';
-import { runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
 import type { AppState, Settings } from '@/lib/state';
 import { DEFAULT_SETTINGS } from '@/lib/state';
 
@@ -10,7 +10,8 @@ const logger = createLogger(LOGGER_PREFIXES.frontend);
 // In-memory mirror of the host's persisted state. Loaded once at boot so
 // synchronous readers (download services, option views) never wait on it;
 // every write goes to the host first and updates the mirror from the reply.
-// `settings.watch` keeps it fresh after that (other clients, a host restart).
+// `settings.watch` keeps settings fresh after that (other clients, a host
+// restart); app state, which has no watch, is re-read on every connect.
 
 export const settings: Settings = $state({ ...DEFAULT_SETTINGS });
 export const appState: AppState = $state({
@@ -30,13 +31,22 @@ function assign<A extends object>(target: A, source: A): void {
 let settingsLoaded = false;
 let watching = false;
 
-const watchSettings = (): void => {
+const watchState = (): void => {
   if (watching) return;
   watching = true;
   // A host that answers after the load gave up still fills the mirror.
   ogi.settings.watch((event) => {
     assign(settings, event.value as Settings);
     settingsLoaded = true;
+  });
+  ogi.connection.subscribe((status) => {
+    if (status !== 'connected') return;
+    runDetached(
+      ogi.effect.settings
+        .appState()
+        .pipe(Effect.tap((next) => Effect.sync(() => assign(appState, next)))),
+      'Failed to refresh app state'
+    );
   });
 };
 
@@ -46,7 +56,7 @@ const watchSettings = (): void => {
  */
 export function loadPersistedState() {
   return Effect.gen(function* () {
-    watchSettings();
+    watchState();
     const [nextSettings, nextAppState] = yield* Effect.all([
       ogi.effect.settings.get(),
       ogi.effect.settings.appState(),

@@ -85,7 +85,8 @@ const readIcon = async (addonPath: string): Promise<string | null> => {
 export const addonHost = Layer.scoped(
   AddonHost,
   Effect.gen(function* () {
-    const { server, root, securityCheck, restart } = yield* AddonRuntime;
+    const { server, root, securityCheck, restart, whileStopped } =
+      yield* AddonRuntime;
     const database = yield* Database;
     const events = yield* Events;
     const context = yield* Effect.context<Events>();
@@ -543,9 +544,14 @@ export const addonHost = Layer.scoped(
             .pipe(Effect.orElseSucceed(() => null));
           yield* saveLinks(links.filter((entry) => entry !== link));
           yield* database.addonConfig.delete(addonId).pipe(Effect.ignore);
-          yield* restart;
+          // Deleted while stopped: a running addon would outlive its folder,
+          // and one started before the delete would come back.
           const removed = yield* Effect.either(
-            Effect.tryPromise(() => rm(path, { recursive: true, force: true }))
+            whileStopped(
+              Effect.tryPromise(() =>
+                rm(path, { recursive: true, force: true, maxRetries: 5 })
+              )
+            )
           );
           if (removed._tag === 'Right') return;
           // The folder is still there, so keep it linked and configured.

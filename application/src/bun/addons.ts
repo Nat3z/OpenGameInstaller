@@ -95,6 +95,10 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
     readonly securityCheck: boolean;
     /** Stops every addon process, then starts the installed ones again. */
     readonly restart: Effect.Effect<void>;
+    /** Runs `effect` with every addon stopped, then starts them again. */
+    readonly whileStopped: <A, E>(
+      effect: Effect.Effect<A, E>
+    ) => Effect.Effect<A, E>;
   }
 >() {}
 
@@ -223,13 +227,15 @@ export const addonRuntime = (directory: string) =>
         yield* events.publish({ _tag: 'AddonManifestsReady' });
       });
       const lane = yield* Effect.makeSemaphore(1);
-      const restart = lane.withPermits(1)(
-        Effect.gen(function* () {
-          yield* Scope.close(processes, Exit.void);
-          processes = yield* Scope.make();
-          yield* startAll;
-        })
-      );
+      const whileStopped = <A, E>(effect: Effect.Effect<A, E>) =>
+        lane.withPermits(1)(
+          Effect.gen(function* () {
+            yield* Scope.close(processes, Exit.void);
+            processes = yield* Scope.make();
+            return yield* effect;
+          }).pipe(Effect.ensuring(startAll))
+        );
+      const restart = whileStopped(Effect.void);
       yield* Effect.addFinalizer(() =>
         Effect.suspend(() => Scope.close(processes, Exit.void))
       );
@@ -248,7 +254,13 @@ export const addonRuntime = (directory: string) =>
         Addons,
         addonAdapter(() => server, database)
       ).pipe(
-        Context.add(AddonRuntime, { server, root, securityCheck, restart }),
+        Context.add(AddonRuntime, {
+          server,
+          root,
+          securityCheck,
+          restart,
+          whileStopped,
+        }),
         Context.add(AddonCalls, addonCalls(lookup)),
         Context.add(LaunchHooks, {
           run: (libraryInfo, launchType) =>

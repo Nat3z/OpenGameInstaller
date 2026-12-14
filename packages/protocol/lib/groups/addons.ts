@@ -13,6 +13,11 @@ export const ConnectedAddon = Schema.Struct({
   name: Schema.String,
   version: Schema.optional(Schema.String),
   description: Schema.optional(Schema.String),
+  /**
+   * The settings link it was installed from, normalized as in
+   * `AddonUpdateAvailable`; absent for addons settings don't list (dev ones).
+   */
+  link: Schema.optional(Schema.String),
   storefronts: Schema.Array(Schema.String),
   /** Addon events it listens for, e.g. `search`, `catalog`, `launch-app`. */
   events: Schema.Array(Schema.String),
@@ -126,6 +131,12 @@ export const AddonsGroup = group('addons', {
   install: call({ params: Links, result: Schema.Array(Schema.String) }),
   /** Pulls every installed addon; `AddonUpdated` events report each one. */
   update: call({ params: Schema.Void, result: Schema.Void }),
+  /**
+   * Links with an update found and not yet applied: every
+   * `AddonUpdateAvailable` since the host started, minus `AddonUpdated`.
+   * Events have no replay, so a client reads this on connect.
+   */
+  pendingUpdates: call({ params: Schema.Void, result: Schema.Array(Schema.String) }),
   /** Reinstalls the given addons from scratch. */
   clean: call({ params: Links, result: Schema.Void }),
   /** Deletes an installed addon and removes it from settings. */

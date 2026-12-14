@@ -95,6 +95,7 @@ const hostMethods = [
   'tasks',
   'install',
   'update',
+  'pendingUpdates',
   'clean',
   'remove',
   'restart',

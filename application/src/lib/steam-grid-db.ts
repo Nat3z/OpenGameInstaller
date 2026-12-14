@@ -150,7 +150,7 @@ export const copySteamGridArtwork = (options: {
         if (!match) continue;
         const destination = path.join(
           gridDirectory,
-          `${options.newAppId}${match[1] ?? ''}${match[2].toLowerCase()}`
+          `${options.newAppId}${match[1] ?? ''}${match[2]!.toLowerCase()}`
         );
         if (!fs.existsSync(destination)) {
           fs.copyFileSync(path.join(gridDirectory, file), destination);

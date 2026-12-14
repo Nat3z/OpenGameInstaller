@@ -8,7 +8,7 @@ import {
   assertNoShellInjection,
   type CommunityAddon,
   communityAddonArraySchema,
-} from '@/electron/lib/marketplace-schema';
+} from '@/lib/marketplace-schema';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { settings, updateSettings } from '@/frontend/lib/core/state.svelte';
 import { electronRpc } from '@/frontend/lib/electron-rpc';

@@ -374,7 +374,8 @@ export function locateSteam(
   candidates = getSteamRootCandidates()
 ): Effect.Effect<SteamLocation, SteamRepositoryError> {
   return locateSteamLocations(candidates).pipe(
-    Effect.map((locations) => locations[0])
+    // `locateSteamLocations` fails rather than returning an empty list.
+    Effect.map((locations) => locations[0]!)
   );
 }
 

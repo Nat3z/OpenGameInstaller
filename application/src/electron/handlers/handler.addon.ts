@@ -9,8 +9,8 @@ import {
   normalizeAddonLink,
   parseAddonLink,
   replaceAddonLink,
-} from '@/electron/lib/addon-links.js';
-import { AddonMarketplace } from '@/electron/lib/marketplace.js';
+} from '@/lib/addon-links.js';
+import { AddonMarketplace } from '@/lib/marketplace.js';
 import { sendNotification } from '@/electron/main.js';
 import { Addon } from '@/electron/manager/manager.addon.js';
 import { waitForAddonManifests } from '@/electron/manager/manager.addon-readiness.js';

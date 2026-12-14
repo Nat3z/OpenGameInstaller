@@ -20,6 +20,7 @@ import {
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Deferred, Effect } from 'effect';
 import semver from 'semver';
+import { parse as shellQuoteParse } from 'shell-quote';
 import {
   type LaunchArgumentToken,
   parseLaunchArgumentTokens,
@@ -447,6 +448,97 @@ export const gameProcessSpec = (
   };
 };
 
+/**
+ * Runs a game under a Steam launch command (`... waitforexitandrun <exe>`),
+ * as Steam passes it to a shortcut. The command's own executable is swapped
+ * for the game's, and its arguments after `%command%` are kept.
+ */
+export const wrapperProcessSpec = (
+  info: LibraryInfo,
+  wrapperCommand: string,
+  extraEnv?: Record<string, string>
+): GameProcessSpec => {
+  type Tokens = ReturnType<typeof shellQuoteParse>;
+  const verb = 'waitforexitandrun';
+  const separator = ' -- ';
+  // Everything after the verb is the exe path (may contain spaces), so only
+  // the prefix is parsed.
+  const verbAt = wrapperCommand.indexOf(` ${verb} `);
+  let parsed: Tokens;
+  if (verbAt !== -1) {
+    parsed = shellQuoteParse(wrapperCommand.slice(0, verbAt).trimEnd());
+    parsed.push(verb);
+  } else {
+    parsed = shellQuoteParse(wrapperCommand);
+    const first = typeof parsed[0] === 'string' ? parsed[0] : '';
+    const lastSeparator = wrapperCommand.lastIndexOf(separator);
+    if (
+      first.includes('steam-launch-wrapper') &&
+      first.includes(separator) &&
+      lastSeparator !== -1
+    ) {
+      parsed = shellQuoteParse(
+        wrapperCommand.slice(0, lastSeparator).trimEnd()
+      );
+      parsed.push('--');
+    }
+  }
+  // Steam can split a Proton path across tokens (".../common/Proton", "-",
+  // "Experimental/proton"); join them back into one executable path.
+  const tokens: Tokens = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const token = parsed[i]!;
+    if (
+      typeof token !== 'string' ||
+      !token.includes('/steamapps/common/Proton') ||
+      token.includes('/proton')
+    ) {
+      tokens.push(token);
+      continue;
+    }
+    let merged = token;
+    let j = i + 1;
+    while (j < parsed.length) {
+      const next = parsed[j];
+      if (typeof next !== 'string' || next === '--' || next === verb) break;
+      merged += ` ${next}`;
+      j++;
+      if (merged.includes('/proton')) break;
+    }
+    tokens.push(merged);
+    i = j - 1;
+  }
+  if (tokens.length === 0)
+    throw platformError('Wrapper command could not be parsed');
+
+  const verbIndex = tokens.indexOf(verb);
+  const fixed = [
+    ...(verbIndex === -1 ? tokens : tokens.slice(0, verbIndex + 1)),
+    info.launchExecutable,
+  ].map(String);
+  const afterCommand = parseLaunchArgumentsAfterCommand(info.launchArguments);
+  // Without `%command%`, keep tokens like `WINEPREFIX=/path --fullscreen`.
+  const gameArgs = afterCommand.length
+    ? afterCommand
+    : resolveLaunchCommand(info.launchExecutable, info.launchArguments).args;
+  const dllOverrides = buildDllOverrides(getEffectiveDllOverrides(info));
+  const prefix = info.umu ? getLibraryUmuWinePrefix(info) : undefined;
+  return {
+    command: fixed[0]!,
+    args: [...fixed.slice(1), ...gameArgs],
+    shell: false,
+    cwd: info.cwd,
+    env: {
+      ...process.env,
+      ...extraEnv,
+      ...getEffectiveLaunchEnv(info),
+      PROTON_LOG: '1',
+      ...(prefix && { STEAM_COMPAT_DATA_PATH: prefix, WINEPREFIX: prefix }),
+      ...(prefix && dllOverrides && { WINEDLLOVERRIDES: dllOverrides }),
+    },
+  };
+};
+
 const pipeOutput = (child: ChildProcess, prefix: string): void => {
   const lines = (log: 'info' | 'error') => (chunk: Buffer) => {
     for (const line of chunk.toString().split(/\r?\n/).filter(Boolean))
@@ -509,7 +601,7 @@ export const startGameProcess = (
 export const launchGame = (
   info: LibraryInfo,
   dataDir: string,
-  extraEnv?: Record<string, string>
+  options: { env?: Record<string, string>; wrapper?: string } = {}
 ): Effect.Effect<void, PlatformError, Library | Events> =>
   Effect.gen(function* () {
     const library = yield* Library;
@@ -520,10 +612,18 @@ export const launchGame = (
           'The game folder is gone. Update the path in settings or remove the game from your library.'
         )
       );
-    const umuRun =
-      isLinux() && info.umu ? yield* ensureUmu(dataDir) : undefined;
+    const spec = options.wrapper
+      ? yield* Effect.try({
+          try: () => wrapperProcessSpec(info, options.wrapper!, options.env),
+          catch: (cause) => platformError(formatError(cause)),
+        })
+      : gameProcessSpec(
+          info,
+          isLinux() && info.umu ? yield* ensureUmu(dataDir) : undefined,
+          options.env
+        );
     const launched = yield* Deferred.make<void>();
-    yield* startGameProcess(gameProcessSpec(info, umuRun, extraEnv), (code) =>
+    yield* startGameProcess(spec, (code) =>
       Effect.runFork(
         Deferred.await(launched).pipe(
           Effect.zipRight(library.notifyExited(info.appID)),

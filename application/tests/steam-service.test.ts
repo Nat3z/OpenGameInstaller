@@ -48,13 +48,13 @@ let servicesLayer: ReturnType<
   typeof import('../src/electron/services/index.js').AppServicesTest
 >;
 let AppServicesTest: typeof import('../src/electron/services/index.js').AppServicesTest;
-let SteamService: typeof import('../src/electron/handlers/helpers.app/steam.js').SteamService;
-let SteamServiceLive: typeof import('../src/electron/handlers/helpers.app/steam.js').SteamServiceLive;
+let SteamService: typeof import('../src/lib/steam-service.js').SteamService;
+let SteamServiceLive: typeof import('../src/lib/steam-service.js').SteamServiceLive;
 
 beforeAll(async () => {
   ({ AppServicesTest } = await import('../src/electron/services/index.js'));
   ({ SteamService, SteamServiceLive } = await import(
-    '../src/electron/handlers/helpers.app/steam.js'
+    '../src/lib/steam-service.js'
   ));
 });
 

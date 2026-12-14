@@ -24,7 +24,7 @@ import { loadMarketplace } from '@/electron/handlers/handler.addon.js';
 import {
   normalizeAddonLink,
   parseAddonLink,
-} from '@/electron/lib/addon-links.js';
+} from '@/lib/addon-links.js';
 import { isNixOSCommandResult } from '@/electron/lib/nix-detection.js';
 import { sendNotification } from '@/electron/main.js';
 import { Addon } from '@/electron/manager/manager.addon.js';

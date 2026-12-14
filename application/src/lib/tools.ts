@@ -11,57 +11,28 @@ import {
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import axios from 'axios';
 import { Effect } from 'effect';
-import { getBunSetupAction } from '@/electron/lib/bun-setup.js';
-import { sendNotification } from '@/electron/main.js';
-import { __dirname } from '@/electron/manager/manager.paths.js';
-import { procedure, router } from '@/electron/rpc/router-core.js';
-import { runEffectBoundary } from '@/electron/runtime.js';
-import { publishEvent } from '@/electron/server/events-bridge.js';
-import { IS_NIXOS } from '@/electron/startup.js';
-import { ElectronRpc } from '@/lib/electron-rpc.js';
-import { writeSteamGridDbKey } from '@/lib/steam-grid-db.js';
+import { getBunSetupAction } from './bun-setup.js';
 
-const logger = createLogger(LOGGER_PREFIXES.electron);
+const logger = createLogger(LOGGER_PREFIXES.core);
 
-const log = (content: string): void => {
-  publishEvent({ _tag: 'OobeLog', line: content });
-  logger.sync.info(`[oobe]${content}`);
-};
-
-const command = (
-  executable: string,
-  options?: { cwd?: string }
+const run = (
+  executable: string
 ): Effect.Effect<{ stdout: string; stderr: string }, PlatformError> =>
-  Effect.async<{ stdout: string; stderr: string }, PlatformError>((resume) => {
-    const child = exec(executable, options ?? {}, (error, stdout, stderr) => {
-      if (error) {
-        resume(
-          Effect.fail(
-            new PlatformError({
-              message: error.message,
-              platform: process.platform,
-            })
-          )
-        );
-      } else {
-        resume(Effect.succeed({ stdout, stderr }));
-      }
-    });
+  Effect.async((resume) => {
+    const child = exec(executable, (error, stdout, stderr) =>
+      resume(
+        error
+          ? Effect.fail(
+              new PlatformError({
+                message: error.message,
+                platform: process.platform,
+              })
+            )
+          : Effect.succeed({ stdout, stderr })
+      )
+    );
     return Effect.sync(() => child.kill());
-  }).pipe(
-    Effect.tap(({ stdout, stderr }) =>
-      Effect.sync(() => {
-        log(stdout);
-        log(stderr);
-      })
-    )
-  );
-
-const commandExists = (executable: string): Effect.Effect<boolean> =>
-  command(executable).pipe(
-    Effect.as(true),
-    Effect.catchAll(() => Effect.succeed(false))
-  );
+  });
 
 const download = (
   url: string,
@@ -92,37 +63,59 @@ const download = (
     });
   });
 
-const notify = (message: string, type: 'info' | 'error'): void =>
-  sendNotification({
-    message,
-    id: Math.random().toString(36).substring(7),
-    type,
-  });
-
-const runInstaller = (
-  installerUrl: string,
-  installerPath: string,
-  installCommand: string,
-  successMessage: string
-): Effect.Effect<void, HttpError | FileSystemError | PlatformError> =>
-  Effect.gen(function* () {
-    yield* download(installerUrl, installerPath);
-    log(`Downloaded ${installerPath}`);
-    yield* command(installCommand);
-    yield* Effect.tryPromise({
-      try: () => fs.rm(installerPath, { force: true }),
-      catch: (cause) =>
-        new FileSystemError({
-          message: formatError(cause),
-          path: installerPath,
-          cause,
-        }),
+/**
+ * Installs what addons need (git, bun, 7-Zip on Windows). `ok` is false when
+ * a tool is still missing; `restartRequired` once a new tool needs the app
+ * restarted to be on its PATH.
+ */
+export const installTools = (
+  dataDir: string,
+  onLog: (line: string) => void
+): Effect.Effect<{ ok: boolean; restartRequired: boolean }> => {
+  const log = (content: string): void => {
+    onLog(content);
+    logger.sync.info(`[tools] ${content}`);
+  };
+  const command = (
+    executable: string
+  ): Effect.Effect<{ stdout: string; stderr: string }, PlatformError> =>
+    run(executable).pipe(
+      Effect.tap(({ stdout, stderr }) =>
+        Effect.sync(() => {
+          log(stdout);
+          log(stderr);
+        })
+      )
+    );
+  const commandExists = (executable: string): Effect.Effect<boolean> =>
+    command(executable).pipe(
+      Effect.as(true),
+      Effect.catchAll(() => Effect.succeed(false))
+    );
+  const runInstaller = (
+    installerUrl: string,
+    installerPath: string,
+    installCommand: string,
+    successMessage: string
+  ): Effect.Effect<void, HttpError | FileSystemError | PlatformError> =>
+    Effect.gen(function* () {
+      yield* download(installerUrl, installerPath);
+      log(`Downloaded ${installerPath}`);
+      yield* command(installCommand);
+      yield* Effect.tryPromise({
+        try: () => fs.rm(installerPath, { force: true }),
+        catch: (cause) =>
+          new FileSystemError({
+            message: formatError(cause),
+            path: installerPath,
+            cause,
+          }),
+      });
+      log(successMessage);
     });
-    notify(successMessage, 'info');
-  });
-
-const downloadTools = (): Effect.Effect<readonly [boolean, boolean]> =>
-  Effect.gen(function* () {
+  return Effect.gen(function* () {
+    // Same check as the desktop startup: NixOS installs Bun itself.
+    const nixOS = yield* commandExists('command -v nixos-rebuild');
     let clean = true;
     let restart = false;
     const attempt = <E>(effect: Effect.Effect<void, E>) =>
@@ -145,7 +138,7 @@ const downloadTools = (): Effect.Effect<readonly [boolean, boolean]> =>
       const result = yield* attempt(
         runInstaller(
           'https://7-zip.org/a/7z2407-x64.exe',
-          join(__dirname, '7z-install.exe'),
+          join(dataDir, '7z-install.exe'),
           '7z-install.exe /S /D="C:\\Program Files\\7-Zip"',
           'Successfully installed 7zip.'
         )
@@ -155,7 +148,7 @@ const downloadTools = (): Effect.Effect<readonly [boolean, boolean]> =>
 
     if (!(yield* commandExists('git --version'))) {
       if (process.platform === 'win32') {
-        const installerPath = join(__dirname, 'git-install.exe');
+        const installerPath = join(dataDir, 'git-install.exe');
         const result = yield* attempt(
           runInstaller(
             'https://github.com/git-for-windows/git/releases/download/v2.46.0.windows.1/Git-2.46.0-64-bit.exe',
@@ -170,13 +163,12 @@ const downloadTools = (): Effect.Effect<readonly [boolean, boolean]> =>
           'Git is not installed, and OpenGameInstaller cannot install it automatically on this platform. Install Git manually, then try again.';
         clean = false;
         log(`Error: ${message}`);
-        notify(message, 'error');
       }
     }
 
     const bunSetup = getBunSetupAction({
       installed: yield* commandExists('bun --version'),
-      isNixOS: IS_NIXOS,
+      isNixOS: nixOS,
       platform: process.platform,
       username: os.userInfo().username,
     });
@@ -194,7 +186,7 @@ const downloadTools = (): Effect.Effect<readonly [boolean, boolean]> =>
       yield* attempt(
         Effect.fail(
           new PlatformError({
-            message: IS_NIXOS
+            message: nixOS
               ? 'Bun is not installed. Automatic installation is disabled on NixOS. Install Bun with your system package manager, then try again.'
               : 'Bun is not installed, and OpenGameInstaller cannot install it automatically on this platform. Install Bun manually, then try again.',
             platform: process.platform,
@@ -202,26 +194,6 @@ const downloadTools = (): Effect.Effect<readonly [boolean, boolean]> =>
         )
       );
     }
-    return [clean, restart] as const;
+    return { ok: clean, restartRequired: restart };
   });
-
-export default function OOBEHandler() {
-  return router(
-    procedure(ElectronRpc.oobe.downloadTools, () =>
-      runEffectBoundary(downloadTools())
-    ),
-    procedure(ElectronRpc.oobe.setSteamGridDBKey, (key: string) =>
-      runEffectBoundary(
-        writeSteamGridDbKey(key).pipe(
-          Effect.as(true),
-          Effect.catchAll((error) =>
-            Effect.sync(() => {
-              log(`Error: ${formatError(error)}`);
-              return false;
-            })
-          )
-        )
-      )
-    )
-  );
-}
+};

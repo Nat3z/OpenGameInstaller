@@ -186,7 +186,7 @@ const runSteamCommand = (
   installation: SteamInstallationKind
 ): Effect.Effect<void, SteamProcessError> => {
   const [candidate] = getSteamCommandCandidates(args, installation);
-  return runCommand(candidate.command, candidate.args, operation);
+  return runCommand(candidate!.command, candidate!.args, operation);
 };
 
 const startDetached = (
@@ -222,7 +222,7 @@ const startSteam = (
   installation: SteamInstallationKind
 ): Effect.Effect<void, SteamProcessError> => {
   const [candidate] = getSteamCommandCandidates([], installation);
-  return startDetached(candidate.command, candidate.args);
+  return startDetached(candidate!.command, candidate!.args);
 };
 
 const waitForState = (

@@ -18,7 +18,7 @@ import {
   type SteamServiceError,
   SteamServiceLive,
   type SteamShortcutLookup,
-} from '@/electron/handlers/helpers.app/steam.js';
+} from '@/lib/steam-service.js';
 import { ipcProcedure, router } from '@/electron/rpc/router-core.js';
 import { ipcServiceBoundary } from '@/electron/runtime.js';
 import {

@@ -88,7 +88,7 @@ for (let i = 0; i < 256; i++) {
 export function crc32(value: string): number {
   let crc = 0xffffffff;
   for (const byte of Buffer.from(value, 'utf8')) {
-    crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+    crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
   }
   return (crc ^ 0xffffffff) >>> 0;
 }
@@ -119,7 +119,7 @@ export function getNonSteamLaunchId(appId: number): string {
 const launchGameId = (launchOptions: string): number | undefined => {
   const match = launchOptions.match(/(?:^|\s)--game-id=(\d+)(?=\s|$)/);
   if (!match) return undefined;
-  const value = Number.parseInt(match[1], 10);
+  const value = Number.parseInt(match[1]!, 10);
   return Number.isSafeInteger(value) ? value : undefined;
 };
 
@@ -162,7 +162,8 @@ export function findOwnedShortcut(
       });
     }
     if (knownMatches.length === 1) {
-      if (isOwned(knownMatches[0])) return knownMatches[0];
+      const [known] = knownMatches as [SteamShortcut];
+      if (isOwned(known)) return known;
       throw new SteamShortcutConflictError({
         message: `Steam shortcut app ID ${identity.knownAppId} is not owned by OpenGameInstaller game ${identity.gameId}`,
         gameId: identity.gameId,

@@ -2,7 +2,7 @@
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
 import { fade } from 'svelte/transition';
-import { parseAddonLink } from '@/electron/lib/addon-links';
+import { parseAddonLink } from '@/lib/addon-links';
 import DeleteAddonWarningModal from '@/frontend/components/built/DeleteAddonWarningModal.svelte';
 import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
 import CloseModal from '@/frontend/components/modal/CloseModal.svelte';

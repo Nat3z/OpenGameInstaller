@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
+import { Events, Library, Prompts } from '@ogi-sdk/core';
 import {
   ConfigError,
   type DatabaseError,
@@ -12,35 +13,37 @@ import {
   SteamVdfWriteError,
 } from '@ogi-sdk/errors';
 import { Context, Effect, Layer } from 'effect';
-import { getOgiExecutablePath } from '@/electron/handlers/helpers.app/platform.js';
-import { Library, Settings } from '@/electron/services/index.js';
+import { getCurrentUsername, getOgiExecutablePath } from './platform.js';
+import { Settings } from './settings-service.js';
 import {
   copySteamGridArtwork,
   downloadSteamGridArtwork,
-} from '@/lib/steam-grid-db.js';
+} from './steam-grid-db.js';
 import {
   type SteamLocation,
   SteamRepository,
   type SteamRepositoryError,
-} from '@/lib/steam-installation.js';
+  SteamRepositoryLive,
+} from './steam-installation.js';
 import {
   getSteamInstallationKind,
   runWithSteamLifecycle,
   type SteamInstallationKind,
   SteamProcess,
   type SteamProcessFailure,
-} from '@/lib/steam-process.js';
+  SteamProcessLive,
+} from './steam-process.js';
 import {
   findOwnedShortcut,
   quoteSteamPath,
   readShortcuts,
   removeOwnedShortcut,
   upsertShortcut,
-} from '@/lib/steam-shortcuts.js';
+} from './steam-shortcuts.js';
 import {
   serializeBinaryVdf,
   updateSteamCompatToolMapping,
-} from '@/lib/steam-vdf.js';
+} from './steam-vdf.js';
 
 export function getLegacyVersionedGameName(
   name: string,
@@ -264,7 +267,8 @@ export const SteamServiceLive: Layer.Layer<
             })
           );
         }
-        if (matches.size === 1) return [...matches.values()][0];
+        const [match] = matches.values();
+        if (match) return match;
         if (inspectionFailure) return yield* Effect.fail(inspectionFailure);
         return yield* Effect.fail(
           new SteamShortcutNotFoundError({
@@ -566,3 +570,116 @@ export const SteamServiceLive: Layer.Layer<
     return { lookup, add, remove };
   })
 );
+
+// ---- operations every host shares --------------------------------------------
+
+export type SteamOperationResult =
+  | SteamMutationResult
+  | { status: 'cancelled'; message: string };
+
+const SteamLive = SteamServiceLive.pipe(
+  Layer.provide(Layer.merge(SteamRepositoryLive(), SteamProcessLive))
+);
+
+type SteamContext = Library | Settings | Prompts | Events;
+
+export const findSteamShortcutForGame = (
+  appID: number,
+  oldSteamAppId?: number
+): Effect.Effect<
+  SteamShortcutLookup | undefined,
+  SteamServiceError,
+  Library | Settings
+> =>
+  Effect.flatMap(SteamService, (steam) =>
+    steam.lookup(appID, oldSteamAppId)
+  ).pipe(
+    Effect.provide(SteamLive),
+    Effect.catchTags({
+      SteamNotFoundError: () => Effect.succeed(undefined),
+      SteamUserNotFoundError: () => Effect.succeed(undefined),
+      SteamShortcutNotFoundError: () => Effect.succeed(undefined),
+    })
+  );
+
+export const findSteamAppIdForGame = (appID: number, oldSteamAppId?: number) =>
+  findSteamShortcutForGame(appID, oldSteamAppId).pipe(
+    Effect.map((shortcut) => shortcut?.appId)
+  );
+
+/** Asks every client (first answer wins) whether Steam may close briefly. */
+const confirmSteamClose = (
+  operation: 'add' | 'remove'
+): Effect.Effect<boolean, never, Prompts> =>
+  Effect.flatMap(Prompts, (prompts) =>
+    prompts.ask({
+      _tag: 'Confirm',
+      title: 'Steam must close briefly',
+      message: `Steam is running and must close before OpenGameInstaller can ${operation} this shortcut safely.`,
+      detail:
+        'OpenGameInstaller will wait for Steam to exit, update shortcuts.vdf, and restart Steam automatically.',
+      confirmLabel: 'Close Steam and Continue',
+      cancelLabel: 'Cancel',
+    })
+  ).pipe(Effect.map((answer) => answer._tag === 'Confirm' && answer.confirmed));
+
+/** Adds or removes a shortcut, asking to close Steam when it is running. */
+export const runSteamMutation = (
+  operation: 'add' | 'remove',
+  options: SteamMutationOptions
+): Effect.Effect<SteamOperationResult, SteamServiceError, SteamContext> =>
+  Effect.gen(function* () {
+    const service = yield* SteamService;
+    const initial = yield* Effect.either(service[operation](options));
+    if (initial._tag === 'Right') return initial.right;
+    if (!(initial.left instanceof SteamRunningError))
+      return yield* Effect.fail(initial.left);
+    if (!(yield* confirmSteamClose(operation)))
+      return {
+        status: 'cancelled' as const,
+        message: 'Steam shortcut update cancelled; no files were changed.',
+      };
+    return yield* service[operation]({ ...options, allowSteamShutdown: true });
+  }).pipe(Effect.provide(SteamLive));
+
+const notify = (
+  level: 'info' | 'warning' | 'error',
+  message: string
+): Effect.Effect<void, never, Events> =>
+  Effect.flatMap(Events, (events) =>
+    events.publish({
+      _tag: 'Notification',
+      id: Math.random().toString(36).slice(2, 9),
+      level,
+      message,
+    })
+  );
+
+/** On a Steam Deck, new games get a Steam shortcut right away. */
+export const addDeckGameToSteam = (
+  appID: number
+): Effect.Effect<void, never, SteamContext> => {
+  if (
+    process.platform !== 'linux' ||
+    getCurrentUsername()?.toLowerCase() !== 'deck'
+  )
+    return Effect.void;
+  return runSteamMutation('add', { appID }).pipe(
+    Effect.flatMap((result) =>
+      result.status === 'cancelled'
+        ? notify(
+            'info',
+            'Steam shortcut setup was cancelled. Add the game to Steam later from its configuration page.'
+          )
+        : result.warning
+          ? notify('warning', result.warning)
+          : Effect.void
+    ),
+    Effect.catchAll(() =>
+      notify(
+        'error',
+        'Failed to add the game to Steam. Try again from its configuration page.'
+      )
+    )
+  );
+};

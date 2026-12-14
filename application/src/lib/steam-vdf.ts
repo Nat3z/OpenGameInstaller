@@ -193,7 +193,7 @@ const tokenizeTextVdf = (source: string): string[] => {
     expression.lastIndex = offset;
     const match = expression.exec(source);
     if (!match) {
-      if (/\s/.test(source[offset])) {
+      if (/\s/.test(source[offset]!)) {
         offset++;
         continue;
       }
@@ -219,7 +219,8 @@ export function parseTextVdf(source: string): TextVdfObject {
         offset++;
         return object;
       }
-      const key = tokens[offset++];
+      // offset < tokens.length, so a key is always there.
+      const key = tokens[offset++]!;
       const value = tokens[offset++];
       if (value === '{') object.set(key, parseObject(true));
       else if (value === undefined || value === '}')
@@ -260,7 +261,7 @@ const tokenizeTextVdfSpans = (source: string): TextVdfSpanToken[] => {
     expression.lastIndex = offset;
     const match = expression.exec(source);
     if (!match) {
-      if (/\s/.test(source[offset])) {
+      if (/\s/.test(source[offset]!)) {
         offset++;
         continue;
       }
@@ -303,7 +304,7 @@ const parseTextVdfSpans = (source: string): TextVdfSpanObject => {
   const parseObject = (nested: boolean): TextVdfSpanObject => {
     const entries: TextVdfSpanEntry[] = [];
     while (offset < tokens.length) {
-      const token = tokens[offset];
+      const token = tokens[offset]!;
       if (token.kind === 'brace' && token.value === '}') {
         if (!nested) throw new Error('Unexpected VDF object terminator');
         offset++;
@@ -318,7 +319,7 @@ const parseTextVdfSpans = (source: string): TextVdfSpanObject => {
       offset++;
       if (value.kind === 'brace' && value.value === '{') {
         const object = parseObject(true);
-        const close = tokens[offset - 1];
+        const close = tokens[offset - 1]!;
         entries.push({
           key: key.value,
           start: key.start,
@@ -399,8 +400,8 @@ const formatNestedObject = (
   indentUnit: string,
   newline: string
 ): string => {
-  if (keys.length === 0) return leaf;
   const [key, ...rest] = keys;
+  if (key === undefined) return leaf;
   const childIndent = `${baseIndent}${indentUnit}`;
   const nested = formatNestedObject(
     rest,
@@ -437,7 +438,7 @@ const removeEntry = (source: string, entry: TextVdfSpanEntry): string => {
   const start = lineStart(source, entry.start);
   const before = source.slice(start, entry.start);
   let end = entry.end;
-  while (end < source.length && /[\t ]/.test(source[end])) end++;
+  while (end < source.length && /[\t ]/.test(source[end]!)) end++;
   if (
     /^[\t ]*$/.test(before) &&
     (source[end] === '\r' || source[end] === '\n')

@@ -5,7 +5,8 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /**
  * Where a packaged desktop install keeps its profile, for processes that are
- * not Electron (which always passes OGI_DIRECTORY). Mirrors manager.paths.ts:
+ * not Electron (which always passes OGI_DIRECTORY). Mirrors manager.paths.ts
+ * (and client-kit's `dataDirectories`, which finds `client.json` the same way):
  * Linux uses XDG data, Windows and macOS use the app's own folder (the NSIS
  * setup installs it under update/). Those two are only a guess at where the
  * app was installed, so one with no profile there fails instead of starting

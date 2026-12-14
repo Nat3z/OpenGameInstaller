@@ -16,18 +16,30 @@ const ClientFile = Schema.parseJson(
 );
 
 /**
- * Where the app writes `client.json`, same rules as the app itself:
- * `OGI_DIRECTORY` wins (`ogi dev` uses `~/.ogi/dev`), then the Linux data
- * directory. Windows and macOS builds keep data next to the executable, so
- * pass `directory` there.
+ * Where the app writes `client.json`, same rules as the host itself
+ * (`application/src/bun/paths.ts`): `OGI_DIRECTORY` wins (`ogi dev` uses
+ * `~/.ogi/dev`), then the packaged install's profile: XDG data on Linux,
+ * the app's own folder on Windows and macOS. Pass `directory` for an
+ * install anywhere else.
  */
 export const dataDirectories = (): ReadonlyArray<string> => {
-  const dirs: string[] = [];
   // Never fall through to the regular library while a dev host starts.
   if (process.env.OGI_DIRECTORY) return [process.env.OGI_DIRECTORY];
-  if (process.platform === 'linux')
-    dirs.push(join(homedir(), '.local', 'share', 'OpenGameInstaller'));
-  return dirs;
+  switch (process.platform) {
+    case 'win32':
+      return [
+        join(
+          process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'),
+          'Programs',
+          'OpenGameInstaller',
+          'update'
+        ),
+      ];
+    case 'darwin':
+      return ['/Applications/OpenGameInstaller.app/Contents/MacOS'];
+    default:
+      return [join(homedir(), '.local', 'share', 'OpenGameInstaller')];
+  }
 };
 
 /** Reads the first `client.json` found. Fails while the app isn't running. */
@@ -36,7 +48,6 @@ export const localCredentials = (
 ): Effect.Effect<Credentials, Error> =>
   Effect.suspend(() => {
     const dirs = directory ? [directory] : dataDirectories();
-    if (dirs.length === 0) return Effect.fail(new Error('no data directory'));
     return Effect.firstSuccessOf(
       dirs.map((dir) =>
         Effect.tryPromise(() =>

@@ -1,5 +1,5 @@
-import type { ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, join, relative, sep } from 'node:path';
 import { cwd } from 'node:process';
@@ -8,11 +8,10 @@ import { FileSystem } from '@effect/platform';
 import { PlatformError } from '@effect/platform/Error';
 import type { ReleaseChannel } from '@ogi/update-channel';
 import { Addon, type AddonFileConfiguration } from '@ogi-sdk/executor';
-import { Console, Deferred, Duration, Effect, Exit, Fiber } from 'effect';
+import { Console, Duration, Effect, Fiber, Schedule } from 'effect';
 import { Scope } from 'effect/Scope';
 import { CompileAddonJSON } from 'src/config/compile';
 import { loadConfigurator } from '../config/configure';
-import OgiMaker from '../lib';
 import { LaunchTool } from './launch';
 import { LogViews } from './log-views';
 
@@ -106,10 +105,10 @@ export default function DevCommand({
     const secret: string = securityKey || randomUUID();
     // get name of the parent directory for the addon
     const addonName = packageJson.name || basename(currentDir);
+    // the app's host serves addons on `port` with `secret` (see launch)
     const addon = new Addon({
       port,
-      // each addon gets its own secret, so its connection maps back to it
-      secret: randomUUID(),
+      secret,
       name: addonName,
       path: currentDir,
       scripts: addonJson.scripts,
@@ -216,7 +215,7 @@ export default function DevCommand({
             path: addonPath,
             port,
             scripts,
-            secret: randomUUID(),
+            secret,
           })
         );
       })
@@ -241,40 +240,10 @@ export default function DevCommand({
     // finalizers run in reverse, so on ctrl+c this runs after the gui closes
     yield* Effect.addFinalizer(() => stopAll);
 
-    // addon secret -> path, so the gui can read each addon's addon.json (e.g. the icon)
-    const addonPaths = new Map<string, string>();
-    // addon secret -> its pending connection
-    const connections = new Map<string, Deferred.Deferred<void>>();
-
-    /**
-     * Registers an addon's secret and path before it spawns. Wait on the
-     * result once it spawns to hold until it connects.
-     */
-    function claimConnection(
-      addon: Addon
-    ): Effect.Effect<(child: ChildProcess) => Effect.Effect<void>> {
-      return Effect.gen(function* () {
-        const { secret, path } = addon.config;
-        const connected = yield* Deferred.make<void>();
-        server.allowSecret(secret);
-        addonPaths.set(secret, path);
-        connections.set(secret, connected);
-        return (child: ChildProcess) => {
-          // an addon that exits or never connects shouldn't hold up dev
-          child.once('exit', () => Deferred.unsafeDone(connected, Exit.void));
-          return Deferred.await(connected).pipe(
-            Effect.timeout(Duration.seconds(10)),
-            Effect.ignore
-          );
-        };
-      });
-    }
-
     // startAddon loop with abort controller when the addon is signaled to restart
     function startAddon(): Effect.Effect<AbortController, Error> {
       return Effect.gen(function* () {
         const aborter = new AbortController();
-        const connected = yield* claimConnection(addon);
         // start() resolves once the process spawns, so keep ogi alive until the
         // addon exits
         yield* addon.start((data) => views.write('addon', data));
@@ -284,14 +253,6 @@ export default function DevCommand({
 
         // the next start() or stopAddon stops the process through the executor,
         // which also takes down the shell wrapping it on windows
-        aborter.signal.addEventListener('abort', () => {
-          server.emit('notification', {
-            message: 'Restarting Addon...',
-            id: 'restart-addon-hmr',
-            type: 'warning',
-          });
-        });
-
         // a missing executable only fails after spawn, as an error with no exit
         let ended: boolean = false;
         const onEnd = (reason: string, code: number): void => {
@@ -324,7 +285,6 @@ export default function DevCommand({
         );
         child.on('error', (error) => onEnd(error.message, 1));
 
-        yield* connected(child);
         return yield* Effect.succeed(aborter);
       });
     }
@@ -338,22 +298,16 @@ export default function DevCommand({
       offline: false,
     });
 
-    // host the addon server for the gui, listening before the addon connects
-    const ogiBuilder = new OgiMaker();
-    // only this machine's gui and addons should reach a dev server
-    const server = yield* Effect.tryPromise({
-      try: () => ogiBuilder.start(port, true, secret, true),
-      catch: (cause) => new Error((cause as Error).message),
+    // the app's host binds `port`; anything already on it (e.g. a running
+    // desktop app) would get the addon instead
+    yield* Effect.async<void, Error>((resume) => {
+      const probe = createServer()
+        .once('error', () =>
+          resume(Effect.fail(new Error(`Port ${port} is already in use`)))
+        )
+        .listen(port, () => probe.close(() => resume(Effect.void)));
     });
-    server.on('connect', (connection) => {
-      const secret: string | undefined = connection.secret;
-      const path: string | undefined = secret && addonPaths.get(secret);
-      if (!secret || !path) return;
-      connection.filePath = path;
-      const connected = connections.get(secret);
-      connections.delete(secret);
-      if (connected) Deferred.unsafeDone(connected, Exit.void);
-    });
+
     views.show('addon');
     // closing the gui stops the addon and ends dev; interrupting it kills the gui
     gui = yield* launch
@@ -362,7 +316,7 @@ export default function DevCommand({
         false, // no self-run server
         true, // online is enabled
         true, // skip OOBE
-        { port, secret }, // load in dev mode against this server
+        { port, secret }, // the app's host serves addons on these
         (data) => views.write('app', data)
       )
       .pipe(
@@ -375,6 +329,20 @@ export default function DevCommand({
         ),
         Effect.forkScoped
       );
+
+    // addons dial once and don't retry, so wait until the host is listening
+    yield* Effect.tryPromise(() =>
+      fetch(`http://127.0.0.1:${port}/health`).then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      })
+    ).pipe(
+      Effect.retry(Schedule.spaced(Duration.millis(250))),
+      Effect.timeoutFail({
+        duration: Duration.minutes(2),
+        onTimeout: () =>
+          new Error(`The app's addon server never listened on port ${port}`),
+      })
+    );
 
     // ignored paths are relative to the addon root, e.g. `dist` or `src/generated`
     const ignoredWatchPaths: string[] = extraInfo.ignoredWatchFiles.map(
@@ -533,13 +501,12 @@ export default function DevCommand({
       }
     });
 
-    // start pre-requisite addons, waiting for each to connect
+    // start pre-requisite addons
     // prefix each line, since every pre-requisite shares one view
     yield* Effect.forEach(
       stagedAddons,
       (prereq) =>
         Effect.gen(function* () {
-          const connected = yield* claimConnection(prereq);
           const prefix: string = styleText(
             ['gray'],
             `[${prereq.config.name}] `
@@ -555,8 +522,6 @@ export default function DevCommand({
               lines.map((line) => `${prefix}${line}\n`).join('')
             );
           });
-          const child = prereq.getChildProcess();
-          if (child) yield* connected(child);
         }),
       { discard: true }
     );

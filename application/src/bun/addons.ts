@@ -24,6 +24,20 @@ const logger = createLogger(LOGGER_PREFIXES.core);
 /** The port older addon SDKs hardcode. */
 const LEGACY_ADDON_PORT = 7654;
 
+/**
+ * `ogi dev` names the port and secret its addon dials, so the host serves
+ * that addon on them instead of picking its own.
+ */
+export const devAddonServer = (
+  env: NodeJS.ProcessEnv = process.env
+): { port: number; secret: string } | undefined => {
+  const port = Number(env.OGI_ADDON_SERVER_PORT);
+  const secret = env.OGI_ADDON_SERVER_SECRET;
+  return Number.isInteger(port) && port > 0 && secret
+    ? { port, secret }
+    : undefined;
+};
+
 const Overrides = Schema.parseJson(
   Schema.Record({
     key: Schema.String,
@@ -163,12 +177,14 @@ export const addonRuntime = (directory: string) =>
         logger.sync.warn(
           'WARNING Security check is disabled. THIS IS A MAJOR SECURITY RISK.'
         );
+      const dev = devAddonServer();
       /** A started addon server on `port` (0 for any) and its http server. */
       const listen = (port: number) =>
         Effect.suspend(() => {
           const http = createServer();
           const server = new AddonServer({
             port,
+            secret: dev?.secret,
             localOnly: true,
             securityCheck,
             askInput: (title, description, config, id) =>
@@ -183,8 +199,11 @@ export const addonRuntime = (directory: string) =>
         });
       // Addons built on ogi-addon before 3.x only ever dial the desktop's
       // port, so take it when free; a second profile falls back to any port.
+      // Under `ogi dev` only its port will do: the addon dials nothing else.
       const { server, http } = yield* Effect.acquireRelease(
-        Effect.orElse(listen(LEGACY_ADDON_PORT), () => listen(0)),
+        dev
+          ? listen(dev.port)
+          : Effect.orElse(listen(LEGACY_ADDON_PORT), () => listen(0)),
         ({ server }) => server.stop().pipe(Effect.ignore)
       );
       server.on('notification', ({ id, type, message }) => {

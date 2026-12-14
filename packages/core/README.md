@@ -219,11 +219,13 @@ Adapters (all in `lib/pipeline/adapters.ts`; the host's are wired in
 
 ### Done: `ogi dev`
 
-`ogi dev` (ogi-kit) hosts an addon server itself and launches the app with
-`--no-server` and `OGI_DIRECTORY=~/.ogi/dev`. The app's host serves `/client`
-on that profile as usual (`client.json` has the url) and starts its own addon
-server (`application/src/bun/addons.ts`), whose `input-asked` goes to core
-`Prompts`, so any client can answer.
+`ogi dev` (ogi-kit) launches the app with `OGI_DIRECTORY=~/.ogi/dev` and
+`OGI_ADDON_SERVER_PORT`/`OGI_ADDON_SERVER_SECRET`, then starts the addon once
+that port answers. The app's host serves `/client` on that profile as usual
+(`client.json` has the url) and its addon server
+(`application/src/bun/addons.ts`) listens on that port and accepts that
+secret, so the dev addon is one of the host's own; its `input-asked` goes to
+core `Prompts`, so any client can answer.
 
 ### Done: Bun host
 

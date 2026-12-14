@@ -157,6 +157,8 @@ test('every launch hook runs and their errors come back together', async () => {
           }),
       },
     }) as unknown as AddonConnection;
+  // Announces its events only once configured, like a real addon.
+  const late = addon('late', []);
   const result = await Effect.runPromise(
     Effect.either(
       runLaunchHooks(
@@ -165,13 +167,18 @@ test('every launch hook runs and their errors come back together', async () => {
           addon('broken', ['launch-app'], 'no saves'),
           addon('other', ['launch-app'], 'offline'),
           addon('fine', ['launch-app']),
+          late,
         ],
         { appID: 1 } as LibraryInfo,
-        'pre'
+        'pre',
+        (connection) =>
+          Effect.sync(() => {
+            if (connection === late) late.eventsAvailable.push('launch-app');
+          })
       )
     )
   );
-  expect(ran.sort()).toEqual(['broken', 'fine', 'other']);
+  expect(ran.sort()).toEqual(['broken', 'fine', 'late', 'other']);
   expect(result._tag).toBe('Left');
   if (result._tag === 'Left')
     expect(result.left.message).toBe('broken: no saves\nother: offline');

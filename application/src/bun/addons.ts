@@ -221,16 +221,27 @@ export const installedFolders = (
   });
 
 /**
- * Runs every addon's `launch-app` hook for `stage`. Each one runs to the
- * end; the errors of all that failed come back together.
+ * Runs every addon's `launch-app` hook for `stage`. Each addon is made
+ * ready first (that retries its configuration, which is what announces its
+ * events), bounded so one stuck addon holds up no launch. Each hook runs to
+ * the end; the errors of all that failed come back together.
  */
 export const runLaunchHooks = (
   connections: Iterable<AddonConnection>,
   libraryInfo: LibraryInfo,
-  launchType: 'pre' | 'post'
+  launchType: 'pre' | 'post',
+  ready: (connection: AddonConnection) => Effect.Effect<void> = () =>
+    Effect.void
 ): Effect.Effect<void, LibraryError> =>
   Effect.gen(function* () {
-    const hooked = [...connections].filter(
+    const all = [...connections];
+    yield* Effect.forEach(
+      all,
+      (connection) =>
+        ready(connection).pipe(Effect.timeout('15 seconds'), Effect.ignore),
+      { concurrency: 'unbounded', discard: true }
+    );
+    const hooked = all.filter(
       (connection) =>
         connection.addonInfo?.id &&
         connection.eventsAvailable.includes('launch-app')
@@ -464,7 +475,12 @@ export const addonRuntime = (directory: string) =>
         Context.add(LaunchHooks, {
           run: (libraryInfo, launchType) =>
             Effect.suspend(() =>
-              runLaunchHooks(server.getConnections(), libraryInfo, launchType)
+              runLaunchHooks(
+                server.getConnections(),
+                libraryInfo,
+                launchType,
+                ready
+              )
             ),
         })
       );

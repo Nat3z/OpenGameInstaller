@@ -102,6 +102,11 @@ Notices go through core `Events`; nothing in the host talks to a window.
   `library.watch`
 - the renderer subscribes over the protocol; `application/src/frontend/lib/core/feeds.ts`
   maps each event to the document event older views listen for
+- events have no replay: a client sees only what is published after it
+  subscribes. Sticky state has a call to read on connect instead, e.g.
+  `addons.pendingUpdates` for `AddonUpdateAvailable`/`AddonUpdated`
+- `library.launch` fails with `LaunchCancelled` or `GameAlreadyRunning`
+  (`LaunchErrorTags` in protocol) so clients branch on the tag, not the text
 - `checkForAddonUpdates` and `AddonManagerHandler` no longer take `mainWindow`
 
 These IPC channels were **state**, so each moved with the pass that owned it,
@@ -228,7 +233,9 @@ secret, so the dev addon is one of the host's own; its `input-asked` goes to
 core `Prompts`, so any client can answer. `OGI_DEV_ADDONS` lists each dev
 addon's own secret and folder, so the host maps its connection to its
 `addon.json` (the icon). Releases before 5.0 have no Bun host, so for those
-`ogi dev` still hosts the addon server itself.
+`ogi dev` still hosts the addon server itself. It looks for `resources/host`
+in the installed build, falling back to the tag (5.0 prereleases count as
+hosts) where it can't look inside, as with an AppImage.
 
 ### Done: Bun host
 

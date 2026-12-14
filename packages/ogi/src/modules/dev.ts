@@ -29,11 +29,16 @@ import { LogViews } from './log-views';
 
 /**
  * Releases before 5.0 have no Bun host, so they ignore OGI_ADDON_SERVER_*
- * and `ogi dev` hosts the addon server itself, as it used to.
+ * and `ogi dev` hosts the addon server itself, as it used to. The installed
+ * build says which it is; this guesses from the tag when it can't (an
+ * AppImage), counting 5.0 prereleases as hosts.
  */
 export const hostsOwnAddonServer = (tag: string): boolean => {
   const version: string | null = semver.valid(semver.clean(tag));
-  return version === null || semver.gte(version, '5.0.0');
+  return (
+    version === null ||
+    semver.satisfies(version, '>=5.0.0-0', { includePrerelease: true })
+  );
 };
 
 export default function DevCommand({
@@ -362,7 +367,8 @@ export default function DevCommand({
       offline: false,
     });
 
-    const hosted: boolean = hostsOwnAddonServer(tag);
+    const hosted: boolean =
+      (yield* launch.hasHost(tag)) ?? hostsOwnAddonServer(tag);
     if (hosted) {
       // the app's host binds `port`; anything already on it (e.g. a running
       // desktop app) would get the addon instead

@@ -10,11 +10,11 @@ import {
 } from 'node:path';
 import type { AddonConnection } from '@ogi-sdk/addon-server';
 import type { ConfigurationFile, LibraryInfo } from '@ogi-sdk/connect';
-import { AddonHost, Events } from '@ogi-sdk/core';
+import { AddonHost, Downloads, Events, Launcher, Library } from '@ogi-sdk/core';
 import { AddonError, formatError } from '@ogi-sdk/errors';
 import { Addon } from '@ogi-sdk/executor';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Effect, Layer } from 'effect';
+import { Effect, Layer, Schedule } from 'effect';
 import {
   normalizeAddonLink,
   type ParsedAddonLink,
@@ -47,6 +47,17 @@ const isGitRepository = (path: string): boolean => {
     : resolve(dirname(git), match[1]!);
   return existsSync(join(gitDir, 'HEAD'));
 };
+
+/** Download statuses that may still need an addon (resolve, setup, files). */
+const ADDON_BUSY: ReadonlySet<string> = new Set([
+  'resolving',
+  'queued',
+  'downloading',
+  'merging',
+  'extracting',
+  'setting-up',
+  'installing-redistributables',
+]);
 
 const ICON_MAX_BYTES = 512 * 1024;
 const ICON_TYPES: Record<string, string> = {
@@ -90,6 +101,9 @@ export const addonHost = Layer.scoped(
     const database = yield* Database;
     const settings = yield* Settings;
     const events = yield* Events;
+    const downloads = yield* Downloads;
+    const library = yield* Library;
+    const launcher = yield* Launcher;
     const context = yield* Effect.context<Events>();
     const toast = (
       level: 'info' | 'success' | 'warning' | 'error',
@@ -372,8 +386,26 @@ export const addonHost = Layer.scoped(
       )
     );
 
+    /**
+     * Settles once no game runs or runs hooks and no download still needs
+     * an addon: updating stops every addon, which would cut those off.
+     */
+    const quiet = Effect.gen(function* () {
+      yield* launcher.idle;
+      if ((yield* library.running).length > 0) return false;
+      const { snapshot } = yield* Effect.scoped(downloads.watch);
+      return !snapshot.some((download) => ADDON_BUSY.has(download.status));
+    }).pipe(
+      Effect.repeat({
+        while: (idle) => !idle,
+        schedule: Schedule.spaced('10 seconds'),
+      }),
+      Effect.asVoid
+    );
+
     // Like the desktop's startup check: tell clients what is behind, then
-    // update those addons in the background. Offline just skips it.
+    // update those addons in the background once nothing needs them.
+    // Offline just skips it.
     yield* Effect.forkScoped(
       outdated.pipe(
         Effect.tap((addons) =>
@@ -387,7 +419,9 @@ export const addonHost = Layer.scoped(
             { discard: true }
           )
         ),
-        Effect.flatMap((addons) => (addons.length ? update : Effect.void)),
+        Effect.flatMap((addons) =>
+          addons.length ? Effect.zipRight(quiet, update) : Effect.void
+        ),
         Effect.catchAll((error) =>
           logger.warn('[addons] Startup update check failed', error)
         )

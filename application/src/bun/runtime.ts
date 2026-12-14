@@ -125,13 +125,16 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
       );
     })
   ).pipe(Layer.provideMerge(LibraryLive.pipe(Layer.provideMerge(base))));
+  // One launcher, shared (layers memoize by reference): the addon host
+  // waits on it before updating addons.
+  const launch = nativeLaunch(directory);
   // Addon downloads need the pipeline, which needs the addons: wired after.
   return addonDownloads.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         PipelineLive,
-        nativeLaunch(directory),
-        protocolServices(directory)
+        launch,
+        protocolServices(directory).pipe(Layer.provide(launch))
       ).pipe(Layer.provideMerge(adapters))
     )
   );

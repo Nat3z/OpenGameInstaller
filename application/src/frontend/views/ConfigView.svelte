@@ -30,6 +30,7 @@ import CommunityAddonsList from '@/frontend/views/CommunityAddonsList.svelte';
 import FocusedAddonView from '@/frontend/views/FocusedAddonView.svelte';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
+const connection = ogi.connection;
 
 let addons: AddonInfo[] = $state([]);
 let communityAddonsInfo: boolean = $state(false);
@@ -50,7 +51,9 @@ onMount(() => {
       logger.sync.error('Failed to query connected addons:', error)
     );
   // Start polling every 3 seconds
+  // Calls wait for a connection, so polling while the host is down queues them.
   pollingInterval = setInterval(() => {
+    if ($connection !== 'connected') return;
     runFrontendEffect(queryConnectedAddons())
       .then((data) => {
         addons = data;

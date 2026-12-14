@@ -18,6 +18,7 @@ import {
 import { clearAllTasks, loadDeferredTasks } from '@/frontend/utils';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
+const connection = ogi.connection;
 
 let sideViewElement: HTMLElement | null = $state(null);
 let currentTab: 'notifications' | 'tasks' = $state('notifications');
@@ -62,6 +63,8 @@ function refreshDeferredTasks(tasksToRemove: string[] = []) {
 
 function startTaskPolling() {
   const pollInterval = setInterval(() => {
+    // Calls wait for a connection, so polling while the host is down queues them.
+    if ($connection !== 'connected') return;
     void runFrontendEffect(refreshDeferredTasks($removedTasks));
   }, 1000);
 

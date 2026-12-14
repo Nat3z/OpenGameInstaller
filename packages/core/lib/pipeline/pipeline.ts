@@ -149,6 +149,10 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       const engines = yield* Engines;
       const files = yield* SetupFiles;
       const fibers = yield* FiberMap.make<string>();
+      // Runs before the fibers are interrupted: a shutdown leaves engines to
+      // their own finalizers, which keep partial files for the next start.
+      let closing = false;
+      yield* Effect.addFinalizer(() => Effect.sync(() => (closing = true)));
       const records = new Map<string, DownloadRecord>();
       /** What each record looked like at its last successful save. */
       const persisted = new Map<string, DownloadRecord>();
@@ -352,7 +356,11 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             })
           );
           return yield* started.done.pipe(
-            Effect.onInterrupt(() => engines.cancel(started.id))
+            Effect.onInterrupt(() =>
+              Effect.suspend(() =>
+                closing ? Effect.void : engines.cancel(started.id)
+              )
+            )
           );
         });
 

@@ -6,8 +6,10 @@ import {
   mkdtemp,
   readdir,
   readlink,
+  realpath,
   rename,
   rm,
+  stat,
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { LibraryInfo, SetupEventResponse } from '@ogi-sdk/connect';
@@ -355,10 +357,12 @@ export const nativeSetup = (
   );
 
   /**
-   * A setup result this host can launch: a regular file under the download roots. A
-   * Windows executable needs UMU, so only Linux and Windows take one. On
-   * POSIX a native file gets its execute bits, since plain HTTP downloads
-   * arrive without them.
+   * A setup result this host can launch: a regular file inside the game's
+   * folder, following links that stay in it (`game -> bin/game.x86_64`).
+   * The folder may sit outside the download roots (an `empty` addon pointing
+   * at an existing install). A Windows executable needs UMU, so only Linux
+   * and Windows take one. On POSIX a native file under the download roots
+   * gets its execute bits, since plain HTTP downloads arrive without them.
    */
   const launchable = (
     appID: number,
@@ -372,22 +376,32 @@ export const nativeSetup = (
         return yield* reject('Windows games are not supported on macOS');
       yield* Effect.tryPromise({
         try: async () => {
-          const cwd = await safePath(await roots(), setup.cwd);
-          if (!(await lstat(cwd)).isDirectory())
+          if (!isAbsolute(setup.cwd))
+            throw new Error(`Not an absolute folder: ${setup.cwd}`);
+          const cwd = await realpath(setup.cwd);
+          if (!(await stat(cwd)).isDirectory())
             throw new Error(`Not a folder: ${cwd}`);
-          const executable = await safePath(
-            await roots(),
-            resolve(cwd, setup.launchExecutable)
+          const executable = await realpath(
+            resolve(setup.cwd, setup.launchExecutable)
           );
-          const stat = await lstat(executable);
-          if (!stat.isFile()) throw new Error(`Not a file: ${executable}`);
-          // Give execute to whoever can read it, as `chmod +x` would.
+          const child = relative(cwd, executable);
+          if (!child || isAbsolute(child) || child.split(sep)[0] === '..')
+            throw new Error(`Outside the game folder: ${executable}`);
+          const info = await stat(executable);
+          if (!info.isFile()) throw new Error(`Not a file: ${executable}`);
+          // Give execute to whoever can read it, as `chmod +x` would; a
+          // game outside the download roots is left as the user set it up.
           if (
             !windows &&
             process.platform !== 'win32' &&
-            (stat.mode & 0o100) === 0
-          )
-            await chmod(executable, stat.mode | ((stat.mode & 0o444) >> 2));
+            (info.mode & 0o100) === 0
+          ) {
+            const owned = await safePath(await roots(), executable).catch(
+              () => null
+            );
+            if (owned)
+              await chmod(owned, info.mode | ((info.mode & 0o444) >> 2));
+          }
         },
         catch: (cause) => reject(`Cannot launch game: ${formatError(cause)}`),
       });

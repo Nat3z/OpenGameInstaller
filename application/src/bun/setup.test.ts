@@ -349,6 +349,47 @@ describe('installer', () => {
     });
   });
 
+  test("an update keeps the user's UMU settings and prefix", async () => {
+    const folder = join(root, 'Game');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'Game.exe'), '');
+    const umu = {
+      umuId: 'umu:7',
+      protonVersion: 'GE-Proton9-20',
+      dllOverrides: ['dinput8'],
+      steamShortcutId: 42,
+      winePrefixPath: join(outside, 'prefix'),
+    };
+    saved.set(7, { ...game(folder, 'Game.exe'), umu });
+    await run(
+      Effect.flatMap(installer, (i) =>
+        i.update(
+          7,
+          {
+            version: '2',
+            cwd: folder,
+            launchExecutable: 'Game.exe',
+            umu: { umuId: 'umu:7', store: 'egs', winePrefixPath: '/elsewhere' },
+          },
+          'addon'
+        )
+      )
+    );
+    expect(saved.get(7)?.umu).toEqual({ ...umu, store: 'egs' });
+  });
+
+  test('accepts a linked executable inside the game and games outside the roots', async () => {
+    const folder = join(outside, 'Installed');
+    mkdirSync(join(folder, 'bin'), { recursive: true });
+    writeFileSync(join(folder, 'bin', 'game.x86_64'), '', { mode: 0o755 });
+    symlinkSync('bin/game.x86_64', join(folder, 'game'));
+    expect(
+      await run(
+        Effect.flatMap(installer, (i) => i.install(game(folder, 'game')))
+      )
+    ).toBe('installed');
+  });
+
   test('rejects what this host cannot run', async () => {
     const folder = join(root, 'Game');
     mkdirSync(folder);
@@ -358,7 +399,7 @@ describe('installer', () => {
       game(folder, '../../outside'),
       game(folder, 'escape'),
       game(folder, 'missing'),
-      game(outside, 'keep'),
+      game(folder, join(outside, 'keep')),
       ...(process.platform === 'darwin' ? [game(folder, 'Game.exe')] : []),
     ];
     for (const info of rejected)

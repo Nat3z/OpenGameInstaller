@@ -559,6 +559,38 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test('a failed fresh torrent install removes its partial folder', async () => {
+    for (const update of [false, true]) {
+      const h = harness({
+        engine: { _tag: 'Failed', error: 'tracker gone' },
+      });
+      if (update)
+        h.library.set(7, {
+          appID: 7,
+          name: 'Game',
+          version: '0.9',
+          cwd: '/dl/Game',
+          launchExecutable: 'game.exe',
+          capsuleImage: '',
+          coverImage: '',
+          storefront: 'steam',
+          addonsource: 'addon',
+        });
+      const id = await h.pipeline((p) =>
+        p.enqueue({
+          appID: 7,
+          request: magnet,
+          ...(update && { update: { version: '1.0' } }),
+        })
+      );
+      await h.until(id, (d) => d.status === 'error');
+      // An update's folder is the installed game; it stays.
+      expect(h.calls.includes('remove:/dl/Game/')).toBe(!update);
+      expect(h.saved.size).toBe(0);
+      await h.runtime.dispose();
+    }
+  });
+
   test('cancel stops the engine, deletes the files and the record', async () => {
     const h = harness({ engine: 'hold' });
     const id = await h.pipeline((p) =>

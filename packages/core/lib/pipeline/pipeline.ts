@@ -724,8 +724,17 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                 saved.step === 'download' && latest.step !== 'download'
                   ? latest
                   : { ...saved, staged: latest.staged ?? saved.staged };
-              // Failed before any file was written: nothing to retry from.
-              if (resume.step === 'download') return yield* forget(start.id);
+              // The transfer never finished: nothing to retry from. A local
+              // torrent keeps its partial files (an update's folder is the
+              // installed game), so a fresh install's go with the record.
+              // HTTP engines clean up their own part files.
+              if (resume.step === 'download') {
+                if (isLocalTorrent(latest) && !latest.update)
+                  yield* files
+                    .remove(latest.files.map((file) => file.path))
+                    .pipe(Effect.ignore);
+                return yield* forget(start.id);
+              }
               // Best effort: if even this fails, the record on disk still
               // resumes from its last saved step after a restart.
               yield* save({ ...resume, error: message }).pipe(Effect.ignore);

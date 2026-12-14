@@ -21,9 +21,11 @@ const electronApi = {
   getVersion: (): string => ipcRenderer.sendSync('get-version'),
   getTheme: (): string => ipcRenderer.sendSync('get-initial-theme'),
   isDev: (): boolean => ipcRenderer.sendSync('is-dev'),
-  /** Shell-only app events (startup migrations, changelog, toasts). */
+  /** Shell-only app events (startup migrations, changelog, toasts). Main
+   * holds startup's events until this listener is attached. */
   onAppEvent: (listener: (event: AppEvent) => void): void => {
     ipcRenderer.on('app-event', (_, event: AppEvent) => listener(event));
+    ipcRenderer.send('app-events-ready');
   },
 };
 

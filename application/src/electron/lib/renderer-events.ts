@@ -4,7 +4,8 @@ import { BrowserWindow } from 'electron';
 /**
  * Shell-only app events (startup migrations, changelog, toasts) for the
  * window. Everything else reaches the renderer from the host's feeds. Events
- * sent before the window loads are queued until `flushRendererEvents`.
+ * sent before the renderer attaches its listener are queued until
+ * `flushRendererEvents`.
  */
 let ready = false;
 const queued: AppEvent[] = [];
@@ -30,7 +31,7 @@ export const notifyShell = (
     message,
   });
 
-/** The app page loaded; replays what startup queued for it. */
+/** The renderer is listening; replays what startup queued for it. */
 export const flushRendererEvents = (): void => {
   ready = true;
   for (const event of queued.splice(0)) send(event);

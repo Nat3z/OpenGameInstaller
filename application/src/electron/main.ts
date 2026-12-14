@@ -171,6 +171,8 @@ ipcMain.on('is-dev', (event) => {
 ipcMain.on('get-version', (event) => {
   event.returnValue = app.getVersion();
 });
+// The renderer attached its app-event listener; replay what startup queued.
+ipcMain.on('app-events-ready', () => flushRendererEvents());
 
 let mainWindow: BrowserWindow | null;
 
@@ -206,8 +208,6 @@ async function startAddonRuntime() {
 async function onMainAppReady() {
   closeSplashWindow();
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  // Startup migrations queued their events for the app page.
-  flushRendererEvents();
 
   // Register process-wide listeners only once
   if (!listenersRegistered) {

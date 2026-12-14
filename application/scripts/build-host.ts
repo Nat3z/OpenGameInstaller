@@ -18,6 +18,11 @@ const datachannel = join(
 const embedNative: BunPlugin = {
   name: 'embed-native',
   setup(build) {
+    // uTP is always off in the host (see torrents.ts); don't embed it.
+    build.onLoad({ filter: /webtorrent[\\/]lib[\\/]utp\.cjs$/ }, () => ({
+      contents: 'module.exports = {};',
+      loader: 'js',
+    }));
     build.onLoad(
       {
         filter: /node-datachannel[\\/]dist[\\/].*node-datachannel\.(mjs|cjs)$/,

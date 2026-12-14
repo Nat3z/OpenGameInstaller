@@ -330,7 +330,9 @@ export const withTorrents = (
               case 'webtorrent': {
                 if (!local) {
                   const state: Local = {
-                    client: new WebTorrent(options),
+                    // utp-native needs libuv timers Bun lacks (it aborts
+                    // the process), so peers connect over TCP/WebRTC only.
+                    client: new WebTorrent({ ...options, utp: false }),
                   };
                   // Client errors (e.g. a port) fail every torrent it holds.
                   state.client.on('error', (cause: Error | string) => {

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import {
   type FileHandle,
   lstat,
@@ -7,7 +8,7 @@ import {
   rename,
   rm,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   DownloadControl,
   type DownloadPatch,
@@ -20,10 +21,25 @@ import { DownloadError, formatError } from '@ogi-sdk/errors';
 import { Context, Effect, Layer } from 'effect';
 import { safePath } from './paths';
 
+/** Network trouble worth another attempt, as opposed to a bad response. */
+class Transient extends Error {}
+
+const RETRIES = 5;
+/** Statuses a server sends when it is briefly overloaded or restarting. */
+const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+/**
+ * Where a file downloads before it replaces its target. Named after the
+ * target so a restarted host resumes it instead of starting over.
+ */
+export const partOf = (target: string): string =>
+  join(dirname(target), `.${basename(target)}.ogi-part`);
+
 class Transfer {
   private request?: AbortController;
   private paused?: PromiseWithResolvers<void>;
-  private cancelled = false;
+  /** A cancel deletes the part files; a shutdown keeps them to resume. */
+  private stop?: 'cancel' | 'shutdown';
 
   constructor(
     private readonly root: string,
@@ -31,7 +47,7 @@ class Transfer {
   ) {}
 
   async pause(): Promise<void> {
-    if (this.paused || this.cancelled) return;
+    if (this.paused || this.stop) return;
     this.paused = Promise.withResolvers<void>();
     this.request?.abort();
     await this.report({ status: 'paused', speed: 0 });
@@ -42,8 +58,8 @@ class Transfer {
     this.paused = undefined;
   }
 
-  cancel(): void {
-    this.cancelled = true;
+  end(reason: 'cancel' | 'shutdown'): void {
+    this.stop ??= reason;
     this.request?.abort();
     this.resume();
   }
@@ -59,9 +75,16 @@ class Transfer {
         const target = await safePath(this.root, file.path);
         if (staged.has(target)) throw new Error('Duplicate download filename');
         await mkdir(dirname(target), { recursive: true });
-        const temp = join(dirname(target), `.ogi-${randomUUID()}.part`);
-        const output = await open(temp, 'wx');
-        staged.set(target, temp);
+        const part = await safePath(this.root, partOf(target));
+        // No symlink may stand in for the part file between check and open.
+        const output = await open(
+          part,
+          fsConstants.O_RDWR |
+            fsConstants.O_CREAT |
+            (fsConstants.O_NOFOLLOW ?? 0),
+          0o644
+        );
+        staged.set(target, part);
         try {
           completedBytes += await this.download(
             file,
@@ -79,10 +102,10 @@ class Transfer {
       // so targets are all replaced or none: each one is set aside first
       // and put back if a later one fails or the download is cancelled.
       while (this.paused) await this.paused.promise;
-      if (this.cancelled) return { _tag: 'Cancelled' };
-      for (const [target, temp] of staged) {
-        if (this.cancelled) throw new Error('Cancelled');
-        await safePath(this.root, temp);
+      if (this.stop) return { _tag: 'Cancelled' };
+      for (const [target, part] of staged) {
+        if (this.stop) throw new Error('Cancelled');
+        await safePath(this.root, part);
         await safePath(this.root, target);
         const current = await lstat(target).catch(() => null);
         if (current && !current.isFile())
@@ -92,27 +115,34 @@ class Transfer {
           await rename(target, backup);
           replaced.set(target, backup);
         }
-        await rename(temp, target);
+        await rename(part, target);
         staged.delete(target);
       }
       for (const backup of replaced.values()) await rm(backup, { force: true });
       replaced.clear();
       return { _tag: 'Completed' };
     } catch (cause) {
-      return this.cancelled
+      return this.stop
         ? { _tag: 'Cancelled' }
         : { _tag: 'Failed', error: formatError(cause) };
     } finally {
       for (const [target, backup] of replaced)
         await rename(backup, target).catch(() => {});
-      for (const temp of staged.values()) {
-        await safePath(this.root, temp)
-          .then((path) => rm(path, { force: true }))
-          .catch(() => {});
-      }
+      if (this.stop !== 'shutdown')
+        for (const part of staged.values()) {
+          await safePath(this.root, part)
+            .then((path) => rm(path, { force: true }))
+            .catch(() => {});
+        }
     }
   }
 
+  /**
+   * Fetches one file into `output`, continuing from what it already holds
+   * with a Range request. A server that ignores the range sends the whole
+   * file, which replaces the part. Dropped connections and overloaded
+   * servers are retried with backoff.
+   */
   private async download(
     file: FileJob,
     output: FileHandle,
@@ -127,21 +157,21 @@ class Transfer {
     headers.delete('OGI-Parallel-Limit');
     headers.set('Accept-Encoding', 'identity');
 
-    let received = 0;
+    let received = (await output.stat()).size;
     let validator: string | null = null;
+    let failures = 0;
     for (;;) {
       while (this.paused) await this.paused.promise;
-      if (this.cancelled) throw new Error('Cancelled');
+      if (this.stop) throw new Error('Cancelled');
       const request = new AbortController();
       this.request = request;
-      // A range is safe only when the response still represents the same file.
-      if (received && validator) {
-        headers.set('Range', `bytes=${received}-`);
-        headers.set('If-Range', validator);
-      } else {
-        headers.delete('Range');
-        headers.delete('If-Range');
-      }
+      // If-Range makes a changed file come back whole instead of spliced; a
+      // part from before a restart has no validator, so it trusts the range.
+      if (received) headers.set('Range', `bytes=${received}-`);
+      else headers.delete('Range');
+      if (received && validator) headers.set('If-Range', validator);
+      else headers.delete('If-Range');
+      const before = received;
       try {
         await this.report({
           status: 'downloading',
@@ -153,6 +183,10 @@ class Transfer {
           headers,
           signal: request.signal,
           decompress: false,
+        }).catch((cause) => {
+          throw request.signal.aborted
+            ? cause
+            : new Transient(formatError(cause));
         });
         if (
           response.headers.get('Content-Encoding') &&
@@ -176,14 +210,30 @@ class Transfer {
           if (received) await output.truncate(0);
           received = 0;
           size = Number(response.headers.get('Content-Length'));
-          const etag = response.headers.get('ETag');
-          validator =
-            etag && !etag.startsWith('W/')
-              ? etag
-              : response.headers.get('Last-Modified');
+        } else if (response.status === 416 && received) {
+          // The part already holds the whole file, or no longer matches it.
+          await response.body?.cancel();
+          const total = /^bytes \*\/(\d+)$/.exec(
+            response.headers.get('Content-Range') ?? ''
+          );
+          if (total && Number(total[1]) === received) {
+            await this.report({ progress: (index + 1) / count, speed: 0 });
+            return received;
+          }
+          await output.truncate(0);
+          received = 0;
+          continue;
+        } else if (RETRY_STATUS.has(response.status)) {
+          await response.body?.cancel();
+          throw new Transient(`Download failed with HTTP ${response.status}`);
         } else {
           throw new Error(`Download failed with HTTP ${response.status}`);
         }
+        const etag = response.headers.get('ETag');
+        validator =
+          etag && !etag.startsWith('W/')
+            ? etag
+            : (response.headers.get('Last-Modified') ?? validator);
         if (!response.body) throw new Error('Missing download body');
 
         let previous = received;
@@ -194,7 +244,14 @@ class Transfer {
             size: index + 1 === count && size ? completed + size : 0,
             progress: (index + fraction) / count,
           });
-        for await (const chunk of response.body) {
+        const reader = response.body.getReader();
+        for (;;) {
+          const { done, value: chunk } = await reader.read().catch((cause) => {
+            throw request.signal.aborted
+              ? cause
+              : new Transient(formatError(cause));
+          });
+          if (done) break;
           request.signal.throwIfAborted();
           let offset = 0;
           while (offset < chunk.length) {
@@ -223,17 +280,31 @@ class Transfer {
         }
         request.signal.throwIfAborted();
         if (size && received !== size)
-          throw new Error('Incomplete HTTP download');
-        size = received;
+          throw new Transient('Incomplete HTTP download');
         await progress(0, 1);
         return received;
       } catch (error) {
-        if (!request.signal.aborted) {
-          request.abort();
-          throw error;
-        }
+        // A pause or cancel aborted it; the loop waits or stops.
+        if (request.signal.aborted && !(error instanceof Transient)) continue;
+        request.abort();
+        if (!(error instanceof Transient)) throw error;
+        // Progress since the last failure earns a fresh set of retries.
+        failures = received > before ? 1 : failures + 1;
+        if (failures > RETRIES) throw error;
+        await this.report({ speed: 0 });
+        await this.backoff(1000 * 2 ** (failures - 1));
       }
     }
+  }
+
+  /** Waits before a retry; a pause or cancel ends the wait early. */
+  private backoff(ms: number): Promise<void> {
+    const wake = Promise.withResolvers<void>();
+    const request = new AbortController();
+    this.request = request;
+    const timer = setTimeout(wake.resolve, ms);
+    request.signal.addEventListener('abort', () => wake.resolve());
+    return wake.promise.finally(() => clearTimeout(timer));
   }
 }
 
@@ -247,14 +318,16 @@ export const directEngines = (
         string,
         { transfer: Transfer; done: Promise<EngineOutcome> }
       >();
-      const cancel = (id: string) =>
+      const end = (id: string, reason: 'cancel' | 'shutdown') =>
         Effect.promise(async () => {
           const task = active.get(id);
-          task?.transfer.cancel();
+          task?.transfer.end(reason);
           await task?.done;
         });
+      const cancel = (id: string) => end(id, 'cancel');
+      // Part files stay on disk for the paused download a restart brings back.
       yield* Effect.addFinalizer(() =>
-        Effect.forEach([...active.keys()], cancel, {
+        Effect.forEach([...active.keys()], (id) => end(id, 'shutdown'), {
           discard: true,
           concurrency: 'unbounded',
         })

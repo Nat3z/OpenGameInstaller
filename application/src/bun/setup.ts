@@ -23,6 +23,7 @@ import { Effect, Layer } from 'effect';
 import { extraction } from 'ogi-addon';
 import { Settings } from '../lib/settings-service';
 import { installRedistributables, withUmuConfig } from '../lib/umu';
+import { partOf } from './engines';
 import { ensureUmuGame } from './games';
 import { safePath } from './paths';
 
@@ -280,9 +281,10 @@ export const nativeSetup = (
           yield* downloads.report(id, { phase: null });
           return output;
         }),
+      // A paused direct download's part file goes with its target.
       remove: (paths) =>
         Effect.forEach(
-          paths,
+          paths.flatMap((path) => [path, partOf(path)]),
           (path) =>
             guard(path).pipe(
               Effect.flatMap((target) =>

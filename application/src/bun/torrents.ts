@@ -22,7 +22,7 @@ export type WebTorrentOptions = WebTorrent.Options & {
   natPmp?: boolean;
 };
 
-/** Marks qBittorrent torrents this host added, so it never adopts others. */
+/** Marks qBittorrent torrents this host added (or adopted, see `claimOf`). */
 const TAG = 'ogi';
 const POLL_MS = 500;
 /** Polls to wait for qBittorrent to list a torrent it accepted. */
@@ -66,6 +66,20 @@ async function fetchTorrent(link: string): Promise<Uint8Array<ArrayBuffer>> {
   return new Uint8Array(await response.arrayBuffer());
 }
 
+/**
+ * Whether a torrent qBittorrent already has is ours to pick up (after a
+ * restart). One the old backend started is untagged: saving into the same
+ * folder proves it, so it gets the tag. A different folder is the user's.
+ */
+export const claimOf = (
+  existing: { readonly tags: string; readonly save_path: string },
+  folder: string
+): 'ours' | 'adopt' | 'foreign' => {
+  if (!samePath(existing.save_path, folder)) return 'foreign';
+  const tags = existing.tags.split(',').map((tag) => tag.trim());
+  return tags.includes(TAG) ? 'ours' : 'adopt';
+};
+
 async function qbittorrent(
   settings: SettingsRow,
   hash: string,
@@ -82,11 +96,10 @@ async function qbittorrent(
 
   const existing = await find();
   if (existing) {
-    // Only our own torrent for the same folder is picked up, e.g. after a
-    // restart; anything else belongs to the user.
-    const tags = existing.tags.split(',').map((tag) => tag.trim());
-    if (!tags.includes(TAG) || !samePath(existing.save_path, folder))
+    const claim = claimOf(existing, folder);
+    if (claim === 'foreign')
       throw new Error('This torrent is already in qBittorrent');
+    if (claim === 'adopt') await client.addTorrentTags(hash, TAG);
   } else {
     const options = { savepath: folder, tags: TAG };
     await (typeof source === 'string'

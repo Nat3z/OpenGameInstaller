@@ -147,12 +147,16 @@ async function webtorrent(
   source: string | Uint8Array<ArrayBuffer>,
   folder: string
 ): Promise<Client> {
+  // A destroyed torrent never calls back, so a second destroy must not wait
+  // (`destroyed` is missing from the typings).
   const destroy = (torrent: WebTorrent.Torrent) =>
-    new Promise<void>((resolve, reject) =>
-      torrent.destroy({ destroyStore: false }, (error) =>
-        error ? reject(error) : resolve()
-      )
-    );
+    (torrent as WebTorrent.Torrent & { destroyed: boolean }).destroyed
+      ? Promise.resolve()
+      : new Promise<void>((resolve, reject) =>
+          torrent.destroy({ destroyStore: false }, (error) =>
+            error ? reject(error) : resolve()
+          )
+        );
   // The client is this host's alone, so a leftover is a finished seed.
   const stale = await client.get(hash);
   if (stale) await destroy(stale);
@@ -166,18 +170,20 @@ async function webtorrent(
   torrent.on('error', (cause) => {
     error = formatError(cause);
   });
-  // Every file has to land under the download root.
+  // Every file has to land under the download root; one that doesn't stops
+  // the torrent before it writes anything.
   torrent.on('metadata', () => {
     Promise.all(
       torrent.files.map((file) => safePath(roots, join(folder, file.path)))
     ).catch((cause) => {
       error = formatError(cause);
-      torrent.pause();
+      destroy(torrent).catch(() => {});
     });
   });
 
   return {
     poll: async () => ({
+      // Verified pieces only; `progress` also counts unverified bytes.
       done: torrent.done,
       paused,
       progress: finite(torrent.progress),

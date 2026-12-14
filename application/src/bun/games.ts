@@ -509,6 +509,9 @@ export const games = (dataDir: string) =>
                   warning: warnings.join(' '),
                 };
               }
+              // First, so a folder that can't be moved aside (or a host
+              // killed before it is) is never imported back on startup.
+              yield* removeManifest(game.cwd, appID);
               const removalId = yield* deleteInBackground(game);
               return {
                 _tag: 'Removed' as const,

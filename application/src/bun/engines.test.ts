@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DownloadsLive, Engines } from '@ogi-sdk/core';
 import { Effect, Layer } from 'effect';
-import { directEngines, partOf } from './engines';
+import { directEngines, identityOf, partOf } from './engines';
 
 const body = Buffer.from('0123456789'.repeat(1000));
 let root: string;
@@ -21,18 +21,36 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** Serves `body`, honouring Range unless `ranges` is off. */
-const serve = (ranges: boolean, seen: (string | null)[]) => {
+const ETAG = '"v2"';
+
+/**
+ * Serves `body` as version `ETAG`, honouring Range (unless `ranges` is off)
+ * only when If-Range still names it (unless `ifRange` is off).
+ */
+const serve = (ranges: boolean, seen: (string | null)[], ifRange = true) => {
   server = Bun.serve({
     port: 0,
     fetch: (request) => {
       const range = request.headers.get('Range');
-      seen.push(range);
+      seen.push(range && `${range} ${request.headers.get('If-Range')}`);
       const from = Number(/^bytes=(\d+)-$/.exec(range ?? '')?.[1]);
-      if (!ranges || !range || Number.isNaN(from)) return new Response(body);
+      const headers = { ETag: ETAG };
+      if (
+        !ranges ||
+        !range ||
+        Number.isNaN(from) ||
+        (ifRange && request.headers.get('If-Range') !== ETAG)
+      )
+        return new Response(body, { headers });
+      if (from >= body.length)
+        return new Response(null, {
+          status: 416,
+          headers: { ...headers, 'Content-Range': `bytes */${body.length}` },
+        });
       return new Response(body.subarray(from), {
         status: 206,
         headers: {
+          ...headers,
           'Content-Range': `bytes ${from}-${body.length - 1}/${body.length}`,
         },
       });
@@ -53,18 +71,67 @@ const download = (link: string, path: string) =>
     )
   );
 
-for (const ranges of [true, false])
-  test(`a leftover part ${ranges ? 'resumes with a range' : 'restarts when the server ignores ranges'}`, async () => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
-    const target = join(root, 'game.bin');
-    // What a shutdown mid-download leaves behind.
-    writeFileSync(partOf(target), body.subarray(0, 4000));
-    const seen: (string | null)[] = [];
+/** What a shutdown mid-download leaves: a part and, maybe, its identity. */
+const leftover = (identity?: string, bytes = body.subarray(0, 4000)) => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  const target = join(root, 'game.bin');
+  writeFileSync(partOf(target), bytes);
+  if (identity !== undefined) writeFileSync(identityOf(target), identity);
+  return target;
+};
 
+const finished = (target: string) => {
+  expect(readFileSync(target).equals(body)).toBe(true);
+  expect(readdirSync(root)).toEqual(['game.bin']);
+};
+
+for (const ranges of [true, false])
+  test(`a leftover part ${ranges ? 'resumes with If-Range' : 'restarts when the server ignores ranges'}`, async () => {
+    const target = leftover(ETAG);
+    const seen: (string | null)[] = [];
     expect(await download(serve(ranges, seen), target)).toEqual({
       _tag: 'Completed',
     });
-    expect(seen).toEqual(['bytes=4000-']);
-    expect(readFileSync(target).equals(body)).toBe(true);
-    expect(readdirSync(root)).toEqual(['game.bin']);
+    expect(seen).toEqual([`bytes=4000- ${ETAG}`]);
+    finished(target);
   });
+
+test('a part of a file that changed starts over', async () => {
+  // Same length as the new file's prefix, different version.
+  const target = leftover('"v1"');
+  const seen: (string | null)[] = [];
+  expect(await download(serve(true, seen), target)).toEqual({
+    _tag: 'Completed',
+  });
+  expect(seen).toEqual(['bytes=4000- "v1"']);
+  finished(target);
+});
+
+test('a part with no saved identity never resumes', async () => {
+  const target = leftover();
+  const seen: (string | null)[] = [];
+  expect(await download(serve(true, seen), target)).toEqual({
+    _tag: 'Completed',
+  });
+  expect(seen).toEqual([null]);
+  finished(target);
+});
+
+test('a 416 completes only for the same file, not on length alone', async () => {
+  const complete = leftover(ETAG, body);
+  expect(await download(serve(true, []), complete)).toEqual({
+    _tag: 'Completed',
+  });
+  finished(complete);
+  server?.stop(true);
+  rmSync(root, { recursive: true, force: true });
+
+  // A server that ignores If-Range answers 416 for any part that long.
+  const stale = leftover('"v1"', Buffer.alloc(body.length));
+  const seen: (string | null)[] = [];
+  expect(await download(serve(true, seen, false), stale)).toEqual({
+    _tag: 'Completed',
+  });
+  expect(seen).toEqual([`bytes=${body.length}- "v1"`, null]);
+  finished(stale);
+});

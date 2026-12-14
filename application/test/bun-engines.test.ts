@@ -9,7 +9,7 @@ import {
   Engines,
 } from '@ogi-sdk/core';
 import { Effect, Layer, ManagedRuntime } from 'effect';
-import { directEngines } from '../src/bun/engines';
+import { directEngines, partOf } from '../src/bun/engines';
 
 const host = (root: string) =>
   ManagedRuntime.make(
@@ -77,9 +77,8 @@ for (const name of ['range', 'changed', 'cancel']) {
     await runtime.runPromise(
       Effect.promise(async (signal) => {
         while (!signal.aborted) {
-          const [temp] = await readdir(root);
-          if (temp && (await stat(join(root, temp))).size === first.length)
-            return;
+          const part = await stat(partOf(path)).catch(() => null);
+          if (part?.size === first.length) return;
           await Bun.sleep(10);
         }
       }).pipe(Effect.timeout('2 seconds'))

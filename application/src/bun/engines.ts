@@ -5,6 +5,7 @@ import {
   lstat,
   mkdir,
   open,
+  readFile,
   rename,
   rm,
 } from 'node:fs/promises';
@@ -34,6 +35,25 @@ const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
  */
 export const partOf = (target: string): string =>
   join(dirname(target), `.${basename(target)}.ogi-part`);
+
+/** The part's ETag or Last-Modified, so a restart only resumes the same file. */
+export const identityOf = (target: string): string => `${partOf(target)}.id`;
+
+/** A strong ETag, else Last-Modified: what If-Range may carry. */
+const validatorOf = (response: Response): string | null => {
+  const etag = response.headers.get('ETag');
+  return etag && !etag.startsWith('W/')
+    ? etag
+    : response.headers.get('Last-Modified');
+};
+
+/** Opens `path` for writing without following a link planted in its place. */
+const openNoFollow = (path: string, flags: number) =>
+  open(
+    path,
+    flags | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0),
+    0o644
+  );
 
 class Transfer {
   private request?: AbortController;
@@ -78,19 +98,15 @@ class Transfer {
         if (staged.has(target)) throw new Error('Duplicate download filename');
         await mkdir(dirname(target), { recursive: true });
         const part = await safePath(roots, partOf(target));
+        const identity = await safePath(roots, identityOf(target));
         // No symlink may stand in for the part file between check and open.
-        const output = await open(
-          part,
-          fsConstants.O_RDWR |
-            fsConstants.O_CREAT |
-            (fsConstants.O_NOFOLLOW ?? 0),
-          0o644
-        );
+        const output = await openNoFollow(part, fsConstants.O_RDWR);
         staged.set(target, part);
         try {
           completedBytes += await this.download(
             file,
             output,
+            identity,
             index,
             files.length,
             completedBytes
@@ -118,6 +134,7 @@ class Transfer {
           replaced.set(target, backup);
         }
         await rename(part, target);
+        await rm(identityOf(target), { force: true });
         staged.delete(target);
       }
       for (const backup of replaced.values()) await rm(backup, { force: true });
@@ -131,23 +148,26 @@ class Transfer {
       for (const [target, backup] of replaced)
         await rename(backup, target).catch(() => {});
       if (this.stop !== 'shutdown')
-        for (const part of staged.values()) {
-          await safePath(roots, part)
-            .then((path) => rm(path, { force: true }))
-            .catch(() => {});
-        }
+        for (const [target, part] of staged)
+          for (const path of [part, identityOf(target)])
+            await safePath(roots, path)
+              .then((checked) => rm(checked, { force: true }))
+              .catch(() => {});
     }
   }
 
   /**
    * Fetches one file into `output`, continuing from what it already holds
-   * with a Range request. A server that ignores the range sends the whole
-   * file, which replaces the part. Dropped connections and overloaded
-   * servers are retried with backoff.
+   * with a Range + If-Range request. The validator is saved at `identity`,
+   * so a part with none (or a server sending none) starts over rather than
+   * splicing two versions together. A server that ignores the range sends
+   * the whole file, which replaces the part. Dropped connections and
+   * overloaded servers are retried with backoff.
    */
   private async download(
     file: FileJob,
     output: FileHandle,
+    identity: string,
     index: number,
     count: number,
     completed: number
@@ -160,19 +180,30 @@ class Transfer {
     headers.set('Accept-Encoding', 'identity');
 
     let received = (await output.stat()).size;
-    let validator: string | null = null;
+    let validator: string | null = await readFile(identity, 'utf8').then(
+      (saved) => saved.trim() || null,
+      () => null
+    );
+    const restart = async () => {
+      await output.truncate(0);
+      received = 0;
+    };
     let failures = 0;
     for (;;) {
       while (this.paused) await this.paused.promise;
       if (this.stop) throw new Error('Cancelled');
+      // Bytes of unknown origin can't be proven to belong to this file.
+      if (received && !validator) await restart();
       const request = new AbortController();
       this.request = request;
-      // If-Range makes a changed file come back whole instead of spliced; a
-      // part from before a restart has no validator, so it trusts the range.
-      if (received) headers.set('Range', `bytes=${received}-`);
-      else headers.delete('Range');
-      if (received && validator) headers.set('If-Range', validator);
-      else headers.delete('If-Range');
+      // If-Range makes a changed file come back whole instead of spliced.
+      if (received && validator) {
+        headers.set('Range', `bytes=${received}-`);
+        headers.set('If-Range', validator);
+      } else {
+        headers.delete('Range');
+        headers.delete('If-Range');
+      }
       const before = received;
       try {
         await this.report({
@@ -207,23 +238,33 @@ class Transfer {
             Number(range[2]) + 1 !== Number(range[3])
           )
             throw new Error('Unexpected HTTP download range');
+          // A server that skipped If-Range still names the file it sent.
+          const sent = validatorOf(response);
+          if (sent && sent !== validator) {
+            await response.body?.cancel();
+            await restart();
+            continue;
+          }
           size = Number(range[3]);
         } else if (response.status === 200) {
-          if (received) await output.truncate(0);
-          received = 0;
+          if (received) await restart();
           size = Number(response.headers.get('Content-Length'));
         } else if (response.status === 416 && received) {
-          // The part already holds the whole file, or no longer matches it.
+          // The part holds the whole file only if the server still names
+          // the same one; a matching length alone proves nothing.
           await response.body?.cancel();
           const total = /^bytes \*\/(\d+)$/.exec(
             response.headers.get('Content-Range') ?? ''
           );
-          if (total && Number(total[1]) === received) {
+          if (
+            total &&
+            Number(total[1]) === received &&
+            validatorOf(response) === validator
+          ) {
             await this.report({ progress: (index + 1) / count, speed: 0 });
             return received;
           }
-          await output.truncate(0);
-          received = 0;
+          await restart();
           continue;
         } else if (RETRY_STATUS.has(response.status)) {
           await response.body?.cancel();
@@ -231,11 +272,17 @@ class Transfer {
         } else {
           throw new Error(`Download failed with HTTP ${response.status}`);
         }
-        const etag = response.headers.get('ETag');
-        validator =
-          etag && !etag.startsWith('W/')
-            ? etag
-            : (response.headers.get('Last-Modified') ?? validator);
+        // Saved before any byte lands, so a crash never leaves an
+        // unidentified part that looks resumable.
+        const sent = validatorOf(response) ?? (received ? validator : null);
+        if (sent !== validator || !received) {
+          validator = sent;
+          const saved = await openNoFollow(
+            identity,
+            fsConstants.O_WRONLY | fsConstants.O_TRUNC
+          );
+          await saved.writeFile(validator ?? '').finally(() => saved.close());
+        }
         if (!response.body) throw new Error('Missing download body');
 
         let previous = received;

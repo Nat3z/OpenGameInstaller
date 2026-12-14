@@ -25,7 +25,7 @@ import { extraction } from 'ogi-addon';
 import { Settings } from '../lib/settings-service';
 import { addDeckGameToSteam } from '../lib/steam-service';
 import { installRedistributables, withUmuConfig } from '../lib/umu';
-import { partOf } from './engines';
+import { identityOf, partOf } from './engines';
 import { ensureUmuGame } from './games';
 import { type DownloadRoots, safePath } from './paths';
 
@@ -297,10 +297,11 @@ export const nativeSetup = (
           yield* downloads.report(id, { phase: null });
           return output;
         }),
-      // A paused direct download's part file goes with its target.
+      // A paused direct download's part file (and its identity) goes with
+      // its target.
       remove: (paths) =>
         Effect.forEach(
-          paths.flatMap((path) => [path, partOf(path)]),
+          paths.flatMap((path) => [path, partOf(path), identityOf(path)]),
           (path) =>
             guard(path).pipe(
               Effect.flatMap((target) =>

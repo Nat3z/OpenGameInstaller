@@ -10,7 +10,15 @@ import {
   rm,
   stat,
 } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import type { LibraryInfo, SetupEventResponse } from '@ogi-sdk/connect';
 import {
   Downloads,
@@ -40,13 +48,22 @@ const SUFFIXES: Record<'rar' | 'zip' | '7z' | 'tar', readonly string[]> = {
   tar: ['.tar', '.tar.gz', '.tgz', '.tar.xz', '.txz', '.tar.bz2', '.tbz2'],
 };
 
+/** How long an aborted extractor gets to exit before it is SIGKILLed. */
+const KILL_DEADLINE_MS = 5000;
+
+type NativeCommand = { readonly args: string[]; readonly cwd?: string };
+
 /** The system tar/7z command for `archive`, or null for zip and rar. */
 const nativeExtractor = (
   archive: string
-): ((into: string) => string[]) | null => {
+): ((into: string) => NativeCommand) | null => {
   const lower = archive.toLowerCase();
+  // GNU tar reads `C:\...` as a remote host, so it gets a relative name.
   if (SUFFIXES.tar.some((suffix) => lower.endsWith(suffix)))
-    return (into) => ['tar', '-xf', archive, '-C', into];
+    return (into) => ({
+      args: ['tar', '-xf', basename(archive), '-C', into],
+      cwd: dirname(archive),
+    });
   if (!SUFFIXES['7z'].some((suffix) => lower.endsWith(suffix))) return null;
   // The live PATH (Bun.which alone uses the one at startup). The app's tool
   // setup installs 7-Zip on Windows without adding it to PATH.
@@ -65,32 +82,40 @@ const nativeExtractor = (
       : undefined);
   if (!sevenZip)
     throw new Error('No 7-Zip found in PATH. Install 7zip (7z, 7zz or 7za).');
-  return (into) => [sevenZip, 'x', '-y', `-o${into}`, archive];
+  return (into) => ({ args: [sevenZip, 'x', '-y', `-o${into}`, archive] });
 };
 
 /**
  * Runs a tar/7z command into a staging folder, then moves its entries out.
- * An abort kills the command and settles only once it has exited.
+ * An abort kills the command (outright, if it ignores the polite signal)
+ * and settles only once it has exited.
  */
 const extractNative = async (
-  command: (into: string) => string[],
+  command: (into: string) => NativeCommand,
   output: string,
   signal: AbortSignal
 ): Promise<void> => {
   await mkdir(output, { recursive: true });
   const staging = await mkdtemp(join(output, '.ogi-extract-'));
   try {
-    const child = Bun.spawn(command(staging), {
-      stdout: 'ignore',
-      stderr: 'pipe',
-      signal,
+    signal.throwIfAborted();
+    const { args, cwd } = command(staging);
+    const child = Bun.spawn(args, { cwd, stdout: 'ignore', stderr: 'pipe' });
+    let deadline: Timer | undefined;
+    const abort = () => {
+      child.kill();
+      deadline = setTimeout(() => child.kill('SIGKILL'), KILL_DEADLINE_MS);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    // Read while it runs: a full pipe would block it forever.
+    const stderr = new Response(child.stderr).text();
+    const code = await child.exited.finally(() => {
+      signal.removeEventListener('abort', abort);
+      clearTimeout(deadline);
     });
-    const code = await child.exited;
     signal.throwIfAborted();
     if (code !== 0)
-      throw new Error(
-        `Extraction failed: ${(await new Response(child.stderr).text()).trim()}`
-      );
+      throw new Error(`Extraction failed: ${(await stderr).trim()}`);
     for (const entry of await readdir(staging)) {
       await rm(join(output, entry), { recursive: true, force: true });
       await rename(join(staging, entry), join(output, entry));

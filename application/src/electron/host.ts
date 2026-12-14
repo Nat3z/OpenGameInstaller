@@ -64,14 +64,19 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
     OGI_DIRECTORY: dataDirectory,
     // Shortcuts the host writes must launch the desktop app, not the host.
     OGI_EXECUTABLE: ogiExecutable(),
+    // The host stops once its stdin closes: on `stopProcess`, or when this
+    // shell dies and the OS closes the pipe.
+    OGI_SHELL_PIPE: '1',
   };
   if (app.isPackaged)
     env.OGI_MIGRATIONS = join(process.resourcesPath, 'drizzle');
   const proc = spawn(executable, args, {
     env,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
   child = proc;
+  // Ending stdin of a host that just died must not crash the shell.
+  proc.stdin?.on('error', () => {});
   proc.stdout?.on('data', (data) =>
     logger.sync.info(`[host] ${String(data).trimEnd()}`)
   );
@@ -104,9 +109,10 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
 
 const stopProcess = (proc: ChildProcess): void => {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
-  proc.kill('SIGTERM');
-  // The host finishes post-launch hooks (save backups) on SIGTERM, so it
-  // gets as long as a held launch flow before it is killed.
+  // Closing stdin asks for a graceful stop on every platform (SIGTERM is
+  // TerminateProcess on Windows). The host finishes post-launch hooks (save
+  // backups) first, so it gets as long as a held launch flow before a kill.
+  proc.stdin?.end();
   setTimeout(() => {
     if (proc.exitCode === null && proc.signalCode === null)
       proc.kill('SIGKILL');
@@ -157,7 +163,7 @@ export const hostClient = (): OGIClient => {
   return client;
 };
 
-/** Stops supervising and terminates the host (SIGTERM, then SIGKILL after 30s). */
+/** Stops supervising and the host (stdin closed, then SIGKILL after 30s). */
 export const stopHost = async (): Promise<void> => {
   const running = child;
   if (supervisor) await Effect.runPromise(Fiber.interrupt(supervisor));

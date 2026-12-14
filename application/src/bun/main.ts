@@ -126,6 +126,14 @@ const run = Effect.gen(function* () {
     }, 2000);
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
+    // Launched by the desktop shell: its stdin pipe closes when the shell
+    // asks for a stop or dies, so an orphan never keeps the profile locked.
+    // (Signals can't do this on Windows, where SIGTERM is TerminateProcess.)
+    if (process.env.OGI_SHELL_PIPE === '1') {
+      process.stdin.once('end', stop);
+      process.stdin.once('close', stop);
+      process.stdin.resume();
+    }
   });
   // Post-launch hooks back up saves; the desktop shell waits 30s before
   // killing the host, so they get most of that.

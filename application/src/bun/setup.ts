@@ -383,12 +383,13 @@ export const nativeSetup = (
   );
 
   /**
-   * A setup result this host can launch: a regular file inside the game's
-   * folder, following links that stay in it (`game -> bin/game.x86_64`).
-   * The folder may sit outside the download roots (an `empty` addon pointing
-   * at an existing install). A Windows executable needs UMU, so only Linux
-   * and Windows take one. On POSIX a native file under the download roots
-   * gets its execute bits, since plain HTTP downloads arrive without them.
+   * A setup result this host can launch: an existing regular file, which may
+   * live outside the game's folder (an emulator addon pointing at its
+   * emulator) and outside the download roots (an `empty` addon pointing at
+   * an existing install). A Windows executable needs UMU, so only Linux and
+   * Windows take one. On POSIX a native file inside the game's folder and
+   * under the download roots gets its execute bits, since plain HTTP
+   * downloads arrive without them; anything else is left as it is.
    */
   const launchable = (
     appID: number,
@@ -410,14 +411,14 @@ export const nativeSetup = (
           const executable = await realpath(
             resolve(setup.cwd, setup.launchExecutable)
           );
-          const child = relative(cwd, executable);
-          if (!child || isAbsolute(child) || child.split(sep)[0] === '..')
-            throw new Error(`Outside the game folder: ${executable}`);
           const info = await stat(executable);
           if (!info.isFile()) throw new Error(`Not a file: ${executable}`);
-          // Give execute to whoever can read it, as `chmod +x` would; a
-          // game outside the download roots is left as the user set it up.
+          const child = relative(cwd, executable);
+          const inGame =
+            !!child && !isAbsolute(child) && child.split(sep)[0] !== '..';
+          // Give execute to whoever can read it, as `chmod +x` would.
           if (
+            inGame &&
             !windows &&
             process.platform !== 'win32' &&
             (info.mode & 0o100) === 0

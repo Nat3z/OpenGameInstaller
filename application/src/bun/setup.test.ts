@@ -397,16 +397,27 @@ describe('installer', () => {
     ).toBe('installed');
   });
 
+  test('an emulator outside the game folder launches but keeps its mode', async () => {
+    const folder = join(root, 'Game');
+    mkdirSync(folder);
+    const emulator = join(root, 'emulator');
+    writeFileSync(emulator, '', { mode: 0o644 });
+    expect(
+      await run(
+        Effect.flatMap(installer, (i) => i.install(game(folder, emulator)))
+      )
+    ).toBe('installed');
+    expect(statSync(emulator).mode & 0o111).toBe(0);
+  });
+
   test('rejects what this host cannot run', async () => {
     const folder = join(root, 'Game');
     mkdirSync(folder);
+    mkdirSync(join(folder, 'data'));
     writeFileSync(join(folder, 'run.sh'), '');
-    symlinkSync(join(outside, 'keep'), join(folder, 'escape'));
     const rejected = [
-      game(folder, '../../outside'),
-      game(folder, 'escape'),
+      game(folder, 'data'),
       game(folder, 'missing'),
-      game(folder, join(outside, 'keep')),
       ...(process.platform === 'darwin' ? [game(folder, 'Game.exe')] : []),
     ];
     for (const info of rejected)

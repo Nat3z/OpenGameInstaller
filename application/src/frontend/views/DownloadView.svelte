@@ -663,6 +663,11 @@ onDestroy(() => {
                   </svg>
                   Paused
                 </div>
+                {#if download.error}
+                  <p class="text-sm text-error mt-2 break-words">
+                    {download.error}
+                  </p>
+                {/if}
               {/if}
             </div>
 

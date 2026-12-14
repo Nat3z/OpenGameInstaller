@@ -559,7 +559,7 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
-  test('a failed fresh torrent install removes its partial folder', async () => {
+  test('a failed transfer parks with its files; only cancel removes them', async () => {
     for (const update of [false, true]) {
       const h = harness({
         engine: { _tag: 'Failed', error: 'tracker gone' },
@@ -583,7 +583,13 @@ describe('pipeline', () => {
           ...(update && { update: { version: '1.0' } }),
         })
       );
-      await h.until(id, (d) => d.status === 'error');
+      const parked = await h.until(id, (d) => d.status === 'paused');
+      expect(parked.error).toContain('tracker gone');
+      expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+      expect(h.saved.get(id)?.files).toHaveLength(1);
+      expect(h.saved.get(id)?.error).toBeUndefined();
+
+      expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
       // An update's folder is the installed game; it stays.
       expect(h.calls.includes('remove:/dl/Game/')).toBe(!update);
       expect(h.saved.size).toBe(0);

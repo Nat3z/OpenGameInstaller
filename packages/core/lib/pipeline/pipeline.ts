@@ -709,11 +709,6 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               const latest = records.get(start.id) ?? start;
               const saved = persisted.get(start.id) ?? start;
               yield* log(start.id, `Failed: ${message}`);
-              yield* downloads.report(start.id, {
-                status: 'error',
-                error: message,
-                speed: 0,
-              });
               yield* notify('error', message);
               // Resume from the last step that reached disk (a later one whose
               // save failed may need inputs that step would remove). Only a
@@ -724,17 +719,31 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                 saved.step === 'download' && latest.step !== 'download'
                   ? latest
                   : { ...saved, staged: latest.staged ?? saved.staged };
-              // The transfer never finished: nothing to retry from. A local
-              // torrent keeps its partial files (an update's folder is the
-              // installed game), so a fresh install's go with the record.
-              // HTTP engines clean up their own part files.
               if (resume.step === 'download') {
-                if (isLocalTorrent(latest) && !latest.update)
-                  yield* files
-                    .remove(latest.files.map((file) => file.path))
-                    .pipe(Effect.ignore);
-                return yield* forget(start.id);
+                // Failed before any file was resolved: nothing to keep.
+                if (latest.files.length === 0) {
+                  yield* downloads.report(start.id, {
+                    status: 'error',
+                    error: message,
+                    speed: 0,
+                  });
+                  return yield* forget(start.id);
+                }
+                // A failed transfer keeps its partial files and parks, like
+                // one paused across a restart: resume starts the engine
+                // again, cancel deletes what it wrote.
+                yield* downloads.report(start.id, {
+                  status: 'paused',
+                  error: message,
+                  speed: 0,
+                });
+                return yield* save(latest).pipe(Effect.ignore);
               }
+              yield* downloads.report(start.id, {
+                status: 'error',
+                error: message,
+                speed: 0,
+              });
               // Best effort: if even this fails, the record on disk still
               // resumes from its last saved step after a restart.
               yield* save({ ...resume, error: message }).pipe(Effect.ignore);

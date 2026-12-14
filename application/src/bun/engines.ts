@@ -58,7 +58,7 @@ const openNoFollow = (path: string, flags: number) =>
 class Transfer {
   private request?: AbortController;
   private paused?: PromiseWithResolvers<void>;
-  /** A cancel deletes the part files; a shutdown keeps them to resume. */
+  /** Only a cancel deletes the part files; anything else keeps them to resume. */
   private stop?: 'cancel' | 'shutdown';
 
   constructor(
@@ -147,7 +147,8 @@ class Transfer {
     } finally {
       for (const [target, backup] of replaced)
         await rename(backup, target).catch(() => {});
-      if (this.stop !== 'shutdown')
+      // A failed transfer parks in the pipeline; its resume continues here.
+      if (this.stop === 'cancel')
         for (const [target, part] of staged)
           for (const path of [part, identityOf(target)])
             await safePath(roots, path)

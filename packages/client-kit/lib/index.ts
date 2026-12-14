@@ -5,9 +5,17 @@ export type {
   ConnectedAddonInfo,
 } from '@ogi-sdk/connect';
 export {
+  type AddonConfig,
+  type AddonTask,
+  type AppState,
   type Download,
+  type FoundGame,
+  type GameConfig,
+  type GameRemoval,
   type LibraryEntry,
   ProtocolError,
+  type Settings,
+  type UpdateState,
 } from '@ogi-sdk/protocol';
 export type {
   AddonForwardResponseMessage,

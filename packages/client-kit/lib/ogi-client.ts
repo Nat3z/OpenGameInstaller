@@ -111,6 +111,8 @@ export class EffectOGIClient implements EffectClient {
   readonly prompts: GroupClient<Groups['prompts']>;
   readonly events: GroupClient<Groups['events']>;
   readonly addons: GroupClient<Groups['addons']>;
+  readonly settings: GroupClient<Groups['settings']>;
+  readonly tools: GroupClient<Groups['tools']>;
 
   private readonly state = new ConnectionState('connected');
   readonly connection: ConnectionObserver = this.state;
@@ -135,6 +137,8 @@ export class EffectOGIClient implements EffectClient {
     this.prompts = this.groupClient(Groups.prompts);
     this.events = this.groupClient(Groups.events);
     this.addons = this.groupClient(Groups.addons);
+    this.settings = this.groupClient(Groups.settings);
+    this.tools = this.groupClient(Groups.tools);
   }
 
   /** Opens the socket, does the `hello` handshake, and closes with the scope. */

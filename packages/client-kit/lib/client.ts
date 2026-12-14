@@ -2,6 +2,7 @@ import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import {
   type CallDef,
   type Download,
+  type GameRemoval,
   type Group,
   Groups,
   type LibraryEntry,
@@ -10,7 +11,12 @@ import {
   type StreamDef,
 } from '@ogi-sdk/protocol';
 import { Cause, Effect, Exit, Fiber, Option, Scope, Stream } from 'effect';
-import { downloadsReducer, latest, libraryReducer } from './lists';
+import {
+  downloadsReducer,
+  latest,
+  libraryReducer,
+  removalsReducer,
+} from './lists';
 import {
   type EffectClient,
   EffectOGIClient,
@@ -64,6 +70,10 @@ export class OGIClient {
   readonly prompts: PromiseGroupClient<Groups['prompts']>;
   readonly events: PromiseGroupClient<Groups['events']>;
   readonly addons: PromiseGroupClient<Groups['addons']>;
+  readonly settings: PromiseGroupClient<Groups['settings']>;
+  readonly tools: PromiseGroupClient<Groups['tools']>;
+  /** Background game-file deletions started by `library.remove`. */
+  readonly removals: Collection<GameRemoval>;
 
   get connection(): EffectClient['connection'] {
     return this.effect.connection;
@@ -98,6 +108,12 @@ export class OGIClient {
     this.prompts = wrap(Groups.prompts, effect.prompts);
     this.events = wrap(Groups.events, effect.events);
     this.addons = wrap(Groups.addons, effect.addons);
+    this.settings = wrap(Groups.settings, effect.settings);
+    this.tools = wrap(Groups.tools, effect.tools);
+    this.removals = {
+      subscribe: (onList, onError) =>
+        library.removals(latest(removalsReducer, onList), onError),
+    };
   }
 
   /** One connection; once it drops, every call fails with `Disconnected`. */

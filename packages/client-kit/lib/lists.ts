@@ -1,5 +1,6 @@
 import type {
   Download,
+  GameRemoval,
   Groups,
   LibraryEntry,
   MethodDef,
@@ -18,6 +19,7 @@ export type ListReducer<M extends MethodDef, A> = (
 
 type LibraryWatch = Groups['library']['methods']['watch'];
 type DownloadsWatch = Groups['downloads']['methods']['watch'];
+type RemovalsWatch = Groups['library']['methods']['removals'];
 
 const upsert = <A>(
   list: ReadonlyArray<A>,
@@ -60,6 +62,15 @@ export const downloadsReducer: ListReducer<DownloadsWatch, Download> = (
     ? upsert(list, change.download, (d) => d.id === change.download.id)
     : list.filter((d) => d.id !== change.id);
 };
+
+/** `library.removals` → background deletions, each replaced by its latest report. */
+export const removalsReducer: ListReducer<RemovalsWatch, GameRemoval> = (
+  list,
+  event
+) =>
+  event._tag === 'Snapshot'
+    ? event.value
+    : upsert(list, event.value, (r) => r.id === event.value.id);
 
 /**
  * An `onEvent` callback that hands `onList` the whole current list each

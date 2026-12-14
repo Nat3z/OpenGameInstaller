@@ -4,7 +4,7 @@ import {
   type BinaryVdfValue,
   parseBinaryVdf,
   serializeBinaryVdf,
-} from '@/electron/lib/steam-vdf.js';
+} from './steam-vdf.js';
 
 export interface SteamShortcut {
   index: string;

@@ -13,34 +13,34 @@ import {
 } from '@ogi-sdk/errors';
 import { Context, Effect, Layer } from 'effect';
 import { getOgiExecutablePath } from '@/electron/handlers/helpers.app/platform.js';
+import { Library, Settings } from '@/electron/services/index.js';
 import {
   copySteamGridArtwork,
   downloadSteamGridArtwork,
-} from '@/electron/lib/steam-grid-db.js';
+} from '@/lib/steam-grid-db.js';
 import {
   type SteamLocation,
   SteamRepository,
   type SteamRepositoryError,
-} from '@/electron/lib/steam-installation.js';
+} from '@/lib/steam-installation.js';
 import {
   getSteamInstallationKind,
   runWithSteamLifecycle,
   type SteamInstallationKind,
   SteamProcess,
   type SteamProcessFailure,
-} from '@/electron/lib/steam-process.js';
+} from '@/lib/steam-process.js';
 import {
   findOwnedShortcut,
   quoteSteamPath,
   readShortcuts,
   removeOwnedShortcut,
   upsertShortcut,
-} from '@/electron/lib/steam-shortcuts.js';
+} from '@/lib/steam-shortcuts.js';
 import {
   serializeBinaryVdf,
   updateSteamCompatToolMapping,
-} from '@/electron/lib/steam-vdf.js';
-import { Library, Settings } from '@/electron/services/index.js';
+} from '@/lib/steam-vdf.js';
 
 export function getLegacyVersionedGameName(
   name: string,

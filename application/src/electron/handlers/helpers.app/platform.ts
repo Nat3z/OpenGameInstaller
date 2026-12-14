@@ -4,8 +4,8 @@
 import { PlatformError } from '@ogi-sdk/errors';
 import * as fs from 'fs';
 import { basename, join } from 'path';
-import { findSteamCompatDataPath } from '@/electron/lib/steam-installation.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
+import { findSteamCompatDataPath } from '@/lib/steam-installation.js';
 
 export function isLinux(): boolean {
   return process.platform === 'linux';

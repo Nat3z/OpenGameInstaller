@@ -3,8 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { type DatabaseError, SteamArtworkError } from '@ogi-sdk/errors';
 import { Effect } from 'effect';
-import { runElectronEffect } from '@/electron/runtime.js';
-import { Settings } from '@/electron/services/index.js';
+import { Settings } from './settings-service.js';
 import { writeFileAtomic } from './steam-installation.js';
 
 const ARTWORK_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
@@ -236,7 +235,7 @@ const fetchArtwork = (
           const safeExtension = ARTWORK_EXTENSIONS.has(extension)
             ? extension
             : '.png';
-          await runElectronEffect(
+          await Effect.runPromise(
             writeFileAtomic(
               path.join(
                 gridDirectory,

@@ -12,7 +12,6 @@ import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import axios from 'axios';
 import { Effect } from 'effect';
 import { getBunSetupAction } from '@/electron/lib/bun-setup.js';
-import { writeSteamGridDbKey } from '@/electron/lib/steam-grid-db.js';
 import { sendNotification } from '@/electron/main.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
 import { procedure, router } from '@/electron/rpc/router-core.js';
@@ -20,6 +19,7 @@ import { runEffectBoundary } from '@/electron/runtime.js';
 import { publishEvent } from '@/electron/server/events-bridge.js';
 import { IS_NIXOS } from '@/electron/startup.js';
 import { ElectronRpc } from '@/lib/electron-rpc.js';
+import { writeSteamGridDbKey } from '@/lib/steam-grid-db.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 

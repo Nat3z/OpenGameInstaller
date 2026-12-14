@@ -1,5 +1,5 @@
 import type { SpawnOptions } from 'node:child_process';
-import type { LaunchArgumentToken } from '@/lib/launch-command.js';
+import type { LaunchArgumentToken } from './launch-command.js';
 
 const SHELL_OPERATOR_PATTERN = /^(?:&&|\|\||[|;&<>]|>>|<<)$/;
 const INLINE_REDIRECTION_PATTERN = /^(?:\d+)?(?:>>?|<<?|<>|>&|<&).+$/;

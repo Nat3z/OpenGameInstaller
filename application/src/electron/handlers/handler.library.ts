@@ -22,12 +22,7 @@ import {
   writeManifests,
 } from '@ogi-sdk/core';
 import { FileSystemError, LibraryError } from '@ogi-sdk/errors';
-import {
-  type ChildProcess,
-  type SpawnOptions,
-  spawn,
-  spawnSync,
-} from 'child_process';
+import { spawn } from 'child_process';
 import { Effect } from 'effect';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
@@ -40,19 +35,7 @@ import {
   findSteamAppIdForGame,
   runSteamMutationWithConfirmation,
 } from '@/electron/handlers/handler.steam.js';
-import {
-  buildDllOverrides,
-  getEffectiveDllOverrides,
-  getEffectiveLaunchEnv,
-  getLibraryUmuWinePrefix,
-  getUmuWinePrefix,
-  installUmu,
-  isUmuInstalled,
-  launchWithUmu,
-  migrateToUmu,
-  parseLaunchArgumentsAfterCommand,
-  resolveLaunchCommand,
-} from '@/electron/handlers/handler.umu.js';
+import { migrateToUmu } from '@/electron/handlers/handler.umu.js';
 import {
   generateNotificationId,
   notifyError,
@@ -64,10 +47,13 @@ import {
   isLinux,
 } from '@/electron/handlers/helpers.app/platform.js';
 import { sessionDownloadLocations } from '@/electron/lib/download-paths.js';
-import { resolveSpawnInvocation } from '@/electron/lib/spawn-shell.js';
 import { sendIPCMessage, sendNotification } from '@/electron/main.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
-import { ipcServiceBoundary, runElectronSync } from '@/electron/runtime.js';
+import {
+  ipcServiceBoundary,
+  runElectronEffect,
+  runElectronSync,
+} from '@/electron/runtime.js';
 import {
   dropWindowHold,
   finishOnExit,
@@ -85,25 +71,27 @@ import {
   type FoundGame,
   type GameRemovalProgress,
 } from '@/lib/electron-rpc.js';
+import {
+  buildDllOverrides,
+  ensureUmu,
+  getEffectiveDllOverrides,
+  getEffectiveLaunchEnv,
+  getLibraryUmuWinePrefix,
+  launchGame,
+  parseLaunchArgumentsAfterCommand,
+  resolveLaunchCommand,
+  withUmuConfig,
+} from '@/lib/umu.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
-/** Library appIDs with a game process currently launched by OGI. */
-const runningGames = new Set<number>();
-
-/**
- * Publishes a game start/stop on the library feed. Protocol clients see it on
- * `library.watch`; the events bridge forwards it to the renderer's IPC.
- */
-const reportGame = (state: 'launch' | 'exit', appID: number): void => {
+/** Games running under a Steam wrapper, which the library feed doesn't see. */
+const wrappedGames = new Set<number>();
+const isGameRunning = (appID: number): boolean =>
+  wrappedGames.has(appID) ||
   runElectronSync(
-    Effect.flatMap(Library, (library) =>
-      state === 'launch'
-        ? library.notifyLaunched(appID)
-        : library.notifyExited(appID)
-    )
+    Effect.flatMap(Library, (library) => library.isRunning(appID))
   );
-};
 
 /** Per-game serial queues so launches and removals cannot interleave mid-flight. */
 const gameOperationQueues = new Map<number, Promise<unknown>>();
@@ -258,7 +246,7 @@ function startBackgroundFileDeletion(
   };
 
   const claim = enqueueGameOperation(appid, async () => {
-    if (runningGames.has(appid)) {
+    if (isGameRunning(appid)) {
       throw new Error('the game is currently running');
     }
     if (!fs.existsSync(cwd)) {
@@ -352,14 +340,6 @@ function startBackgroundFileDeletion(
   };
 }
 
-/**
- * Determine if a game should use UMU mode
- * - If game has `umu` config → use UMU
- */
-function shouldUseUmuMode(libraryInfo: LibraryInfo): Effect.Effect<boolean> {
-  return Effect.sync(() => isLinux() && Boolean(libraryInfo.umu));
-}
-
 export type LaunchGameResult = {
   success: boolean;
   error?: string;
@@ -371,20 +351,6 @@ export type ExecuteWrapperResult = {
   signal?: string;
   error?: string;
 };
-
-/**
- * Records launch recency once the game has started. The game is already
- * running by then, so a failed write is logged rather than reported as a
- * failed launch.
- */
-const markLaunched = (appID: number) =>
-  Effect.flatMap(Library, (library) => library.markLaunched(appID)).pipe(
-    Effect.catchAll((cause) =>
-      Effect.sync(() =>
-        logger.sync.warn('[launch] Could not record launch recency', cause)
-      )
-    )
-  );
 
 /**
  * Starts the game. The caller already owns it: core's launcher by its claim,
@@ -422,15 +388,6 @@ function startGame(
     if (!appInfo) {
       logger.sync.info('[launch] Game not found');
       return { success: false, error: 'Game not found' };
-    }
-
-    if (appInfo.cwd && !fs.existsSync(appInfo.cwd)) {
-      logger.sync.info('[launch] Game folder is gone', appInfo.cwd);
-      return {
-        success: false,
-        error:
-          'The game folder is gone. Update the path in settings or remove the game from your library.',
-      };
     }
 
     if (
@@ -474,149 +431,26 @@ function startGame(
       }
     }
 
-    // Check if we should use UMU mode
-    const useUmu = yield* shouldUseUmuMode(appInfo);
-
-    if (useUmu) {
-      logger.sync.info(`[launch] Using UMU mode for ${appInfo.name}`);
-
-      const appID = appInfo.appID;
-      // Register inside the queue so a concurrent removal cannot interleave;
-      // onError cleans up if the launch fails. The launch effect has no
-      // requirements, so it runs on the ambient runtime from the promise.
-      // `Exited` must follow `Launched`. A game can exit before the launch is
-      // reported (the report waits on the queue), so its exit waits for that.
-      let launchReported = false;
-      let exitPending = false;
-      const launch = launchWithUmu(appInfo, {
-        onExit: () => {
-          runningGames.delete(appID);
-          if (launchReported) reportGame('exit', appID);
-          else exitPending = true;
-        },
-      });
-      const result = yield* Effect.tryPromise({
-        try: () =>
-          enqueueGameOperation(parsedAppId, async () => {
-            runningGames.add(appInfo.appID);
-            const result = await Effect.runPromise(launch);
-            // Spawned: report it now, before the game can exit, so `Launched`
-            // always precedes its `Exited`.
-            if (result.success) {
-              reportGame('launch', appInfo.appID);
-              launchReported = true;
-              if (exitPending) reportGame('exit', appInfo.appID);
-            }
-            return result;
-          }),
-        catch: (cause) =>
-          new LibraryError({
-            message: `Failed to launch game with UMU: ${String(cause)}`,
-            gameId: parsedAppId,
-          }),
-      }).pipe(
-        Effect.onError(() =>
-          Effect.sync(() => runningGames.delete(appInfo.appID))
-        )
-      );
-
-      if (!result.success) {
-        runningGames.delete(appInfo.appID);
-        logger.sync.error('[launch] UMU launch failed:', result.error);
-        sendNotification({
-          message: `Failed to launch game: ${result.error}`,
-          id: generateNotificationId(),
-          type: 'error',
-        });
-        // No `Launched` went out, so no `Exited` either: an exit here would
-        // read as a finished session and run post hooks for a failed start.
-        // Callers clear their "launching" state from the failed result.
-        return {
-          success: false,
-          error: result.error ?? 'Failed to launch game with UMU',
-        };
-      }
-
-      // Already tracked by the pre-await add above; do not re-add here or a
-      // fast crash's onExit delete would be resurrected.
-      yield* markLaunched(appInfo.appID);
-      return { success: true };
-    }
-
-    // Legacy mode
-    const effectiveLaunchEnv = getEffectiveLaunchEnv(appInfo);
-    const {
-      command: launchExecutable,
-      args: otherLaunchArguments,
-      tokens: launchTokens,
-    } = resolveLaunchCommand(appInfo.launchExecutable, appInfo.launchArguments);
-    logger.sync.info(
-      'Launching game:',
-      launchExecutable,
-      otherLaunchArguments,
-      'in cwd:',
-      appInfo.cwd
-    );
-
-    const spawnInvocation = resolveSpawnInvocation(
-      launchExecutable,
-      otherLaunchArguments,
-      launchTokens
-    );
-    const spawnOptions: SpawnOptions = {
-      cwd: appInfo.cwd,
-      shell: spawnInvocation.shell,
-      env: {
-        ...process.env,
-        ...(launchEnv ?? {}),
-        ...effectiveLaunchEnv,
-      },
-    };
-    // Register + spawn inside the queue so a concurrent removal cannot
-    // interleave with the launch.
-    const spawnedItem: ChildProcess = yield* Effect.tryPromise({
+    // Inside the queue so a concurrent removal cannot interleave.
+    const game = appInfo;
+    const launched = yield* Effect.tryPromise({
       try: () =>
         enqueueGameOperation(parsedAppId, async () => {
-          runningGames.add(appInfo.appID);
-          return spawnInvocation.args
-            ? spawn(spawnInvocation.command, spawnInvocation.args, spawnOptions)
-            : spawn(spawnInvocation.command, spawnOptions);
+          return runElectronEffect(
+            Effect.either(launchGame(game, __dirname, launchEnv))
+          );
         }),
       catch: (cause) =>
-        new LibraryError({
-          message: `Failed to launch game: ${String(cause)}`,
-          gameId: parsedAppId,
-        }),
+        new LibraryError({ message: String(cause), gameId: parsedAppId }),
     });
-    spawnedItem.on('error', (error) => {
-      logger.sync.error(error);
-      runningGames.delete(appInfo.appID);
+    if (launched._tag === 'Left') {
       sendNotification({
-        message: 'Failed to launch game',
+        message: `Failed to launch game: ${launched.left.message}`,
         id: generateNotificationId(),
         type: 'error',
       });
-      reportGame('exit', appInfo.appID);
-    });
-    spawnedItem.on('exit', (exitCode, signal) => {
-      runningGames.delete(appInfo.appID);
-      logger.sync.info(
-        'Game exited with code: ' +
-          exitCode +
-          (signal ? ` signal: ${signal}` : '')
-      );
-      if (exitCode !== 0 && exitCode != null) {
-        sendNotification({
-          message: 'Game Crashed',
-          id: generateNotificationId(),
-          type: 'error',
-        });
-      }
-      reportGame('exit', appInfo.appID);
-    });
-
-    yield* markLaunched(appInfo.appID);
-    reportGame('launch', appInfo.appID);
+      return { success: false, error: launched.left.message };
+    }
     return { success: true };
   }).pipe(
     // The launch contract is a `LibraryError`, so database faults surface as one.
@@ -818,7 +652,7 @@ function runWrapperCommandForAppSteam(
         env,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      runningGames.add(appid);
+      wrappedGames.add(appid);
 
       wrappedChild.stdout?.on('data', (data) => {
         logger.sync.info(`[wrapper stdout] ${data}`);
@@ -833,12 +667,12 @@ function runWrapperCommandForAppSteam(
           '[wrapper] Failed to execute wrapper command:',
           error
         );
-        runningGames.delete(appid);
+        wrappedGames.delete(appid);
         resume(Effect.succeed({ success: false, error: error.message }));
       });
 
       wrappedChild.on('close', (code, signal) => {
-        runningGames.delete(appid);
+        wrappedGames.delete(appid);
         if (code === 0) {
           resume(Effect.succeed({ success: true, exitCode: 0 }));
           return;
@@ -916,156 +750,34 @@ let lastFoundGames = new Map<string, FoundGame>();
 let manifestsBackfilled = false;
 
 /**
- * Saves a set-up game: on Linux configures UMU (installing it if needed) and
- * reports when redistributables still need its prefix; on Windows runs the
- * redistributable installers directly.
+ * Saves a set-up game, configuring UMU for Windows games on Linux. Reports
+ * when redistributables still need installing (the pipeline runs them next).
  */
 export const insertApp = (
   data: LibraryInfo & { redistributables?: { name: string; path: string }[] }
 ) =>
   Effect.gen(function* () {
     const library = yield* Library;
-    // Check if UMU is available and should be used (Linux only; macOS uses legacy)
-    const umuAvailable = isLinux();
-
-    if (
-      umuAvailable &&
-      !data.umu &&
-      data.launchExecutable.toLowerCase().endsWith('.exe')
-    ) {
-      data.umu = { umuId: `umu:${data.appID}` };
-      logger.sync.info(
-        `[setup] Added native UMU configuration for Windows game ${data.appID}`
-      );
-    }
-
-    if (umuAvailable && data.umu) {
-      logger.sync.info('[setup] Using UMU mode for new game');
-
-      // Ensure UMU is installed (if not, try to install)
-      const umuInstalled = yield* Effect.tryPromise({
-        try: isUmuInstalled,
-        catch: (cause: unknown) =>
-          new LibraryError({
-            message: `Failed to check UMU: ${String(cause)}`,
-            gameId: data.appID,
-          }),
-      });
-      if (!umuInstalled) {
+    const info = yield* Effect.try({
+      try: () => withUmuConfig(data),
+      catch: (cause) =>
+        new LibraryError({ message: String(cause), gameId: data.appID }),
+    });
+    if (info.umu) {
+      const umuRun = yield* Effect.either(ensureUmu(__dirname));
+      if (umuRun._tag === 'Left') {
         sendNotification({
-          message: 'Installing UMU...',
+          message: 'Failed to install UMU',
           id: generateNotificationId(),
-          type: 'info',
+          type: 'error',
         });
-        const installResult = yield* Effect.tryPromise({
-          try: installUmu,
-          catch: (cause: unknown) =>
-            new LibraryError({
-              message: `Failed to install UMU: ${String(cause)}`,
-              gameId: data.appID,
-            }),
-        });
-        if (!installResult.success) {
-          logger.sync.error(
-            '[setup] UMU auto-install failed:',
-            installResult.error
-          );
-          sendNotification({
-            message: 'Failed to install UMU',
-            id: generateNotificationId(),
-            type: 'error',
-          });
-          data.umu = undefined;
-          yield* library.save(data);
-          return 'setup-failed';
-        }
-      }
-
-      // Set up UMU-specific paths only when UMU is still configured (install succeeded or was already present)
-      if (data.umu) {
-        const { umuId } = data.umu;
-        const winePrefixPath = getUmuWinePrefix(umuId);
-        data.umu.winePrefixPath = winePrefixPath;
-
-        // Ensure prefix directory exists
-        if (!fs.existsSync(winePrefixPath)) {
-          fs.mkdirSync(winePrefixPath, { recursive: true });
-        }
-
-        // Save the library info with UMU config
-        yield* library.save(data);
-
-        if (data.redistributables && data.redistributables.length > 0) {
-          logger.sync.info(
-            '[setup] Redistributables detected, need to install them for:',
-            data.name
-          );
-          return 'setup-prefix-required';
-        }
-
-        yield* Effect.forkDaemon(addDeckGameToSteam(data.appID));
-        return 'setup-success';
+        yield* library.save({ ...info, umu: undefined });
+        return 'setup-failed';
       }
     }
-
-    // Native applications do not need a Wine prefix.
-    yield* library.save(data);
-
-    if (process.platform === 'win32') {
-      // if there are redistributables, we need to install them
-      if (data.redistributables && data.redistributables.length > 0) {
-        let redistributableFailed = false;
-        for (const redistributable of data.redistributables) {
-          const result = yield* Effect.either(
-            Effect.gen(function* () {
-              if (!fs.existsSync(redistributable.path)) {
-                return yield* Effect.fail(
-                  new LibraryError({
-                    message: `Redistributable path does not exist: ${redistributable.path}`,
-                    gameId: data.appID,
-                  })
-                );
-              }
-              const installResult = spawnSync(redistributable.path, [], {
-                stdio: 'inherit',
-                shell: false,
-              });
-              if (installResult.error || installResult.status !== 0) {
-                return yield* Effect.fail(
-                  new LibraryError({
-                    message:
-                      installResult.error?.message ??
-                      `Redistributable installer exited with status ${installResult.status ?? 'unknown'}`,
-                    gameId: data.appID,
-                  })
-                );
-              }
-              sendNotification({
-                message: `Installed ${redistributable.name} for ${data.name}`,
-                id: generateNotificationId(),
-                type: 'success',
-              });
-            })
-          );
-          if (result._tag === 'Left') {
-            redistributableFailed = true;
-            logger.sync.error(
-              `[redistributable] failed to install ${redistributable.name}: ${result.left.message}`
-            );
-          }
-        }
-        if (redistributableFailed) {
-          // A failed redistributable should not fail the whole setup;
-          // the game is installed either way.
-          sendNotification({
-            message: `Some redistributables failed to install for ${data.name}. The game was still added.`,
-            id: generateNotificationId(),
-            type: 'warning',
-          });
-        }
-      }
-    }
-
+    yield* library.save(info);
+    if (info.redistributables?.length) return 'setup-prefix-required';
+    if (info.umu) yield* Effect.forkDaemon(addDeckGameToSteam(info.appID));
     return 'setup-success';
   });
 
@@ -1085,11 +797,11 @@ export const updateAppVersion = (data: {
     const existing = yield* library.get(data.appID);
     if (!existing) return 'app-not-found';
 
-    const requestedUmu =
-      data.umu ??
-      (isLinux() && data.launchExecutable.toLowerCase().endsWith('.exe')
-        ? ({ umuId: `umu:${data.appID}` } as LibraryInfo['umu'])
-        : undefined);
+    const requestedUmu = withUmuConfig({
+      ...existing,
+      launchExecutable: data.launchExecutable,
+      umu: data.umu ?? existing.umu,
+    }).umu;
     const updates: Partial<LibraryInfo> = {
       version: data.version,
       cwd: data.cwd,
@@ -1107,8 +819,7 @@ export const updateAppVersion = (data: {
               ...existing.umu,
               ...requestedUmu,
               winePrefixPath:
-                existing.umu?.winePrefixPath ??
-                getUmuWinePrefix(requestedUmu.umuId),
+                existing.umu?.winePrefixPath ?? requestedUmu.winePrefixPath,
             },
           }
         : {}),
@@ -1291,7 +1002,7 @@ export function registerLibraryHandlers() {
               const deletionPlan = planGameFileDeletion({
                 cwd: appInfo.cwd,
                 appID: appid,
-                running: runningGames.has(appid),
+                running: isGameRunning(appid),
                 otherGames,
                 roots: deleteGuardRoots(),
                 pathExists: (path) => fs.existsSync(path),
@@ -1449,21 +1160,9 @@ export function registerLibraryHandlers() {
           }
           // A moved game keeps its machine-specific setup (prefix, Steam
           // shortcut); a new one starts from the manifest.
-          const info = existing ? relocateGame(existing, found.path) : game;
-          if (
-            isLinux() &&
-            !info.umu &&
-            info.launchExecutable.toLowerCase().endsWith('.exe')
-          ) {
-            info.umu = { umuId: `umu:${info.appID}` };
-          }
-          if (isLinux() && info.umu && !info.umu.winePrefixPath) {
-            const winePrefixPath = getUmuWinePrefix(info.umu.umuId);
-            info.umu.winePrefixPath = winePrefixPath;
-            yield* Effect.promise(() =>
-              fsp.mkdir(winePrefixPath, { recursive: true }).catch(() => {})
-            );
-          }
+          const info = yield* Effect.sync(() =>
+            withUmuConfig(existing ? relocateGame(existing, found.path) : game)
+          );
           const saved = yield* Effect.either(library.save(info));
           if (saved._tag === 'Left') {
             errors.push(`${info.name}: ${saved.left.message}`);

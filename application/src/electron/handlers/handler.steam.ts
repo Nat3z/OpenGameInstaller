@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { FileSystemError, SteamRunningError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect, Layer } from 'effect';
-import { generateNotificationId } from '@/electron/handlers/helpers.app/notifications.js';
 import {
   getCurrentUsername,
   getHomeDir,
@@ -20,17 +19,6 @@ import {
   SteamServiceLive,
   type SteamShortcutLookup,
 } from '@/electron/handlers/helpers.app/steam.js';
-import {
-  listSteamCompatibilityTools,
-  SteamRepositoryLive,
-} from '@/electron/lib/steam-installation.js';
-import {
-  getSteamCommandCandidates,
-  type SteamInstallationKind,
-  SteamProcessLive,
-} from '@/electron/lib/steam-process.js';
-import { getNonSteamLaunchId } from '@/electron/lib/steam-shortcuts.js';
-import { sendNotification } from '@/electron/main.js';
 import { ipcProcedure, router } from '@/electron/rpc/router-core.js';
 import { ipcServiceBoundary } from '@/electron/runtime.js';
 import {
@@ -39,6 +27,17 @@ import {
   Prompts,
 } from '@/electron/services/index.js';
 import { ElectronRpc } from '@/lib/electron-rpc.js';
+import {
+  listSteamCompatibilityTools,
+  SteamRepositoryLive,
+} from '@/lib/steam-installation.js';
+import {
+  getSteamCommandCandidates,
+  type SteamInstallationKind,
+  SteamProcessLive,
+} from '@/lib/steam-process.js';
+import { getNonSteamLaunchId } from '@/lib/steam-shortcuts.js';
+import { notify } from '@/lib/umu.js';
 
 export type SteamOperationResult =
   | SteamMutationResult
@@ -153,18 +152,12 @@ export function addDeckGameToSteam(
   return Effect.gen(function* () {
     const result = yield* addUmuGameToSteam({ appID });
     if (result.status === 'cancelled') {
-      sendNotification({
-        message:
-          'Steam shortcut setup was cancelled. Add the game to Steam later from its configuration page.',
-        id: generateNotificationId(),
-        type: 'info',
-      });
+      yield* notify(
+        'info',
+        'Steam shortcut setup was cancelled. Add the game to Steam later from its configuration page.'
+      );
     } else if (result.warning) {
-      sendNotification({
-        message: result.warning,
-        id: generateNotificationId(),
-        type: 'warning',
-      });
+      yield* notify('warning', result.warning);
     }
   }).pipe(
     Effect.tapError((error) =>
@@ -173,12 +166,10 @@ export function addDeckGameToSteam(
           `[steam] Failed to add Deck game ${appID} to Steam`,
           error
         );
-        sendNotification({
-          message:
-            'Failed to add the game to Steam. Try again from its configuration page.',
-          id: generateNotificationId(),
-          type: 'error',
-        });
+        yield* notify(
+          'error',
+          'Failed to add the game to Steam. Try again from its configuration page.'
+        );
       })
     )
   );

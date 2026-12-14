@@ -8,7 +8,6 @@ import { join } from 'path';
 import semver from 'semver';
 import { addToDesktop } from '@/electron/handlers/helpers.app/desktop-shortcut.js';
 import { normalizeAddonLink } from '@/electron/lib/addon-links.js';
-import { migrateLegacySteamGridDbKey } from '@/electron/lib/steam-grid-db.js';
 import { sendNotification, VERSION } from '@/electron/main.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
 import { publishEvent } from '@/electron/server/events-bridge.js';
@@ -17,6 +16,7 @@ import {
   Database,
   Settings,
 } from '@/electron/services/index.js';
+import { migrateLegacySteamGridDbKey } from '@/lib/steam-grid-db.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 

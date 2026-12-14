@@ -8,16 +8,13 @@ import {
   SteamVdfWriteError,
 } from '@ogi-sdk/errors';
 import { Context, Effect, Exit, Layer } from 'effect';
-import { readShortcuts } from '@/electron/lib/steam-shortcuts.js';
-import type {
-  BinaryVdfObject,
-  TextVdfObject,
-} from '@/electron/lib/steam-vdf.js';
+import { readShortcuts } from './steam-shortcuts.js';
+import type { BinaryVdfObject, TextVdfObject } from './steam-vdf.js';
 import {
   parseLoginUsers,
   parseTextVdf,
   serializeBinaryVdf,
-} from '@/electron/lib/steam-vdf.js';
+} from './steam-vdf.js';
 
 export interface SteamUser {
   accountId: string;

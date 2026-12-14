@@ -15,22 +15,22 @@ import * as path from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect, Layer } from 'effect';
+import { AppDatabase } from '../src/lib/database/database.js';
 import {
   type SteamLocation,
   SteamRepository,
-} from '../src/electron/lib/steam-installation.js';
-import { SteamProcess } from '../src/electron/lib/steam-process.js';
+} from '../src/lib/steam-installation.js';
+import { SteamProcess } from '../src/lib/steam-process.js';
 import {
   generateNonSteamAppId,
   readShortcuts,
   upsertShortcut,
-} from '../src/electron/lib/steam-shortcuts.js';
+} from '../src/lib/steam-shortcuts.js';
 import {
   type BinaryVdfObject,
   serializeBinaryVdf,
   updateSteamCompatToolMapping,
-} from '../src/electron/lib/steam-vdf.js';
-import { AppDatabase } from '../src/lib/database/database.js';
+} from '../src/lib/steam-vdf.js';
 
 const ogiDirectory = fs.mkdtempSync(
   path.join(os.tmpdir(), 'ogi-steam-service-')

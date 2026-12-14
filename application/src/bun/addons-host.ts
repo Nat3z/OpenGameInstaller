@@ -196,6 +196,21 @@ export const addonHost = Layer.scoped(
         return listed.pinnedCommit ?? 'latest';
       });
 
+    /**
+     * Puts a checkout back where it was: onto its branch at `hash` (a pull
+     * moved it), or detached at `hash`. Never detaches a branch checkout, so
+     * its upstream still answers the next update check.
+     */
+    const rollBack = (
+      git: InstanceType<typeof Addon.Git>,
+      branch: string | undefined,
+      hash: string
+    ) =>
+      (branch
+        ? git.switchBranch(branch).pipe(Effect.zipRight(git.resetHard(hash)))
+        : git.checkoutCommit(hash)
+      ).pipe(Effect.ignore);
+
     /** Clones (or re-checks-out) one addon and runs its setup. */
     const installOne = (link: ParsedAddonLink) =>
       Effect.gen(function* () {
@@ -227,12 +242,13 @@ export const addonHost = Layer.scoped(
           const commit = yield* pinnedCommit(link, git, false);
           const current = yield* git.getCurrentHash();
           if (commit === 'latest' || commit === current) return false;
+          const branch = yield* git.getCurrentBranch();
           yield* git.fetch();
           yield* git.checkoutCommit(commit);
           // Back to the old commit if the new one fails to set up.
           yield* Effect.addFinalizer((exit) =>
             exit._tag === 'Failure'
-              ? git.checkoutCommit(current).pipe(Effect.ignore)
+              ? rollBack(git, branch, current)
               : Effect.void
           );
         } else if (installed) return false;
@@ -248,27 +264,19 @@ export const addonHost = Layer.scoped(
         const git = new Addon.Git({ path });
         const fetched = yield* git.fetch();
         const current = yield* git.getCurrentHash();
+        const branch = yield* git.getCurrentBranch();
         const log = join(path, 'installation.log');
         const previousLog = existsSync(log) ? readFileSync(log) : undefined;
         const commit =
           link.kind === 'marketplace'
             ? yield* pinnedCommit(link, git, true)
             : 'latest';
-        const upToDate =
-          commit === 'latest' ? fetched.alreadyUpToDate : current === commit;
-        if (upToDate && previousLog) {
-          yield* events.publish({
-            _tag: 'AddonUpdated',
-            addon: link.normalized,
-          });
-          return;
-        }
-        if (commit === 'latest') yield* git.pull();
-        else yield* git.checkoutCommit(commit);
+        // Registered before anything moves: a failure puts the checkout and
+        // its log back.
         yield* Effect.addFinalizer((exit) =>
           exit._tag === 'Failure'
             ? Effect.all([
-                git.checkoutCommit(current).pipe(Effect.ignore),
+                rollBack(git, branch, current),
                 Effect.promise(() =>
                   previousLog
                     ? writeFile(log, previousLog)
@@ -277,6 +285,22 @@ export const addonHost = Layer.scoped(
               ])
             : Effect.void
         );
+        let upToDate: boolean;
+        if (commit !== 'latest') upToDate = current === commit;
+        else if (fetched.status === 'no-upstream' && !branch)
+          // Detached (an old pin): `latest` is the default branch's tip.
+          upToDate =
+            (yield* git.switchToRemoteDefaultBranch('origin')) === current;
+        else upToDate = fetched.status !== 'behind';
+        if (upToDate && previousLog) {
+          yield* events.publish({
+            _tag: 'AddonUpdated',
+            addon: link.normalized,
+          });
+          return;
+        }
+        if (commit !== 'latest') yield* git.checkoutCommit(commit);
+        else if (fetched.status === 'behind') yield* git.pull();
         yield* Effect.promise(() => rm(log, { force: true }));
         yield* runSetup(path, link.addonName);
         yield* toast('info', `Addon ${link.addonName} updated successfully.`);
@@ -299,9 +323,14 @@ export const addonHost = Layer.scoped(
               link.kind === 'marketplace'
                 ? yield* pinnedCommit(link, git, false)
                 : 'latest';
-            return commit === 'latest'
-              ? !(yield* git.fetch()).alreadyUpToDate
-              : (yield* git.getCurrentHash()) !== commit;
+            if (commit !== 'latest')
+              return (yield* git.getCurrentHash()) !== commit;
+            // Detached with nothing to track: the default branch is ahead.
+            const { status } = yield* git.fetch();
+            return (
+              status === 'behind' ||
+              (status === 'no-upstream' && !(yield* git.getCurrentBranch()))
+            );
           }).pipe(
             Effect.catchAll((error) =>
               logger

@@ -1,14 +1,20 @@
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import type { AppEvent, LibraryChange, Prompt } from '@ogi-sdk/protocol';
-import { ogi } from '@/frontend/lib/core/ogi';
+import { keepWatching, ogi } from '@/frontend/lib/core/ogi';
 import { addonUpdates, gamesLaunched } from '@/frontend/store.svelte';
 
 /**
  * Host feeds (`events.watch`, `library.watch`, `prompts.watch`) turned into
  * the document events the views already listen for. Watches resubscribe on
- * reconnect, so a restarted host replays its open prompts and the ones it
- * lost are closed. Events have no replay, so sticky state (pending addon
- * updates) is read again on every connect.
+ * reconnect (and `keepWatching` after a failed stream), so a restarted host
+ * replays its open prompts and the ones it lost are closed. Events have no
+ * replay, so sticky state (pending addon updates) is read again on every
+ * connect.
  */
+
+const logger = createLogger(LOGGER_PREFIXES.frontend);
+const stopped = (feed: string) => (error: unknown) =>
+  logger.sync.warn(`${feed} stopped updating; resubscribing`, error);
 
 const emit = (name: string, detail?: unknown): void => {
   document.dispatchEvent(new CustomEvent(name, { detail }));
@@ -114,9 +120,13 @@ const onPrompt = (prompt: Prompt): void => {
  * startup: what the host publishes before this is gone.
  */
 export function watchHostFeeds(): void {
-  ogi.events.watch((event) => {
-    if (event._tag === 'Update') emit(...toDocumentEvent(event.value));
-  });
+  keepWatching(
+    ogi.events.watch,
+    (event) => {
+      if (event._tag === 'Update') emit(...toDocumentEvent(event.value));
+    },
+    stopped('Host events')
+  );
   // The host found these before this window (or this connection) existed.
   ogi.connection.subscribe((status) => {
     if (status !== 'connected') return;
@@ -125,20 +135,28 @@ export function watchHostFeeds(): void {
       () => {}
     );
   });
-  ogi.library.watch((event) => {
-    if (event._tag === 'Update') onLibraryChange(event.value);
-    else syncRunning();
-  });
-  ogi.prompts.watch((event) => {
-    if (event._tag === 'Snapshot') {
-      // After a reconnect: what the old host had open and this one doesn't
-      // will never be answered.
-      const live = new Set(event.value.map((prompt) => prompt.id));
-      for (const id of [...openPrompts]) if (!live.has(id)) closePrompt(id);
-      event.value.forEach(onPrompt);
-    } else if (event.value._tag === 'Opened') onPrompt(event.value.prompt);
-    else closePrompt(event.value.id);
-  });
+  keepWatching(
+    ogi.library.watch,
+    (event) => {
+      if (event._tag === 'Update') onLibraryChange(event.value);
+      else syncRunning();
+    },
+    stopped('Library changes')
+  );
+  keepWatching(
+    ogi.prompts.watch,
+    (event) => {
+      if (event._tag === 'Snapshot') {
+        // After a reconnect: what the old host had open and this one doesn't
+        // will never be answered.
+        const live = new Set(event.value.map((prompt) => prompt.id));
+        for (const id of [...openPrompts]) if (!live.has(id)) closePrompt(id);
+        event.value.forEach(onPrompt);
+      } else if (event.value._tag === 'Opened') onPrompt(event.value.prompt);
+      else closePrompt(event.value.id);
+    },
+    stopped('Prompts')
+  );
 }
 
 /**

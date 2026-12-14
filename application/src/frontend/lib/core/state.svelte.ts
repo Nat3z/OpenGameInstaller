@@ -1,6 +1,6 @@
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect, Schedule } from 'effect';
-import { ogi } from '@/frontend/lib/core/ogi';
+import { keepWatching, ogi } from '@/frontend/lib/core/ogi';
 import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
 import type { AppState, Settings } from '@/lib/state';
 import { DEFAULT_SETTINGS } from '@/lib/state';
@@ -35,10 +35,15 @@ const watchState = (): void => {
   if (watching) return;
   watching = true;
   // A host that answers after the load gave up still fills the mirror.
-  ogi.settings.watch((event) => {
-    assign(settings, event.value as Settings);
-    settingsLoaded = true;
-  });
+  keepWatching(
+    ogi.settings.watch,
+    (event) => {
+      assign(settings, event.value as Settings);
+      settingsLoaded = true;
+    },
+    (error) =>
+      logger.sync.warn('Settings stopped updating; resubscribing', error)
+  );
   ogi.connection.subscribe((status) => {
     if (status !== 'connected') return;
     runDetached(

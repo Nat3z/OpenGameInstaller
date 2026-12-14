@@ -135,3 +135,27 @@ test('a 416 completes only for the same file, not on length alone', async () => 
   expect(seen).toEqual([`bytes=${body.length}- "v1"`, null]);
   finished(stale);
 });
+
+test('a bandwidth limit paces the download', async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  const target = join(root, 'game.bin');
+  const started = performance.now();
+  await Effect.runPromise(
+    Effect.flatMap(Engines, (engines) =>
+      engines
+        .direct([{ link: serve(true, []), path: target }])
+        .pipe(Effect.flatMap((d) => d.done))
+    ).pipe(
+      Effect.provide(
+        // The whole body at 4x its size per second: about 250ms.
+        directEngines(
+          async () => [root],
+          async () => body.length * 4
+        ).pipe(Layer.provide(DownloadsLive))
+      ),
+      Effect.scoped
+    )
+  );
+  expect(performance.now() - started).toBeGreaterThan(200);
+  finished(target);
+});

@@ -47,6 +47,18 @@ const validatorOf = (response: Response): string | null => {
     : response.headers.get('Last-Modified');
 };
 
+/** Waits `ms`, or until `signal` aborts. */
+const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done);
+  });
+
 /** Opens `path` for writing without following a link planted in its place. */
 const openNoFollow = (path: string, flags: number) =>
   open(
@@ -63,7 +75,9 @@ class Transfer {
 
   constructor(
     private readonly downloadRoots: DownloadRoots,
-    private readonly report: (patch: DownloadPatch) => Promise<void>
+    private readonly report: (patch: DownloadPatch) => Promise<void>,
+    /** Bytes per second, read once per download; 0 is unlimited. */
+    private readonly limit: () => Promise<number> = async () => 0
   ) {}
 
   async pause(): Promise<void> {
@@ -93,6 +107,7 @@ class Transfer {
     try {
       if (!files.length) throw new Error('No files to download');
       roots = await this.downloadRoots();
+      const limit = await this.limit();
       for (const [index, file] of files.entries()) {
         const target = await safePath(roots, file.path);
         if (staged.has(target)) throw new Error('Duplicate download filename');
@@ -109,7 +124,8 @@ class Transfer {
             identity,
             index,
             files.length,
-            completedBytes
+            completedBytes,
+            limit
           );
         } finally {
           await output.close();
@@ -163,7 +179,8 @@ class Transfer {
    * so a part with none (or a server sending none) starts over rather than
    * splicing two versions together. A server that ignores the range sends
    * the whole file, which replaces the part. Dropped connections and
-   * overloaded servers are retried with backoff.
+   * overloaded servers are retried with backoff. A `limit` (bytes per
+   * second) paces the reads.
    */
   private async download(
     file: FileJob,
@@ -171,7 +188,8 @@ class Transfer {
     identity: string,
     index: number,
     count: number,
-    completed: number
+    completed: number,
+    limit: number
   ): Promise<number> {
     const url = new URL(file.link);
     if (url.protocol !== 'http:' && url.protocol !== 'https:')
@@ -288,6 +306,8 @@ class Transfer {
 
         let previous = received;
         let since = performance.now();
+        const started = since;
+        const startedAt = received;
         const progress = (speed: number, fraction: number) =>
           this.report({
             speed,
@@ -314,6 +334,13 @@ class Transfer {
             if (!bytesWritten) throw new Error('Could not write download');
             offset += bytesWritten;
             received += bytesWritten;
+          }
+          // Behind schedule for the limit: wait until the bytes are due.
+          if (limit > 0) {
+            const due = ((received - startedAt) * 1000) / limit;
+            const ahead = due - (performance.now() - started);
+            if (ahead > 0) await sleep(ahead, request.signal);
+            request.signal.throwIfAborted();
           }
           const now = performance.now();
           if (
@@ -358,8 +385,10 @@ class Transfer {
   }
 }
 
+/** Direct downloads under `roots`, paced to `limit` bytes per second (0: none). */
 export const directEngines = (
-  roots: DownloadRoots
+  roots: DownloadRoots,
+  limit?: () => Promise<number>
 ): Layer.Layer<Engines | DownloadControl, never, Downloads> =>
   Layer.scopedContext(
     Effect.gen(function* () {
@@ -402,8 +431,10 @@ export const directEngines = (
         direct: (files) =>
           Effect.sync(() => {
             const id = randomUUID();
-            const transfer = new Transfer(roots, (patch) =>
-              Effect.runPromise(downloads.report(id, patch))
+            const transfer = new Transfer(
+              roots,
+              (patch) => Effect.runPromise(downloads.report(id, patch)),
+              limit
             );
             const done = transfer.run(files).finally(() => active.delete(id));
             active.set(id, { transfer, done });

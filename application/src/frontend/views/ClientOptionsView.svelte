@@ -109,16 +109,6 @@ let options: OptionsCategory[] = [
         ],
         type: 'string',
       },
-      parallelChunkCount: {
-        displayName: 'Parallelize Downloads',
-        description:
-          "The number of parallel downloads to use per download. More doesn't always mean faster.",
-        defaultValue: 8,
-        value: 8,
-        type: 'number',
-        max: 32,
-        min: 1,
-      },
       bandwidthLimit: {
         displayName: 'Bandwidth Limit (MiB/s)',
         description:

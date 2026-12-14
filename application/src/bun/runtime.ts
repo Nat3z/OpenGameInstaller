@@ -73,7 +73,20 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
         );
       return Layer.mergeAll(
         addonRuntime(directory),
-        withTorrents(writable, directEngines(writable)),
+        withTorrents(
+          writable,
+          directEngines(writable, () =>
+            Effect.runPromise(
+              settings.get.pipe(
+                Effect.map(
+                  ({ bandwidthLimit }) =>
+                    Math.max(0, bandwidthLimit) * 1024 * 1024
+                ),
+                Effect.orElseSucceed(() => 0)
+              )
+            )
+          )
+        ),
         debridFromSettings(directory),
         nativeSetup(writable, directory),
         sleepLock,

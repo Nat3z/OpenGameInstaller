@@ -145,8 +145,10 @@ const run = Effect.gen(function* () {
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
   });
+  // Post-launch hooks back up saves; the desktop shell waits 30s before
+  // killing the host, so they get most of that.
   yield* Context.get(services, Launcher).idle.pipe(
-    Effect.timeout('5 seconds'),
+    Effect.timeout('25 seconds'),
     Effect.ignore
   );
 });

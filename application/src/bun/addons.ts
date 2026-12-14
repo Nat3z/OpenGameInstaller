@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, stat } from 'node:fs/promises';
+import { mkdir, readdir, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { type AddonConnection, AddonServer } from '@ogi-sdk/addon-server';
@@ -30,8 +30,8 @@ const Overrides = Schema.parseJson(
   })
 );
 
-// Only run already-installed addons. Installing dependencies and running setup
-// scripts are explicit operations, never part of booting a host.
+// An addon without `installation.log` (fresh restore, interrupted install)
+// runs its setup scripts once before it starts.
 const startAddon = (
   path: string,
   name: string,
@@ -40,6 +40,17 @@ const startAddon = (
 ) =>
   Effect.gen(function* () {
     const { scripts } = yield* Addon.Setup.loadAddonConfig(path);
+    const setup = new Addon.Setup({ path, name, scripts });
+    if (!(yield* setup.isInstalled())) {
+      logger.sync.info(`[addons] Setting up ${name}`);
+      const log = yield* setup.collectSetupLog();
+      yield* Effect.tryPromise(() =>
+        writeFile(
+          join(path, 'installation.log'),
+          log.replace(new RegExp('\\x1b\\[[0-9;]*m', 'g'), '')
+        )
+      );
+    }
     const secret = randomUUID();
     const addon = new Addon({ path, name, scripts, port, secret });
     server.allowSecret(secret);

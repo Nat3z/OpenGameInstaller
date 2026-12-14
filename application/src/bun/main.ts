@@ -24,12 +24,27 @@ import {
   SettingsHandlers,
   ToolsHandlers,
 } from '@ogi-sdk/core';
-import { Context, Effect, Layer } from 'effect';
+import { Cause, Context, Data, Effect, Exit, Layer, Option } from 'effect';
+import { HOST_EXIT, type HostExitCode } from '../lib/host-exit';
 import { dataDirectory } from './paths';
 import { lockProfile, profileReplaced } from './profile-lock';
 import { hostServices } from './runtime';
 
 type SocketData = { message?: (text: string) => void; close?: () => void };
+
+/** A startup failure a restart would only repeat; exits with `code`. */
+class Fatal extends Data.TaggedError('Fatal')<{
+  readonly code: HostExitCode;
+  readonly message: string;
+}> {}
+
+const fatal =
+  (code: HostExitCode) =>
+  (cause: unknown): Fatal =>
+    new Fatal({
+      code,
+      message: cause instanceof Error ? cause.message : String(cause),
+    });
 
 const listen = (serve: (socket: ServerSocket) => void) =>
   Bun.serve<SocketData, never>({
@@ -69,7 +84,10 @@ const removeOwnedFile = (path: string, contents: string) =>
 const run = Effect.gen(function* () {
   const directory = dataDirectory();
   // Private: the profile holds credentials (see storage.ts).
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  yield* Effect.try({
+    try: () => mkdirSync(directory, { recursive: true, mode: 0o700 }),
+    catch: fatal(HOST_EXIT.unwritable),
+  });
   const roots = process.argv.slice(2).map((root) => resolve(root));
   for (const root of roots) {
     if (!statSync(root).isDirectory())
@@ -80,10 +98,16 @@ const run = Effect.gen(function* () {
   const file = join(directory, 'client.json');
   // Reserve the profile before touching storage or starting addons. Publish
   // the endpoint only after all startup and recovery work has been scheduled.
-  yield* lockProfile(directory);
+  yield* lockProfile(directory).pipe(
+    Effect.mapError(fatal(HOST_EXIT.profileLocked))
+  );
   // Holding the lock means any client.json is a dead host's.
   rmSync(file, { force: true });
-  const services = yield* Layer.build(hostServices(directory, roots));
+  const services = yield* Layer.build(hostServices(directory, roots)).pipe(
+    Effect.catchTag('DatabaseError', (error) =>
+      Effect.fail(fatal(HOST_EXIT.database)(error))
+    )
+  );
   const server = yield* OGIServer.make({
     token,
     implementations: [
@@ -105,7 +129,10 @@ const run = Effect.gen(function* () {
 
   const url = `ws://127.0.0.1:${listener.port}/client`;
   const credentials = JSON.stringify({ url, token, hostPid: process.pid });
-  writeFileSync(file, credentials, { mode: 0o600, flag: 'wx' });
+  yield* Effect.try({
+    try: () => writeFileSync(file, credentials, { mode: 0o600, flag: 'wx' }),
+    catch: fatal(HOST_EXIT.unwritable),
+  });
   yield* removeOwnedFile(file, credentials);
   const count = (yield* Context.get(services, Library).list).length;
   console.log(
@@ -143,4 +170,15 @@ const run = Effect.gen(function* () {
   );
 });
 
-await Effect.runPromise(Effect.scoped(run));
+const exit = await Effect.runPromiseExit(Effect.scoped(run));
+// A paused stdin read (OGI_SHELL_PIPE) would keep a signalled host alive.
+process.stdin.destroy();
+if (Exit.isFailure(exit)) {
+  const failure = Cause.failureOption(exit.cause).pipe(
+    Option.filter((error) => error instanceof Fatal)
+  );
+  console.error(
+    Option.isSome(failure) ? failure.value.message : Cause.pretty(exit.cause)
+  );
+  process.exit(Option.isSome(failure) ? failure.value.code : 1);
+}

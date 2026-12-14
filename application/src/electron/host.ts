@@ -3,18 +3,25 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Credentials, OGIClient } from '@ogi-sdk/client-kit';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Duration, Effect, Fiber, Schedule } from 'effect';
+import { Data, Duration, Effect, Fiber, Schedule } from 'effect';
 import { app } from 'electron';
 import { parseGameIdArg } from '@/electron/lib/single-instance-launch.js';
 import { __dirname as dataDirectory } from '@/electron/manager/manager.paths.js';
+import { type HostExitCode, isFatalHostExit } from '@/lib/host-exit.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
 /**
  * Supervises the Bun host, which owns addons, downloads and the library.
  * Electron is only its desktop shell: it starts the host on the same data
- * directory, restarts it when it crashes and stops it on quit.
+ * directory, restarts it when it crashes and stops it on quit. A host that
+ * exits with a fatal code (see `host-exit.ts`) is not restarted.
  */
+
+/** The host ended in a way a restart would only repeat. */
+export class HostFatal extends Data.TaggedError('HostFatal')<{
+  readonly code: HostExitCode;
+}> {}
 
 let child: ChildProcess | undefined;
 let connection: Credentials | undefined;
@@ -124,21 +131,36 @@ const stopProcess = (proc: ChildProcess): void => {
   }, 30_000).unref();
 };
 
-/** Starts the host and keeps it running until `stopHost`. */
-export const startHost = (): void => {
+/**
+ * Starts the host and keeps it running until `stopHost`. `onFatal` hears a
+ * host that cannot start at all (profile locked, bad migrations, unwritable
+ * folder); it is not retried.
+ */
+export const startHost = (onFatal: (error: HostFatal) => void): void => {
   if (supervisor) return;
   const loop = runOnce.pipe(
     Effect.flatMap((code) =>
-      Effect.fail(new Error(`Host exited with code ${code ?? 'signal'}`))
+      isFatalHostExit(code)
+        ? Effect.fail(new HostFatal({ code }))
+        : Effect.fail(new Error(`Host exited with code ${code ?? 'signal'}`))
     ),
-    Effect.tapError((error) => logger.warn('[host] Restarting', error)),
+    Effect.tapError((error) =>
+      error instanceof HostFatal
+        ? Effect.void
+        : logger.warn('[host] Restarting', error)
+    ),
     // Crashes restart with a growing delay, capped at 10 seconds.
-    Effect.retry(
-      Schedule.exponential('500 millis').pipe(
+    Effect.retry({
+      schedule: Schedule.exponential('500 millis').pipe(
         Schedule.union(Schedule.spaced('10 seconds'))
-      )
-    ),
-    Effect.ignore
+      ),
+      while: (error) => !(error instanceof HostFatal),
+    }),
+    Effect.catchAll((error) =>
+      error instanceof HostFatal
+        ? Effect.sync(() => onFatal(error))
+        : Effect.void
+    )
   );
   supervisor = Effect.runFork(loop);
 };

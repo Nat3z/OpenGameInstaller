@@ -1,10 +1,18 @@
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import '@/electron/lib/source-maps.js';
 import { formatError } from '@ogi-sdk/errors';
-import { app, BrowserWindow, globalShortcut, ipcMain, shell } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  shell,
+} from 'electron';
 import { join } from 'path';
 import { closeDatabase, getOpenDatabase } from '@/electron/database/index.js';
 import {
+  type HostFatal,
   hostClient,
   startHost,
   stopHost,
@@ -45,6 +53,7 @@ import {
   closeSplashWindow,
   runStartupTasks,
 } from '@/electron/startup-runner.js';
+import { HOST_EXIT_MESSAGES } from '@/lib/host-exit.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
@@ -202,9 +211,19 @@ function registerMainHandlers(win: BrowserWindow) {
   registerElectronRpcHandlers(createElectronRouter(win));
 }
 
+/** A host that cannot start (locked profile, say) ends the app with a reason. */
+function hostFailed({ code }: HostFatal): void {
+  const message = HOST_EXIT_MESSAGES[code];
+  logger.sync.error(`[host] ${message} (exit code ${code})`);
+  process.exitCode = code;
+  if (!isHeadless())
+    dialog.showErrorBox('OpenGameInstaller could not start', message);
+  app.quit();
+}
+
 /** The Bun host owns addons and the protocol; the window waits for it. */
 async function startAddonRuntime() {
-  startHost();
+  startHost(hostFailed);
   if (!(await waitForHost()))
     logger.sync.error('[host] The Bun host did not start in time');
 }
@@ -376,9 +395,9 @@ async function startHeadless(): Promise<void> {
     return;
   }
   // The Bun host serves the protocol; headless only keeps it running.
-  startHost();
+  startHost(hostFailed);
   if (!(await waitForHost())) {
-    process.exitCode = 1;
+    process.exitCode ??= 1;
     app.quit();
     return;
   }
@@ -447,6 +466,7 @@ async function handleRemoteLaunchRequest(
     return { success: false, error: formatError(error) };
   }
 }
+
 
 // the lock is scoped to userData, so a separate data directory (e.g. `ogi dev`)
 // gets its own instead of quitting into an installed OpenGameInstaller

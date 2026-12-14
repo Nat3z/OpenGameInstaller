@@ -411,7 +411,15 @@ export const nativeSetup = (
               ...(setup.launchEnv !== undefined && {
                 launchEnv: setup.launchEnv,
               }),
-              ...(setup.umu !== undefined && { umu: setup.umu }),
+              // The addon's UMU settings layer over the user's (Proton,
+              // DLL overrides, Steam shortcut ids); the prefix stays put.
+              ...(setup.umu !== undefined && {
+                umu: {
+                  ...existing.umu,
+                  ...setup.umu,
+                  winePrefixPath: existing.umu?.winePrefixPath,
+                },
+              }),
             };
             yield* launchable(appID, next);
             const configured = yield* configure(appID, next);

@@ -98,6 +98,31 @@ const moveAside = async (from: string, to: string): Promise<boolean> => {
 };
 
 /**
+ * Legacy Windows games (no `umu`) move onto UMU, keeping their Wine prefix,
+ * before they launch or anything Proton-related runs.
+ */
+export const ensureUmuGame = (
+  appID: number,
+  dataDir: string,
+  oldSteamAppId?: number
+) =>
+  Effect.gen(function* () {
+    const game = yield* (yield* Library).require(appID);
+    if (
+      !isLinux() ||
+      game.umu ||
+      !game.launchExecutable.toLowerCase().endsWith('.exe')
+    )
+      return game;
+    const steamAppId = oldSteamAppId ?? (yield* findSteamAppIdForGame(appID));
+    return yield* migrateToUmu(appID, dataDir, {
+      oldSteamAppId: steamAppId,
+      compatDataDir:
+        steamAppId === undefined ? undefined : getCompatDataDir(steamAppId),
+    });
+  }).pipe(Effect.mapError(asLibraryError(appID)));
+
+/**
  * The platform half of the `library` group: UMU prefixes, Steam shortcuts,
  * redistributables, disk scans and background file deletion.
  */
@@ -253,27 +278,6 @@ export const games = (dataDir: string) =>
         });
 
       // ---- shared steps ------------------------------------------------------
-
-      /** Legacy Windows games move onto UMU before anything Proton-related. */
-      const ensureUmuGame = (appID: number, oldSteamAppId?: number) =>
-        Effect.gen(function* () {
-          const game = yield* library.require(appID);
-          if (
-            !isLinux() ||
-            game.umu ||
-            !game.launchExecutable.toLowerCase().endsWith('.exe')
-          )
-            return game;
-          const steamAppId =
-            oldSteamAppId ?? (yield* findSteamAppIdForGame(appID));
-          return yield* migrateToUmu(appID, dataDir, {
-            oldSteamAppId: steamAppId,
-            compatDataDir:
-              steamAppId === undefined
-                ? undefined
-                : getCompatDataDir(steamAppId),
-          });
-        }).pipe(Effect.mapError(asLibraryError(appID)));
 
       const toShortcutResult = (result: SteamOperationResult) =>
         result.status === 'cancelled'
@@ -568,7 +572,7 @@ export const games = (dataDir: string) =>
 
         installRedistributables: ({ appID }) =>
           Effect.gen(function* () {
-            yield* ensureUmuGame(appID);
+            yield* ensureUmuGame(appID, dataDir);
             const result = yield* installRedistributables(appID, dataDir);
             if (result !== 'not-found')
               yield* Effect.forkDaemon(run(addDeckGameToSteam(appID)));
@@ -579,14 +583,14 @@ export const games = (dataDir: string) =>
           Effect.gen(function* () {
             if (!isLinux())
               return yield* fail('Only available on Linux', appID);
-            yield* ensureUmuGame(appID, oldSteamAppId);
+            yield* ensureUmuGame(appID, dataDir, oldSteamAppId);
             return toShortcutResult(
               yield* runSteamMutation('add', { appID, oldSteamAppId })
             );
           }).pipe(run, Effect.mapError(asLibraryError(appID))),
 
         migrateToUmu: ({ appID }) =>
-          ensureUmuGame(appID).pipe(
+          ensureUmuGame(appID, dataDir).pipe(
             run,
             Effect.asVoid,
             Effect.mapError(asLibraryError(appID))

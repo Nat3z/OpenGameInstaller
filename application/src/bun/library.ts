@@ -7,23 +7,29 @@ import {
 } from '@ogi-sdk/core';
 import { LibraryError } from '@ogi-sdk/errors';
 import { Effect, Layer } from 'effect';
+import { Settings } from '../lib/settings-service';
 import { launchGame } from '../lib/umu';
+import { ensureUmuGame } from './games';
 
 /** Starts games directly, or through UMU (kept under `dataDir`) on Linux. */
 const nativeRunner = (dataDir: string) =>
   Layer.effect(
     GameRunner,
     Effect.gen(function* () {
-      const context = yield* Effect.context<Library | Events>();
+      const context = yield* Effect.context<Library | Events | Settings>();
       return {
         start: (appID: number, options?: LaunchOptions) =>
-          Effect.flatMap(Library, (library) => library.require(appID)).pipe(
-            Effect.flatMap((game) =>
-              launchGame(game, dataDir, {
-                wrapper: options?.wrapper,
-                env: options?.env && { ...options.env },
-              })
-            ),
+          Effect.gen(function* () {
+            // A Steam wrapper brings its own Proton; launching an older
+            // Windows game directly needs it moved onto UMU first.
+            const game = options?.wrapper
+              ? yield* (yield* Library).require(appID)
+              : yield* ensureUmuGame(appID, dataDir);
+            yield* launchGame(game, dataDir, {
+              wrapper: options?.wrapper,
+              env: options?.env && { ...options.env },
+            });
+          }).pipe(
             Effect.mapError(
               (error) =>
                 new LibraryError({

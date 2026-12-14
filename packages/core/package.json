@@ -1,7 +1,7 @@
 {
   "name": "@ogi-sdk/core",
   "type": "module",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "The OpenGameInstaller engine: protocol server, library, and (over time) the download, setup, and launch pipeline. Hosts plug in adapters and mount it on a socket.",
   "license": "AGPL-3.0-or-later",
   "author": {

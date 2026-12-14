@@ -12,11 +12,11 @@ import {
   statSync,
 } from 'original-fs';
 import path, { join } from 'path';
-import semver from 'semver';
 import { DATABASE_FILENAME } from '@/electron/database/index.js';
 import { isNixOSCommandResult } from '@/electron/lib/nix-detection.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
 import { updateUmu } from '@/lib/umu.js';
+import { cachedAppUpdates } from '@/lib/update-cache.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
@@ -320,28 +320,10 @@ export function resetRestoredAddons(): void {
 }
 
 export async function removeCachedAppUpdates() {
-  // find cached updates in the temp folder of this system
+  // Only the updater's own caches: anything else named `ogi-*` in temp may be
+  // a user's profile (OGI_DIRECTORY=/tmp/ogi-...) and must never be deleted.
   const tempFolder = app.getPath('temp');
-  const cachedUpdates = (await fsPromises.readdir(tempFolder)).filter((file) =>
-    file.startsWith('ogi-')
-  );
-
-  // count how many cached updates there are, then sort from oldest to newest based on ogi-{version}-cache using semver
-  const sortedUpdates = cachedUpdates.sort((a, b) => {
-    const aVersion = a.split('-')[1];
-    const bVersion = b.split('-')[1];
-    if (aVersion.includes('update')) {
-      return -1;
-    }
-    if (bVersion.includes('update')) {
-      return 1;
-    }
-
-    if (!semver.valid(aVersion) || !semver.valid(bVersion)) {
-      return 0;
-    }
-    return semver.compare(aVersion, bVersion);
-  });
+  const sortedUpdates = cachedAppUpdates(await fsPromises.readdir(tempFolder));
 
   // remove all but the newest 3 cached updates (keep the last 3)
   const toRemove = sortedUpdates.slice(

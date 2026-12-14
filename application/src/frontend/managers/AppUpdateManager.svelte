@@ -7,9 +7,8 @@ import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { updatesManager } from '@/frontend/states.svelte';
 import {
   type AddonInfo,
-  fetchAddonsWithConfigure,
-  getAddonServer,
   isAddonEventAvailable,
+  queryConnectedAddons,
 } from '@/frontend/utils';
 import { supportsStorefront } from '@/lib/storefronts';
 
@@ -24,14 +23,13 @@ document.addEventListener('addon-manifests-ready', () => {
 async function onAddonManifestsReady() {
   await runFrontendEffect(
     Effect.gen(function* () {
-      // the handshake retries its addon-server queries forever; bound it so
-      // this handler can't hang indefinitely when the server never comes up
-      const connectedAddons = yield* fetchAddonsWithConfigure().pipe(
+      // bounded so this handler can't hang while the host is unreachable
+      const connectedAddons = yield* queryConnectedAddons().pipe(
         Effect.timeoutFail({
           duration: '30 seconds',
           onTimeout: () =>
             new UpdateError({
-              message: 'Timed out configuring addons for update checks',
+              message: 'Timed out listing addons for update checks',
             }),
         })
       );
@@ -83,47 +81,38 @@ function checkForAppUpdates(connectedAddons: AddonInfo[]) {
       );
     }
     if (checkableApps.length === 0) return;
-    // bound resolution so a permanently unavailable addon server (getAddonServer
-    // retries forever) can't leave checkable games stuck on the spinner
-    const addonServer = yield* getAddonServer().pipe(
-      Effect.timeoutFail({
-        duration: '15 seconds',
-        onTimeout: () =>
-          new UpdateError({
-            message: 'Timed out resolving addon server for update checks',
-          }),
-      })
-    );
     yield* Effect.forEach(
       checkableApps,
       ({ app, addons }) =>
         Effect.gen(function* () {
           // One addon failing must not hide updates served by the others.
           for (const addon of addons) {
-            const update = yield* Effect.tryPromise({
-              try: () =>
-                addonServer.addon(addon.id).checkForUpdates({
-                  appID: app.appID,
-                  storefront: app.storefront,
-                  currentVersion: app.version,
-                }) as Promise<{ available: boolean; version: string }>,
-              catch: (cause) =>
-                new UpdateError({
-                  message: `Failed to check for updates: ${formatError(cause)}`,
-                }),
-            }).pipe(
-              Effect.catchAll((error) =>
-                logger
-                  .error(
-                    'Error checking for updates for app',
-                    app.name,
-                    'via',
-                    addon.name,
-                    error
-                  )
-                  .pipe(Effect.as(undefined))
-              )
-            );
+            const update = yield* ogi.effect.addons
+              .checkForUpdates({
+                addonId: addon.id,
+                appID: app.appID,
+                storefront: app.storefront,
+                currentVersion: app.version,
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new UpdateError({
+                      message: `Failed to check for updates: ${formatError(cause)}`,
+                    })
+                ),
+                Effect.catchAll((error) =>
+                  logger
+                    .error(
+                      'Error checking for updates for app',
+                      app.name,
+                      'via',
+                      addon.name,
+                      error
+                    )
+                    .pipe(Effect.as(undefined))
+                )
+              );
             if (update?.available && runId === updateCheckRunId) {
               updatesManager.addAppUpdate({
                 appID: app.appID,

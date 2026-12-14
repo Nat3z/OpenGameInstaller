@@ -1,8 +1,5 @@
 <script lang="ts">
-import type {
-  ConfigurationFile,
-  OGIAddonConfiguration,
-} from '@ogi-sdk/connect';
+import type { ConfigurationFile } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
 import {
@@ -21,11 +18,12 @@ import Modal from '@/frontend/components/modal/Modal.svelte';
 import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
 import RangeInput from '@/frontend/components/RangeInput.svelte';
-import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { ogi } from '@/frontend/lib/core/ogi';
+import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
-import { createNotification, notifications } from '@/frontend/store.svelte';
+import { notifications } from '@/frontend/store.svelte';
 import {
-  getAddonServerPromise,
+  type AddonInfo,
   queryConnectedAddons,
   runTask,
 } from '@/frontend/utils';
@@ -39,9 +37,7 @@ let {
   refreshAddon,
 }: { addonId: string; onBack: () => void; refreshAddon: () => void } = $props();
 
-interface ConfigTemplateAndInfo extends OGIAddonConfiguration {
-  configTemplate: ConfigurationFile;
-}
+type ConfigTemplateAndInfo = AddonInfo & { configTemplate: ConfigurationFile };
 
 let selectedAddon: ConfigTemplateAndInfo | null = $state(null);
 let deleteConfirmationModalOpen: boolean = $state(false);
@@ -53,18 +49,22 @@ let storedConfig: AddonConfigValues = $state({});
 
 onMount(() => {
   Promise.all([
-    runFrontendEffect(queryConnectedAddons<ConfigTemplateAndInfo>()),
+    runFrontendEffect(queryConnectedAddons()),
     runFrontendEffect(
-      electronRpc.state
-        .getAddonConfig(addonId)
+      ogi.effect.addons
+        .config({ addonId })
         .pipe(Effect.orElseSucceed(() => null))
     ),
   ])
     .then(([data, stored]) => {
-      storedConfig = stored ?? {};
-      const addon = data.find((a: ConfigTemplateAndInfo) => a.id === addonId);
+      storedConfig = { ...stored };
+      const addon = data.find((a) => a.id === addonId);
       if (addon) {
-        selectedAddon = addon;
+        // Hosts that don't report a template leave nothing to configure.
+        selectedAddon = {
+          ...addon,
+          configTemplate: (addon.configTemplate ?? {}) as ConfigurationFile,
+        };
         if (selectedAddon) {
           Object.keys(selectedAddon.configTemplate).forEach((key) => {
             if (
@@ -128,28 +128,10 @@ async function updateConfig() {
   });
 
   const addonId = selectedAddon.id;
-  const addonServer = await getAddonServerPromise().catch((err) => {
-    logger.sync.error('Failed to get addon server', err);
-    createNotification({
-      id: Math.random().toString(36).substring(7),
-      message: 'Failed to get addon server',
-      type: 'error',
-    });
-    return null;
-  });
-  if (!addonServer) {
-    return;
-  }
-  addonServer
-    .addon(addonId)
-    // The wire type models config templates, but this endpoint receives values.
-    .configUpdate(config as unknown as ConfigurationFile)
-    .then((data: unknown) => {
-      const configUpdateResult = data as
-        | { success?: boolean; errors?: Record<string, string> }
-        | undefined;
-      if (configUpdateResult?.success !== true) {
-        const errors = configUpdateResult?.errors ?? {};
+  // The host validates with the addon and saves only accepted values.
+  runFrontendEffect(ogi.effect.addons.configure({ addonId, values: config }))
+    .then(({ ok, errors }) => {
+      if (!ok) {
         for (const key in errors) {
           const element = document.getElementById(key);
           if (!element) {
@@ -189,12 +171,7 @@ async function updateConfig() {
         ]);
         return;
       }
-
       storedConfig = config;
-      runDetached(
-        electronRpc.state.setAddonConfig(addonId, config),
-        'Failed to save addon configuration'
-      );
     })
     .catch((error) => {
       logger.sync.error('Failed to update addon configuration:', error);
@@ -323,32 +300,19 @@ async function deleteAddon() {
 async function deleteAddonGO() {
   if (!selectedAddon) return;
   await runFrontendEffect(
-    electronRpc.deleteInstalledAddon(selectedAddon.id).pipe(
-      Effect.tap((result) =>
+    ogi.effect.addons.remove({ addonId: selectedAddon.id }).pipe(
+      Effect.tap(() =>
         Effect.sync(() => {
-          if (result.success) {
-            notifications.update((update) => [
-              ...update,
-              {
-                id: Math.random().toString(36).substring(7),
-                type: 'success',
-                message: `Addon '${selectedAddon!.name}' deleted successfully.`,
-              },
-            ]);
-            refreshAddon();
-            onBack();
-            return;
-          }
           notifications.update((update) => [
             ...update,
             {
               id: Math.random().toString(36).substring(7),
-              type: 'error',
-              message:
-                result.message ||
-                `Failed to delete addon '${selectedAddon!.name}'.`,
+              type: 'success',
+              message: `Addon '${selectedAddon!.name}' deleted successfully.`,
             },
           ]);
+          refreshAddon();
+          onBack();
         })
       ),
       Effect.catchAll((error) =>

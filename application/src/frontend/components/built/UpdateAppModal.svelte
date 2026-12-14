@@ -12,10 +12,10 @@ import { startDownload } from '@/frontend/lib/downloads/protocol';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import { createNotification } from '@/frontend/store.svelte';
 import {
-  fetchAddonsWithConfigure,
+  addonCall,
   findAddonsSupportingStorefront,
-  getAddonServerPromise,
   isAddonEventAvailable,
+  queryConnectedAddons,
   type SearchResultWithAddon,
 } from '@/frontend/utils';
 import { supportsStorefront } from '@/lib/storefronts';
@@ -112,14 +112,12 @@ async function loadUpdateSources() {
   const detailAddons = await runFrontendEffect(
     findAddonsSupportingStorefront(storefront, 'game-details')
   );
-  const addonServer = await getAddonServerPromise();
   let response: StoreData | undefined;
   for (const addon of detailAddons) {
     try {
-      response = (await addonServer.addon(addon.id).gameDetails({
-        appID,
-        storefront,
-      })) as StoreData | undefined;
+      response = (await runFrontendEffect(
+        addonCall.gameDetails(addon.id, appID, storefront)
+      )) as StoreData | undefined;
     } catch (error) {
       logger.sync.error(`Failed to load game details from ${addon.id}:`, error);
       continue;
@@ -130,7 +128,7 @@ async function loadUpdateSources() {
   gameData = response;
   loading = false;
 
-  let addons = await runFrontendEffect(fetchAddonsWithConfigure());
+  let addons = await runFrontendEffect(queryConnectedAddons());
   queryingSources = true;
 
   if (addons.length === 0) {
@@ -156,12 +154,9 @@ async function loadUpdateSources() {
 
     searchPromises.push(
       (
-        addonServer.addon(addon.id).search({
-          for: 'update',
-          appID,
-          storefront,
-          libraryInfo: JSON.parse(JSON.stringify(libraryInfo)),
-        }) as Promise<SearchResult[]>
+        runFrontendEffect(
+          addonCall.search(addon.id, appID, storefront)
+        ) as Promise<SearchResult[]>
       )
         .then((searchResults = []) => {
           const mappedResults = searchResults.map((result: SearchResult) => {

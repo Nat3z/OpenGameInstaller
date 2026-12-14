@@ -25,10 +25,10 @@ import {
   viewOpenedWhenChanged,
 } from '@/frontend/store.svelte';
 import {
-  fetchAddonsWithConfigure,
+  addonCall,
   findAddonsSupportingStorefront,
-  getAddonServerPromise,
   isAddonEventAvailable,
+  queryConnectedAddons,
   runTask,
   type SearchResultWithAddon,
 } from '@/frontend/utils';
@@ -163,14 +163,12 @@ async function loadCustomStoreData() {
   const detailAddons = await runFrontendEffect(
     findAddonsSupportingStorefront(storefront, 'game-details')
   );
-  const addonServer = await getAddonServerPromise();
   let response: StoreData | undefined;
   for (const addon of detailAddons) {
     try {
-      response = (await addonServer.addon(addon.id).gameDetails({
-        appID,
-        storefront,
-      })) as StoreData | undefined;
+      response = (await runFrontendEffect(
+        addonCall.gameDetails(addon.id, appID, storefront)
+      )) as StoreData | undefined;
     } catch (error) {
       logger.sync.error(`Failed to load game details from ${addon.id}:`, error);
       continue;
@@ -184,7 +182,7 @@ async function loadCustomStoreData() {
   // Fetch search results for custom store
   // if (alreadyOwns) return;
 
-  let addons = await runFrontendEffect(fetchAddonsWithConfigure());
+  let addons = await runFrontendEffect(queryConnectedAddons());
   queryingSources = true;
 
   if (addons.length === 0) {
@@ -214,11 +212,9 @@ async function loadCustomStoreData() {
 
     searchPromises.push(
       (
-        addonServer.addon(addon.id).search({
-          appID: appID,
-          storefront: storefront,
-          for: alreadyOwns ? 'task' : 'game',
-        }) as Promise<SearchResult[]>
+        runFrontendEffect(
+          addonCall.search(addon.id, appID, storefront)
+        ) as Promise<SearchResult[]>
       )
         .then((searchResults = []) => {
           const mappedResults = searchResults.map((result: SearchResult) => {

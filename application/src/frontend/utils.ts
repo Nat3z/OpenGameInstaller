@@ -1,4 +1,3 @@
-export * from '@/frontend/lib/config/client';
 export * from '@/frontend/lib/core/addons';
 export * from '@/frontend/lib/core/fs';
 export * from '@/frontend/lib/core/ipc';

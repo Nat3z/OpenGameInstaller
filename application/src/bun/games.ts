@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { access, readdir, rename, rm, rmdir } from 'node:fs/promises';
+import { access, lstat, readdir, rename, rm, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
@@ -75,6 +75,26 @@ const removableMediaRoots = (): string[] => {
   if (process.platform !== 'linux') return [];
   const user = getCurrentUsername();
   return user ? ['/run/media', `/media/${user}`] : ['/run/media'];
+};
+
+/**
+ * Every entry under `folder`, deepest folders last, without following links:
+ * a link to a folder is removed as a file, never descended into.
+ */
+const walk = async (
+  folder: string
+): Promise<{ files: string[]; folders: string[] }> => {
+  const files: string[] = [];
+  const folders: string[] = [];
+  for (const name of await readdir(folder)) {
+    const path = join(folder, name);
+    if ((await lstat(path)).isDirectory()) {
+      const inner = await walk(path);
+      files.push(...inner.files);
+      folders.push(...inner.folders, path);
+    } else files.push(path);
+  }
+  return { files, folders };
 };
 
 /** A game folder `deleteInBackground` claimed and did not finish deleting. */
@@ -236,20 +256,13 @@ export const games = (dataDir: string) =>
             let total = 0;
             const result = yield* Effect.either(
               Effect.tryPromise(async () => {
-                const entries = await readdir(aside, {
-                  recursive: true,
-                  withFileTypes: true,
-                });
-                const files = entries.filter((entry) => !entry.isDirectory());
-                // Deepest first so each directory is empty when it is removed.
-                const directories = entries
-                  .filter((entry) => entry.isDirectory())
-                  .map((entry) => join(entry.parentPath, entry.name))
-                  .sort((a, b) => b.length - a.length);
+                // Each folder comes after its contents, so it is empty when
+                // it is removed.
+                const { files, folders } = await walk(aside);
                 total = files.length;
                 let last = 0;
                 for (const file of files) {
-                  await rm(join(file.parentPath, file.name), { force: true });
+                  await rm(file, { force: true });
                   deleted++;
                   if (Date.now() - last >= 200) {
                     last = Date.now();
@@ -264,7 +277,7 @@ export const games = (dataDir: string) =>
                     );
                   }
                 }
-                for (const directory of [...directories, aside])
+                for (const directory of [...folders, aside])
                   await rmdir(directory).catch(() => undefined);
               })
             );

@@ -7,6 +7,7 @@ on:
     paths:
       - "packages/errors/package.json"
       - "packages/logger/package.json"
+      - "packages/protocol/package.json"
       - "packages/ogi-addon/package.json"
       - "packages/addon-server/package.json"
       - "packages/all-debrid/package.json"
@@ -24,6 +25,7 @@ on:
         options:
           - packages/errors
           - packages/logger
+          - packages/protocol
           - packages/ogi-addon
           - packages/addon-server
           - packages/all-debrid
@@ -77,6 +79,8 @@ jobs:
             tag-prefix: ogi-errors
           - dir: packages/logger
             tag-prefix: ogi-logger
+          - dir: packages/protocol
+            tag-prefix: ogi-sdk-protocol
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -101,7 +105,7 @@ jobs:
           SELECTED_PACKAGE: ${{ inputs.package }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && \
-             { [ "$SELECTED_PACKAGE" = "packages/errors" ] || [ "$SELECTED_PACKAGE" = "packages/logger" ]; } && \
+             { [ "$SELECTED_PACKAGE" = "packages/errors" ] || [ "$SELECTED_PACKAGE" = "packages/logger" ] || [ "$SELECTED_PACKAGE" = "packages/protocol" ]; } && \
              [ "$SELECTED_PACKAGE" != "$PACKAGE_DIR" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -189,6 +193,7 @@ jobs:
           for PACKAGE_DIR in \
             packages/errors \
             packages/logger \
+            packages/protocol \
             packages/ogi-addon \
             packages/addon-server \
             packages/all-debrid \
@@ -216,6 +221,7 @@ jobs:
           const packageNames = [
             '@ogi-sdk/errors',
             '@ogi-sdk/logger',
+            '@ogi-sdk/protocol',
             'ogi-addon',
             '@ogi-sdk/addon-server',
             'all-debrid-js',

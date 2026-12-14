@@ -662,7 +662,34 @@ export const launchGame = (
     yield* Deferred.succeed(launched, undefined);
   });
 
-/** Runs a process to completion; true when it exits cleanly. */
+/** How long a stopped process gets to exit before it is killed outright. */
+const KILL_DEADLINE_MS = 5000;
+/** Longest a redistributable installer may run (some unpack for a while). */
+const REDIST_TIMEOUT_MS = 30 * 60_000;
+
+/**
+ * Signals `child` and everything it started: its process group on POSIX
+ * (it must be spawned detached), its tree through taskkill on Windows.
+ */
+const killTree = (child: ChildProcess, force: boolean): void => {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    const args = ['/pid', String(child.pid), '/T', ...(force ? ['/F'] : [])];
+    spawn('taskkill', args, { stdio: 'ignore' }).on('error', () => {});
+    return;
+  }
+  try {
+    process.kill(-child.pid, force ? 'SIGKILL' : 'SIGTERM');
+  } catch {
+    // Already gone.
+  }
+};
+
+/**
+ * Runs a process to completion; true when it exits cleanly. An abort stops
+ * its whole tree (outright after a deadline) and still settles only once it
+ * has closed.
+ */
 const runToEnd = (
   command: string,
   args: string[],
@@ -673,18 +700,41 @@ const runToEnd = (
   new Promise((resolve) => {
     const child = spawn(command, args, {
       ...options,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     pipeOutput(child, logPrefix);
-    const abort = () => child.kill('SIGTERM');
-    signal?.addEventListener('abort', abort, { once: true });
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const abort = () => {
+      killTree(child, false);
+      deadline = setTimeout(() => killTree(child, true), KILL_DEADLINE_MS);
+    };
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
     child.on('error', (error) => {
       logger.sync.error(`${logPrefix} ${error.message}`);
-      resolve(false);
     });
+    // `close` follows `error` too, once the streams are done.
     child.on('close', (code, killed) => {
       signal?.removeEventListener('abort', abort);
+      clearTimeout(deadline);
       resolve(code === 0 && killed == null && !signal?.aborted);
+    });
+  });
+
+/** Runs `run`; an interrupt aborts its signal and waits for it to settle. */
+const untilSettled = <A>(
+  run: (signal: AbortSignal) => Promise<A>
+): Effect.Effect<A> =>
+  Effect.async<A>((resume) => {
+    const controller = new AbortController();
+    const settled = run(controller.signal).then(
+      (value) => resume(Effect.succeed(value)),
+      (cause) => resume(Effect.die(cause))
+    );
+    return Effect.promise(() => {
+      controller.abort();
+      return settled;
     });
   });
 
@@ -694,7 +744,7 @@ const runToEnd = (
 export const silentInstallFlags = (fileName: string): string[] => {
   const name = fileName.toLowerCase();
   if (name.includes('netfxrepairtool')) return ['/p'];
-  if (/vc_?redist|dotnet|netfx/.test(name)) return ['/S', '/v/qn'];
+  if (/vc_?redist|dotnet|netfx/.test(name)) return ['/quiet', '/norestart'];
   if (name.endsWith('.msi')) return ['/S', '/qn'];
   if (name.includes('setup')) return ['/S'];
   if (name.includes('inno'))
@@ -797,8 +847,12 @@ export const installRedistributables = (
       yield* progress(index, 'installing');
       yield* notify('info', `Installing ${item.name} for ${info.name}`);
       const prefix = `[redist:${item.name}]`;
-      // A cancel interrupts this and the signal kills the installer.
-      const ok = yield* Effect.promise(async (signal) => {
+      // A cancel interrupts this, kills the installer and waits for it.
+      const ok = yield* untilSettled(async (cancel) => {
+        const signal = AbortSignal.any([
+          cancel,
+          AbortSignal.timeout(REDIST_TIMEOUT_MS),
+        ]);
         if (item.path === 'winetricks')
           return umu
             ? runToEnd(

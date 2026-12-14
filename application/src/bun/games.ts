@@ -77,6 +77,9 @@ const removableMediaRoots = (): string[] => {
   return user ? ['/run/media', `/media/${user}`] : ['/run/media'];
 };
 
+/** A game folder `deleteInBackground` claimed and did not finish deleting. */
+const LEFTOVER_REMOVAL = /^\..+\.ogi-removing-\d+$/;
+
 /**
  * Renames `from` aside, retrying briefly for transient holders such as a
  * virus scanner. A missing folder resolves to false right away.
@@ -296,7 +299,12 @@ export const games = (dataDir: string) =>
               `${game.name} removed from library and files deleted`
             );
           });
-          yield* Effect.forkDaemon(running.withPermits(1)(run(deletion)));
+          // The permit is taken before forking, so the host's shutdown waits
+          // for this deletion even if it hasn't started yet.
+          yield* running.take(1);
+          yield* Effect.forkDaemon(
+            run(deletion).pipe(Effect.ensuring(running.release(1)))
+          );
           return base.id;
         });
 
@@ -331,6 +339,32 @@ export const games = (dataDir: string) =>
           )
           .concat(removableMediaRoots());
       });
+
+      // A host killed mid-deletion leaves its claimed folder behind; nothing
+      // else refers to it, so finish deleting it in the background. Unlike a
+      // removal it doesn't hold up shutdown: the next start picks it up again.
+      yield* Effect.forkScoped(
+        Effect.gen(function* () {
+          for (const root of new Set(yield* searchRoots)) {
+            const entries = yield* Effect.promise(() =>
+              readdir(root, { withFileTypes: true }).catch(() => [])
+            );
+            for (const entry of entries)
+              if (entry.isDirectory() && LEFTOVER_REMOVAL.test(entry.name))
+                yield* Effect.promise(() =>
+                  rm(join(root, entry.name), {
+                    recursive: true,
+                    force: true,
+                  }).catch((error) =>
+                    logger.sync.warn(
+                      `[library] Could not delete ${entry.name}`,
+                      error
+                    )
+                  )
+                );
+          }
+        }).pipe(Effect.ignore)
+      );
 
       return {
         add: (entry) =>

@@ -24,7 +24,7 @@ import {
 import { addonDeadline, REPLY_TIMEOUT } from '../lib/addon-prompts';
 import { AddonMarketplace } from '../lib/marketplace';
 import { notify } from '../lib/umu';
-import { AddonRuntime } from './addons';
+import { AddonRuntime, runAddonSetup } from './addons';
 import { Database, Settings } from './storage';
 
 const logger = createLogger(LOGGER_PREFIXES.core);
@@ -150,30 +150,8 @@ export const addonHost = Layer.scoped(
         .setAddons(addons)
         .pipe(Effect.mapError((cause) => addonError(cause.message)));
 
-    /** Runs the addon's setup scripts and records them in `installation.log`. */
     const runSetup = (path: string, name: string) =>
-      Effect.gen(function* () {
-        yield* toast('info', `Setting up ${name}`);
-        const { scripts } = yield* Addon.Setup.loadAddonConfig(path);
-        const log = yield* new Addon.Setup({
-          path,
-          name,
-          scripts,
-        }).collectSetupLog();
-        yield* Effect.tryPromise(() =>
-          writeFile(
-            join(path, 'installation.log'),
-            log.replace(new RegExp('\\x1b\\[[0-9;]*m', 'g'), '')
-          )
-        );
-      }).pipe(
-        Effect.mapError((cause) =>
-          addonError(
-            `Error running setup scripts for ${name}: ${formatError(cause)}`,
-            name
-          )
-        )
-      );
+      runAddonSetup(path, name).pipe(Effect.provide(context));
 
     /** The commit a marketplace link pins, or `latest`. */
     const pinnedCommit = (

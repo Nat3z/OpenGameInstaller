@@ -34,6 +34,7 @@ import {
   Fiber,
   FiberSet,
   Layer,
+  Option,
   Schema,
   Scope,
   Stream,
@@ -90,7 +91,10 @@ const Overrides = Schema.parseJson(
 const stripAnsi = (text: string): string =>
   text.replace(new RegExp('\\x1b\\[[0-9;]*m', 'g'), '');
 
-/** Starts one installed addon and waits for it to connect. */
+/**
+ * Starts one installed addon. Resolves with an effect that waits for it to
+ * connect, and fails once the process exits before it did.
+ */
 const startAddon = (
   path: string,
   name: string,
@@ -109,7 +113,7 @@ const startAddon = (
     );
     // Authentication precedes the manifest. Each process has its own secret,
     // so neither the folder name nor the order of connections matters.
-    const connected = Effect.gen(function* () {
+    return Effect.gen(function* () {
       while (addon.getChildProcess()) {
         for (const connection of server.getConnections()) {
           if (connection.secret === secret && connection.configTemplate) {
@@ -123,10 +127,6 @@ const startAddon = (
         message: 'Addon exited before connecting',
       });
     });
-    return yield* connected.pipe(
-      Effect.timeout('10 seconds'),
-      Effect.onError(() => addon.stop().pipe(Effect.ignore))
-    );
   });
 
 /** The running addons, for the host's addon management (`addons-host.ts`). */
@@ -146,18 +146,49 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
   }
 >() {}
 
+/** Runs an addon's setup scripts and records them in `installation.log`. */
+export const runAddonSetup = (
+  path: string,
+  name: string
+): Effect.Effect<void, AddonError, Events> =>
+  Effect.gen(function* () {
+    yield* notify('info', `Setting up ${name}`);
+    const { scripts } = yield* Addon.Setup.loadAddonConfig(path);
+    const log = yield* new Addon.Setup({
+      path,
+      name,
+      scripts,
+    }).collectSetupLog();
+    yield* Effect.tryPromise(() =>
+      writeFile(join(path, 'installation.log'), stripAnsi(log))
+    );
+  }).pipe(
+    Effect.mapError(
+      (cause) =>
+        new AddonError({
+          message: `Error running setup scripts for ${name}: ${formatError(cause)}`,
+          addonName: name,
+        })
+    )
+  );
+
 /**
  * Addon folders to start: each linked addon (its folder under `root`, or a
- * `local:` link's own path) that finished setup, i.e. has `installation.log`.
- * Setup only runs on install or update, never at startup.
+ * `local:` link's own path). One without `installation.log` was restored
+ * from a backup (which skips `node_modules`) or never finished setup, so it
+ * sets up first. Unlinked folders never run.
  */
 export const installedFolders = (
   root: string,
   links: readonly string[]
-): Effect.Effect<{ path: string; name: string }[], never, Events> =>
+): Effect.Effect<
+  { path: string; name: string; needsSetup: boolean }[],
+  never,
+  Events
+> =>
   Effect.gen(function* () {
     yield* Effect.promise(() => mkdir(root, { recursive: true, mode: 0o700 }));
-    const folders = new Map<string, string>();
+    const folders = new Map<string, { name: string; needsSetup: boolean }>();
     for (const link of links) {
       let parsed: ReturnType<typeof parseAddonLink>;
       try {
@@ -171,11 +202,13 @@ export const installedFolders = (
       if (!existsSync(path)) {
         logger.sync.error(`[addons] Addon ${path} does not exist`);
         yield* notify('error', `Addon ${path} does not exist`);
-      } else if (!existsSync(join(path, 'installation.log')))
-        logger.sync.info(`[addons] Addon ${path} has not been installed yet`);
-      else folders.set(path, parsed.addonName);
+      } else
+        folders.set(path, {
+          name: parsed.addonName,
+          needsSetup: !existsSync(join(path, 'installation.log')),
+        });
     }
-    return [...folders].map(([path, name]) => ({ path, name }));
+    return [...folders].map(([path, folder]) => ({ path, ...folder }));
   });
 
 /**
@@ -335,25 +368,48 @@ export const addonRuntime = (directory: string) =>
         const folders = yield* installedFolders(root, links).pipe(
           Effect.provideService(Events, events)
         );
+        const crashed = (path: string, name: string) => (error: unknown) =>
+          Effect.gen(function* () {
+            yield* logger.warn(
+              `[addons] Failed to start ${name}: ${formatError(error)}`
+            );
+            yield* Effect.promise(() =>
+              writeFile(
+                join(path, 'run-crash.log'),
+                stripAnsi(formatError(error))
+              ).catch(() => {})
+            );
+            yield* toast('error', `Error running addon ${name}`);
+          });
         yield* Effect.forEach(
           folders,
-          ({ path, name }) =>
-            startAddon(path, name, server, address.port).pipe(
-              Effect.flatMap(ready),
-              Effect.catchAll((error) =>
-                Effect.gen(function* () {
-                  yield* logger.warn(
-                    `[addons] Failed to start ${name}: ${formatError(error)}`
-                  );
-                  yield* Effect.promise(() =>
-                    writeFile(
-                      join(path, 'run-crash.log'),
-                      stripAnsi(formatError(error))
-                    ).catch(() => {})
-                  );
-                  yield* toast('error', `Error running addon ${name}`);
-                })
-              ),
+          ({ path, name, needsSetup }) =>
+            Effect.gen(function* () {
+              if (needsSetup)
+                yield* runAddonSetup(path, name).pipe(
+                  Effect.provideService(Events, events)
+                );
+              const connected = yield* startAddon(
+                path,
+                name,
+                server,
+                address.port
+              );
+              const early = yield* connected.pipe(
+                Effect.timeoutOption('10 seconds')
+              );
+              if (Option.isSome(early)) return yield* ready(early.value);
+              // Slow (a cold start, a busy disk): it keeps running and is
+              // configured whenever it connects.
+              yield* logger.warn(`[addons] ${name} is slow to connect`);
+              yield* Effect.forkScoped(
+                connected.pipe(
+                  Effect.flatMap(ready),
+                  Effect.catchAll(crashed(path, name))
+                )
+              );
+            }).pipe(
+              Effect.catchAll(crashed(path, name)),
               Scope.extend(processes)
             ),
           { concurrency: 'unbounded', discard: true }

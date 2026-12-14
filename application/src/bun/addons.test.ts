@@ -1,5 +1,11 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +18,7 @@ import {
   addonRuntime,
   devAddonServer,
   installedFolders,
+  runAddonSetup,
   runLaunchHooks,
 } from './addons';
 import { storage } from './storage';
@@ -85,28 +92,51 @@ test("under ogi dev the host serves addons on the CLI's port and secret", async 
   expect(accepts).toBe(true);
 });
 
-test('only linked addons that finished setup start', async () => {
+test('linked addons start; a restored one without its log sets up first', async () => {
   const profile = mkdtempSync(join(tmpdir(), 'ogi-addons-'));
   directory = profile;
   const root = join(profile, 'addons');
   const addon = (path: string, installed: boolean) => {
     mkdirSync(path, { recursive: true });
+    writeFileSync(
+      join(path, 'addon.json'),
+      JSON.stringify({
+        author: 'me',
+        scripts: { setup: 'echo set up', run: 'true' },
+      })
+    );
     if (installed) writeFileSync(join(path, 'installation.log'), '');
   };
   addon(join(root, 'linked'), true);
-  addon(join(root, 'not-set-up'), false);
+  addon(join(root, 'restored'), false);
   addon(join(root, 'unlinked'), true);
   addon(join(profile, 'checkout'), true);
   const folders = await Effect.runPromise(
     installedFolders(root, [
       'git@https://example.com/me/linked',
-      'git@https://example.com/me/not-set-up',
+      'git@https://example.com/me/restored',
       `local@${join(profile, 'checkout')}`,
     ]).pipe(Effect.provide(EventsLive))
   );
-  expect(folders.map(({ path }) => path).sort()).toEqual(
-    [join(root, 'linked'), join(profile, 'checkout')].sort()
+  expect(
+    folders
+      .map(({ path, needsSetup }) => [path, needsSetup])
+      .sort(([a], [b]) => String(a).localeCompare(String(b)))
+  ).toEqual(
+    [
+      [join(root, 'linked'), false],
+      [join(root, 'restored'), true],
+      [join(profile, 'checkout'), false],
+    ].sort(([a], [b]) => String(a).localeCompare(String(b)))
   );
+  await Effect.runPromise(
+    runAddonSetup(join(root, 'restored'), 'restored').pipe(
+      Effect.provide(EventsLive)
+    )
+  );
+  expect(
+    readFileSync(join(root, 'restored', 'installation.log'), 'utf8')
+  ).toContain('set up');
 });
 
 test('every launch hook runs and their errors come back together', async () => {

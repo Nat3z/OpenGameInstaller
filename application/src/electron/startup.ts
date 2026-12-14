@@ -305,10 +305,6 @@ export async function restoreBackup(
 }
 
 /**
- * Reinstalls addon dependencies by running setup scripts for each addon.
- * This is called after an update that skipped node_modules during backup.
- */
-/**
  * Backups skip `node_modules`, so restored addons must set up again. Dropping
  * their `installation.log` makes the host run setup before it starts them.
  */

@@ -2,7 +2,12 @@ import { Database as Sqlite } from 'bun:sqlite';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
-import { DownloadStore, findManifests, LibraryStore } from '@ogi-sdk/core';
+import {
+  DownloadStore,
+  findManifests,
+  LibraryStore,
+  relocateGame,
+} from '@ogi-sdk/core';
 import { DatabaseError, DownloadError } from '@ogi-sdk/errors';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect, Layer } from 'effect';
@@ -76,12 +81,13 @@ const uniqueGames = (
 const importManifests = (db: AppDatabase, games: readonly LibraryInfo[]) => {
   // The library is shared with the desktop app, so scans only add games.
   // A delayed manifest write must not undo an install or update; a moved
-  // installation can still be rediscovered if its old folder disappeared.
+  // installation can still be rediscovered if its old folder disappeared,
+  // keeping its machine-specific setup (prefix, Steam shortcut).
   for (const game of games) {
     const current = db.getGame(game.appID);
     if (current && (current.cwd === game.cwd || existsSync(current.cwd)))
       continue;
-    db.saveGame(game);
+    db.saveGame(current ? relocateGame(current, game.cwd) : game);
   }
 };
 

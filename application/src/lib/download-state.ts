@@ -132,7 +132,9 @@ export type FailedSetup = {
 };
 
 /** The request part of a renderer-era row (everything but live state). */
-const legacyRequest = (info: DownloadStatusAndInfo): DownloadRecord['request'] => {
+const legacyRequest = (
+  info: DownloadStatusAndInfo
+): DownloadRecord['request'] => {
   const {
     id: _id,
     appID: _appID,

@@ -80,6 +80,8 @@ export type LibraryShape = {
   readonly endHooks: (appID: number) => Effect.Effect<void>;
   /** Whether a session of `appID` is running right now. */
   readonly isRunning: (appID: number) => Effect.Effect<boolean>;
+  /** Every game with a session running right now. */
+  readonly running: Effect.Effect<number[]>;
   /** Live changes only, from now on. Needs no database read. */
   readonly changes: Effect.Effect<
     Stream.Stream<LibraryChange>,
@@ -212,6 +214,7 @@ export const LibraryLive: Layer.Layer<Library, never, LibraryStore> =
             if (owner.get(appID) === 'post-hooks') owner.delete(appID);
           }),
         isRunning: (appID) => Effect.sync(() => running.has(appID)),
+        running: Effect.sync(() => [...running]),
         changes: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromQueue)),
         watch: Effect.gen(function* () {
           const subscription = yield* PubSub.subscribe(changes);

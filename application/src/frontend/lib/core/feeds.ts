@@ -1,5 +1,6 @@
 import type { AppEvent, LibraryChange, Prompt } from '@ogi-sdk/protocol';
 import { ogi } from '@/frontend/lib/core/ogi';
+import { gamesLaunched } from '@/frontend/store.svelte';
 
 /**
  * Host feeds (`events.watch`, `library.watch`, `prompts.watch`) turned into
@@ -50,6 +51,25 @@ const onLibraryChange = (change: LibraryChange): void => {
     emit('game:exit', { id: change.appID, managed: change.managed });
 };
 
+/**
+ * A (re)connect's snapshot: the host may have restarted, or games exited
+ * while the feed was down, so `gamesLaunched` follows what really runs. A
+ * launch still being set up on this host is left to its own events.
+ */
+const syncRunning = (): void => {
+  ogi.library.running().then(
+    (running) =>
+      gamesLaunched.update((games) => {
+        const live = new Set(running.map(String));
+        for (const id of Object.keys(games))
+          if (games[id] === 'launched' && !live.has(id)) delete games[id];
+        for (const id of live) games[id] = 'launched';
+        return games;
+      }),
+    () => {}
+  );
+};
+
 /** Prompts the host has open; a restarted host's snapshot drops dead ones. */
 const openPrompts = new Set<string>();
 
@@ -97,6 +117,7 @@ export function watchHostFeeds(): void {
   window.electronAPI.onAppEvent((event) => emit(...toDocumentEvent(event)));
   ogi.library.watch((event) => {
     if (event._tag === 'Update') onLibraryChange(event.value);
+    else syncRunning();
   });
   ogi.prompts.watch((event) => {
     if (event._tag === 'Snapshot') {

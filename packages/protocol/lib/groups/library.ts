@@ -133,6 +133,8 @@ export const LibraryGroup = group('library', {
   /** Every game, most recently launched first. */
   list: call({ params: Schema.Void, result: Schema.Array(LibraryEntry) }),
   get: call({ params: AppID, result: Schema.NullOr(LibraryEntry) }),
+  /** Games with a session running now, so a reconnecting client can catch up. */
+  running: call({ params: Schema.Void, result: Schema.Array(Schema.Number) }),
   /** Snapshot of `list`, then every change. */
   watch: stream({
     params: Schema.Void,

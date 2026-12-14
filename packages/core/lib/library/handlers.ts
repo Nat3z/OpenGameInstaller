@@ -10,6 +10,7 @@ export const LibraryHandlers: Implementation<Library> = implement<
 >(LibraryGroup, {
   list: () => Effect.flatMap(Library, (library) => library.list),
   get: ({ appID }) => Effect.flatMap(Library, (library) => library.get(appID)),
+  running: () => Effect.flatMap(Library, (library) => library.running),
   watch: () => Effect.flatMap(Library, (library) => library.watch),
   // Hosts that support launching also register LaunchHandlers.
 });

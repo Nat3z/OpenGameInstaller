@@ -3,7 +3,7 @@ import type {
   FailedSetup as WireFailedSetup,
 } from '@ogi-sdk/protocol';
 import { get } from 'svelte/store';
-import { ogi } from '@/frontend/lib/core/ogi';
+import { keepWatching, ogi } from '@/frontend/lib/core/ogi';
 import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
 import { updatesManager } from '@/frontend/states.svelte';
 import {
@@ -84,44 +84,50 @@ let started = false;
 
 /**
  * Mirrors core's download state into the stores. Call once at startup; the
- * client resubscribes after a reconnect and each snapshot replaces the list,
- * so nothing stays frozen after a drop.
+ * client resubscribes after a reconnect (and `keepWatching` after a failed
+ * stream), and each snapshot replaces the list, so nothing stays frozen.
  */
 export const syncDownloads = (): void => {
   if (started) return;
   started = true;
   let previous = new Map<string, Download>();
 
-  ogi.downloads.subscribe((downloads) => {
-    // An installed update is no longer available.
-    for (const download of downloads)
-      if (
-        download.isUpdate &&
-        download.status === 'completed' &&
-        download.appID !== undefined &&
-        previous.get(download.id)?.status !== 'completed'
-      )
-        updatesManager.removeAppUpdate(download.appID);
-    previous = new Map(downloads.map((download) => [download.id, download]));
+  keepWatching(
+    ogi.downloads.subscribe,
+    (downloads: readonly Download[]) => {
+      // An installed update is no longer available.
+      for (const download of downloads)
+        if (
+          download.isUpdate &&
+          download.status === 'completed' &&
+          download.appID !== undefined &&
+          previous.get(download.id)?.status !== 'completed'
+        )
+          updatesManager.removeAppUpdate(download.appID);
+      previous = new Map(downloads.map((download) => [download.id, download]));
 
-    const cards = downloads.map(toCard);
-    currentDownloads.set(cards);
-    // A card in setup shows its log panel.
-    setupLogs.update((logs) => {
-      const next = { ...logs };
-      for (const card of cards)
-        next[card.id] = {
-          downloadId: card.id,
-          logs: next[card.id]?.logs ?? [],
-          progress: card.progress * 100,
-          isActive: card.status === 'completed',
-        };
-      return next;
-    });
-  }, report('Downloads stopped updating'));
+      const cards = downloads.map(toCard);
+      currentDownloads.set(cards);
+      // A card in setup shows its log panel.
+      setupLogs.update((logs) => {
+        const next = { ...logs };
+        for (const card of cards)
+          next[card.id] = {
+            downloadId: card.id,
+            logs: next[card.id]?.logs ?? [],
+            progress: card.progress * 100,
+            isActive: card.status === 'completed',
+          };
+        return next;
+      });
+    },
+    report('Downloads stopped updating')
+  );
 
-  ogi.downloads.failedSetups(
-    (event) => failedSetups.set(event.value.map(toFailed) as never),
+  keepWatching(
+    ogi.downloads.failedSetups,
+    (event: { readonly value: readonly WireFailedSetup[] }) =>
+      failedSetups.set(event.value.map(toFailed) as never),
     report('Failed setups stopped updating')
   );
 };

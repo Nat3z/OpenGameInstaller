@@ -17,7 +17,7 @@ import {
   keepMissingGames,
   skipFoundGames,
 } from '@/frontend/lib/core/library';
-import { ogi } from '@/frontend/lib/core/ogi';
+import { keepWatching, ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import { updatesManager } from '@/frontend/states.svelte';
@@ -62,10 +62,12 @@ onMount(() => {
     osLoading = false;
   });
 
-  return ogi.library.subscribe(
-    (games) => {
+  return keepWatching(
+    ogi.library.subscribe,
+    (games: readonly LibraryInfo[]) => {
       library = games;
       loading = false;
+      libraryError = false;
       // Removal is published before the dialog finishes showing file deletion.
       if (selectedApp) {
         const updated = games.find((game) => game.appID === selectedApp?.appID);
@@ -79,7 +81,7 @@ onMount(() => {
       createNotification({
         id: 'library-watch',
         type: 'error',
-        message: 'Library stopped updating. Reopen the library to try again.',
+        message: 'Library stopped updating. Retrying…',
       });
     }
   );

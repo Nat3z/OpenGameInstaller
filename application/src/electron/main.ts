@@ -22,6 +22,7 @@ import {
 import {
   flushRendererEvents,
   publishShellEvent,
+  trackRendererWindow,
 } from '@/electron/lib/renderer-events.js';
 import {
   createSingleInstanceData,
@@ -301,6 +302,7 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
     'file://' + join(app.getAppPath(), 'public', 'splash.html')
   );
 
+  trackRendererWindow(mainWindow);
   mainWindow.on('closed', function () {
     mainWindow = null;
   });

@@ -13,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect } from 'effect';
-import { AppDatabase } from '../src/electron/database/database.js';
+import { AppDatabase } from '../src/lib/database/database.js';
 
 const moduleDirectory = fs.mkdtempSync(
   path.join(os.tmpdir(), 'ogi-steam-grid-db-module-')

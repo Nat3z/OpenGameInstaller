@@ -1,20 +1,15 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { isAbsolute, join, resolve } from 'node:path';
-import { isUnsafeDownloadLocation } from '@ogi-sdk/core';
-import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { join } from 'node:path';
 import type BetterSqlite3 from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { app } from 'electron';
 import { __dirname } from '@/electron/manager/manager.paths.js';
-import { AppDatabase } from './database.js';
-import { importLegacyState } from './legacy-import.js';
+import { AppDatabase } from '@/lib/database/database.js';
+import { DATABASE_FILENAME, prepareProfile } from '@/lib/database/profile.js';
 
-export { AppDatabase, type LibraryRemoval } from './database.js';
-
-export const DATABASE_FILENAME = 'ogi.sqlite';
-
-const logger = createLogger(LOGGER_PREFIXES.electron);
+export { AppDatabase, type LibraryRemoval } from '@/lib/database/database.js';
+export { DATABASE_FILENAME };
 
 /** Bundled with the app so a packaged build can migrate on first launch. */
 export const migrationsFolder = (): string => join(app.getAppPath(), 'drizzle');
@@ -38,23 +33,7 @@ export function openDatabase(
   client.pragma('synchronous = NORMAL');
   client.pragma('busy_timeout = 5000');
   const opened = new AppDatabase(drizzle(client), migrations);
-  importLegacyState(directory, opened);
-  // The renderer used to resolve `./downloads` against the data dir; pin it so
-  // every process agrees and path guards can require absolute paths. A
-  // location broad enough to cover home or app data (only reachable through
-  // older versions) falls back to the default folder.
-  const { fileDownloadLocation } = opened.getSettings();
-  const pinned = resolve(directory, fileDownloadLocation);
-  if (isUnsafeDownloadLocation(pinned, directory)) {
-    logger.sync.warn(
-      `[database] Download location ${pinned} is too broad; using the default`
-    );
-    opened.updateSettings({
-      fileDownloadLocation: resolve(directory, 'downloads'),
-    });
-  } else if (!isAbsolute(fileDownloadLocation)) {
-    opened.updateSettings({ fileDownloadLocation: pinned });
-  }
+  prepareProfile(directory, opened);
   return opened;
 }
 

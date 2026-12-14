@@ -21,7 +21,7 @@ import {
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { PassThrough, Readable } from 'stream';
-import { AppDatabase } from '../src/electron/database/database.js';
+import { AppDatabase } from '../src/lib/database/database.js';
 import { ElectronRpc } from '../src/lib/electron-rpc.js';
 
 class MockAxiosError extends Error {

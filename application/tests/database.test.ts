@@ -4,8 +4,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
-import { AppDatabase } from '../src/electron/database/database.js';
-import { importLegacyState } from '../src/electron/database/legacy-import.js';
+import { AppDatabase } from '../src/lib/database/database.js';
+import { importLegacyState } from '../src/lib/database/legacy-import.js';
 
 const migrations = path.join(import.meta.dir, '../drizzle');
 const open = (file = ':memory:') =>

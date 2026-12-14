@@ -15,7 +15,6 @@ import * as path from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect, Layer } from 'effect';
-import { AppDatabase } from '../src/electron/database/database.js';
 import {
   type SteamLocation,
   SteamRepository,
@@ -31,6 +30,7 @@ import {
   serializeBinaryVdf,
   updateSteamCompatToolMapping,
 } from '../src/electron/lib/steam-vdf.js';
+import { AppDatabase } from '../src/lib/database/database.js';
 
 const ogiDirectory = fs.mkdtempSync(
   path.join(os.tmpdir(), 'ogi-steam-service-')

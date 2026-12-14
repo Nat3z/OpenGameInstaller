@@ -1,9 +1,6 @@
 import { DatabaseError } from '@ogi-sdk/errors';
 import { Context, Effect } from 'effect';
-import type {
-  AppDatabase,
-  LibraryRemoval,
-} from '../electron/database/database.js';
+import type { AppDatabase, LibraryRemoval } from './database/database.js';
 
 /**
  * Effect-shaped access to the SQLite database. Every method maps a throwing

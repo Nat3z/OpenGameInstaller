@@ -122,6 +122,21 @@ describe('staging', () => {
     await run(Effect.flatMap(files, (f) => f.discardOldFiles(folder)));
     expect(readdirSync(folder)).toEqual(['new.zip']);
   });
+
+  test('a linked old_files never moves the game out of the root', async () => {
+    const folder = join(root, 'Game');
+    mkdirSync(folder);
+    writeFileSync(join(folder, 'old.bin'), 'old');
+    symlinkSync(outside, join(folder, 'old_files'));
+    for (const step of [
+      (f: SetupFiles['Type']) => f.stageOldFiles(folder, []),
+      (f: SetupFiles['Type']) => f.revertOldFiles(folder),
+      (f: SetupFiles['Type']) => f.discardOldFiles(folder),
+    ])
+      await expect(run(Effect.flatMap(files, step))).rejects.toThrow();
+    expect(existsSync(join(folder, 'old.bin'))).toBe(true);
+    expect(readdirSync(outside)).toEqual(['keep']);
+  });
 });
 
 describe('extraction', () => {
@@ -191,6 +206,25 @@ describe('native extraction', () => {
       cwd: join(folder, 'src'),
     });
     await extractWith('tar', 'game');
+  });
+
+  test('keeps links inside the game and drops ones that escape it', async () => {
+    const folder = join(root, 'Game');
+    const inner = join(folder, 'src', 'Inner');
+    mkdirSync(join(inner, 'lib'));
+    mkdirSync(join(inner, 'bin'));
+    writeFileSync(join(inner, 'lib', 'libfoo.so'), '');
+    symlinkSync('../lib/libfoo.so', join(inner, 'bin', 'libfoo.so'));
+    symlinkSync(join(outside, 'keep'), join(inner, 'bin', 'escape'));
+    Bun.spawnSync(['tar', '-cf', join(folder, 'game.tar'), 'Inner'], {
+      cwd: join(folder, 'src'),
+    });
+    const output = await run(
+      Effect.flatMap(files, (f) =>
+        f.extract('dl', join(folder, 'game.tar'), join(folder, 'game'))
+      )
+    );
+    expect(readdirSync(join(output, 'Inner', 'bin'))).toEqual(['libfoo.so']);
   });
 
   const sevenZip = ['7z', '7zz', '7za'].find((name) => Bun.which(name));

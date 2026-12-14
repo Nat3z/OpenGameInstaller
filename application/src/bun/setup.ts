@@ -96,17 +96,22 @@ const exists = (path: string): Promise<boolean> =>
   );
 
 /**
- * Removes symlinks the archive pointed outside `folder`: everything after
- * setup trusts that the game folder only refers to itself.
+ * Removes symlinks the archive pointed outside `root`: everything after
+ * setup trusts that the game folder only refers to itself. Links between
+ * its own folders (`bin/lib.so -> ../lib/lib.so`) stay.
  */
-const dropEscapingLinks = async (folder: string): Promise<string[]> => {
+const dropEscapingLinks = async (
+  root: string,
+  folder = root
+): Promise<string[]> => {
   const dropped: string[] = [];
   for (const entry of await readdir(folder, { withFileTypes: true })) {
     const path = join(folder, entry.name);
-    if (entry.isDirectory()) dropped.push(...(await dropEscapingLinks(path)));
+    if (entry.isDirectory())
+      dropped.push(...(await dropEscapingLinks(root, path)));
     if (!entry.isSymbolicLink()) continue;
     const target = resolve(dirname(path), await readlink(path));
-    const child = relative(folder, target);
+    const child = relative(root, target);
     if (child === '..' || child.startsWith(`..${sep}`) || isAbsolute(child)) {
       await rm(path, { force: true });
       dropped.push(path);
@@ -129,9 +134,11 @@ export const nativeSetup = (
   const base = resolve(root);
   // Strict descendants only, so no step can ever act on the root itself.
   const guard = (path: string) => fsTry(path, () => safePath(base, path));
-  /** A guarded folder's `old_files`; the folder itself must pass too. */
+  /** A guarded folder's `old_files`, which must not be a link either. */
   const oldFiles = (directory: string) =>
-    Effect.map(guard(directory), (folder) => join(folder, OLD_FILES));
+    Effect.flatMap(guard(directory), (folder) =>
+      guard(join(folder, OLD_FILES))
+    );
 
   const files = Layer.effect(
     SetupFiles,
@@ -144,7 +151,7 @@ export const nativeSetup = (
             (entry) => !kept.has(entry)
           );
           if (entries.length === 0) return { staged: false, failed: 0 };
-          const target = join(folder, OLD_FILES);
+          const target = yield* oldFiles(folder);
           yield* fsTry(target, () => mkdir(target, { recursive: true }));
           // A failed move is counted, never fatal: the pipeline reverts a
           // partial stage rather than continuing on a half-moved folder.

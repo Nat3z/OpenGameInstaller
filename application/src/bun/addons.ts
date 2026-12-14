@@ -93,7 +93,9 @@ const stripAnsi = (text: string): string =>
 
 /**
  * Starts one installed addon. Resolves with an effect that waits for it to
- * connect, and fails once the process exits before it did.
+ * connect, and fails once the process exits before it did. A game launch
+ * (`OGI_GAME_LAUNCH`, from a Steam `--game-id`) tells addons which mode
+ * they run in.
  */
 const startAddon = (
   path: string,
@@ -104,7 +106,14 @@ const startAddon = (
   Effect.gen(function* () {
     const { scripts } = yield* Addon.Setup.loadAddonConfig(path);
     const secret = randomUUID();
-    const addon = new Addon({ path, name, scripts, port, secret });
+    const addon = new Addon({
+      path,
+      name,
+      scripts,
+      port,
+      secret,
+      gameSpecificLaunch: process.env.OGI_GAME_LAUNCH === '1',
+    });
     server.allowSecret(secret);
     // Addon stdout may include credentials. Forward structured notifications only.
     yield* Effect.acquireRelease(

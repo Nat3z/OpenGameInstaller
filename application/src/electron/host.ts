@@ -5,6 +5,7 @@ import { type Credentials, OGIClient } from '@ogi-sdk/client-kit';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Duration, Effect, Fiber, Schedule } from 'effect';
 import { app } from 'electron';
+import { parseGameIdArg } from '@/electron/lib/single-instance-launch.js';
 import { __dirname as dataDirectory } from '@/electron/manager/manager.paths.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
@@ -68,6 +69,9 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
     // shell dies and the OS closes the pipe.
     OGI_SHELL_PIPE: '1',
   };
+  // Addons see a Steam `--game-id` launch as one (`launchMode`).
+  if (parseGameIdArg() !== null) env.OGI_GAME_LAUNCH = '1';
+  else delete env.OGI_GAME_LAUNCH;
   if (app.isPackaged)
     env.OGI_MIGRATIONS = join(process.resourcesPath, 'drizzle');
   const proc = spawn(executable, args, {

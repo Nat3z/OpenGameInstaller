@@ -2,7 +2,7 @@
 import type { BasicLibraryInfo } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
-import { onMount } from 'svelte';
+import { onMount, tick } from 'svelte';
 import { quintOut } from 'svelte/easing';
 import { derived } from 'svelte/store';
 import { fade, fly, slide } from 'svelte/transition';
@@ -182,6 +182,8 @@ onMount(async () => {
     loadPersistedUpdateState().pipe(Effect.asVoid),
     'Failed to load persisted update state'
   );
+  // After the main view (the changelog among it) has mounted.
+  await tick();
   watchShellEvents();
   // The host decides this when it starts its addon server.
   runDetached(

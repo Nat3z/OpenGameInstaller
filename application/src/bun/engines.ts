@@ -208,6 +208,8 @@ class Transfer {
       received = 0;
     };
     let failures = 0;
+    /** The furthest any attempt got: one starting over earns no new retries. */
+    let furthest = received;
     for (;;) {
       while (this.paused) await this.paused.promise;
       if (this.stop) throw new Error('Cancelled');
@@ -223,7 +225,6 @@ class Transfer {
         headers.delete('Range');
         headers.delete('If-Range');
       }
-      const before = received;
       try {
         await this.report({
           status: 'downloading',
@@ -365,8 +366,9 @@ class Transfer {
         if (request.signal.aborted && !(error instanceof Transient)) continue;
         request.abort();
         if (!(error instanceof Transient)) throw error;
-        // Progress since the last failure earns a fresh set of retries.
-        failures = received > before ? 1 : failures + 1;
+        // Getting further than ever before earns a fresh set of retries.
+        failures = received > furthest ? 1 : failures + 1;
+        furthest = Math.max(furthest, received);
         if (failures > RETRIES) throw error;
         await this.report({ speed: 0 });
         await this.backoff(1000 * 2 ** (failures - 1));

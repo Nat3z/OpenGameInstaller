@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, jest, test } from 'bun:test';
 import {
   mkdtempSync,
   readdirSync,
@@ -158,4 +158,42 @@ test('a bandwidth limit paces the download', async () => {
   );
   expect(performance.now() - started).toBeGreaterThan(200);
   finished(target);
+});
+
+test('a server dropping every attempt without a validator runs out of retries', async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  let attempts = 0;
+  // Promises the whole body, sends the same first bytes, then hangs up.
+  const socket = Bun.listen({
+    hostname: '127.0.0.1',
+    port: 0,
+    socket: {
+      data(client) {
+        attempts++;
+        client.end(
+          `HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n${body.subarray(0, 100)}`
+        );
+      },
+    },
+  });
+  jest.useFakeTimers();
+  try {
+    const outcome = download(
+      `http://127.0.0.1:${socket.port}/game.bin`,
+      join(root, 'game.bin')
+    );
+    let settled = false;
+    outcome.finally(() => (settled = true));
+    // Skips each backoff; a restart that re-earned retries never settles.
+    while (!settled && attempts < 20) {
+      await new Promise((resolve) => setImmediate(resolve));
+      jest.advanceTimersByTime(60_000);
+    }
+    expect(settled).toBe(true);
+    expect((await outcome)._tag).toBe('Failed');
+    expect(attempts).toBe(6);
+  } finally {
+    jest.useRealTimers();
+    socket.stop(true);
+  }
 });

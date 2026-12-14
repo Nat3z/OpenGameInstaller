@@ -94,6 +94,8 @@ export type PipelineShape = {
     readonly files: readonly FileJob[];
   }) => Effect.Effect<{
     readonly id: string;
+    /** Its place in the transfer lane (1: transferring now). */
+    readonly queuePosition: number;
     readonly done: Effect.Effect<EngineOutcome>;
   }>;
   readonly failedSetups: Effect.Effect<
@@ -192,9 +194,6 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       const engines = yield* Engines;
       const files = yield* SetupFiles;
       const fibers = yield* FiberMap.make<string>();
-      // One transfer at a time, like the old download queue; the rest wait
-      // as queued. Later steps (extract, setup) run alongside.
-      const transfers = yield* Effect.makeSemaphore(1);
       // Runs before the fibers are interrupted: a shutdown leaves engines to
       // their own finalizers, which keep partial files for the next start.
       let closing = false;
@@ -382,10 +381,58 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       const isLocalTorrent = (record: DownloadRecord) =>
         !record.debrid && isTorrentType(record.request.downloadType);
 
+      // ---- the transfer lane ---------------------------------------------------
+      // One transfer at a time, like the old download queue; the rest wait
+      // as queued, first come first served, each card showing its place.
+      // Later steps (extract, setup) run alongside.
+
+      type Turn = { readonly id: string; readonly go: Deferred.Deferred<void> };
+      const waiting: Turn[] = [];
+      let holder: Turn | undefined;
+      /** Where a card joining now would be (1: transferring now). */
+      const nextPosition = (): number =>
+        holder || waiting.length ? waiting.length + 2 : 1;
+      const showPlaces = Effect.suspend(() =>
+        Effect.forEach(
+          [...(holder ? [holder] : []), ...waiting],
+          (turn, index) =>
+            downloads.report(turn.id, {
+              queuePosition: index + (holder ? 1 : 2),
+            }),
+          { discard: true }
+        )
+      );
+      const advance = Effect.suspend(() => {
+        if (!holder) {
+          holder = waiting.shift();
+          if (holder) Deferred.unsafeDone(holder.go, Exit.void);
+        }
+        return showPlaces;
+      });
+      const leave = (turn: Turn) =>
+        Effect.suspend(() => {
+          const index = waiting.indexOf(turn);
+          if (index >= 0) waiting.splice(index, 1);
+          if (holder === turn) holder = undefined;
+          return advance;
+        });
+      /** Runs `effect` once card `id` has the lane. */
+      const inLane = <A, E, R>(id: string, effect: Effect.Effect<A, E, R>) =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const turn: Turn = { id, go: yield* Deferred.make<void>() };
+            waiting.push(turn);
+            yield* advance;
+            return yield* restore(
+              Deferred.await(turn.go).pipe(Effect.zipRight(effect))
+            ).pipe(Effect.ensuring(leave(turn)));
+          })
+        );
+
       const download = (record: DownloadRecord) =>
         Effect.gen(function* () {
           yield* show(record, 'queued');
-          return yield* transfers.withPermits(1)(transfer(record));
+          return yield* inLane(record.id, transfer(record));
         });
 
       const transfer = (record: DownloadRecord) =>
@@ -923,6 +970,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             const id = newId();
             const ended = yield* Deferred.make<EngineOutcome>();
             rawFiles.add(id);
+            const queuePosition = nextPosition();
             yield* downloads.report(id, {
               status: 'queued',
               name: input.name,
@@ -931,9 +979,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               capsuleImage: input.capsuleImage,
               coverImage: input.coverImage,
               totalParts: input.files.length,
+              queuePosition,
             });
-            const run = transfers
-              .withPermits(1)(transferOn(id, engines.direct(input.files)))
+            const run = inLane(id, transferOn(id, engines.direct(input.files)))
               .pipe(
                 Effect.catchAll((error) =>
                   Effect.succeed<EngineOutcome>({
@@ -968,7 +1016,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                 Effect.ensuring(Effect.sync(() => rawFiles.delete(id)))
               );
             yield* FiberMap.run(fibers, id, run);
-            return { id, done: Deferred.await(ended) };
+            return { id, queuePosition, done: Deferred.await(ended) };
           }),
 
         cancel: (id) =>

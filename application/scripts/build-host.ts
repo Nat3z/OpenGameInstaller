@@ -3,6 +3,7 @@
  *   bun scripts/build-host.ts [bun-linux-x64 | bun-windows-x64 | bun-darwin-arm64 ...]
  * Native addons loaded by a relative `require` lose their path once bundled,
  * so they are pointed at their absolute path and embedded in the binary.
+ * With OGI_HOST_PREBUILT set, an existing binary is kept (CI builds it first).
  */
 import { dirname, join } from 'node:path';
 import type { BunPlugin } from 'bun';
@@ -35,9 +36,16 @@ const embedNative: BunPlugin = {
   },
 };
 
+// CI builds the host in its own job and hands it to packaging.
+const outfile = join(import.meta.dir, '../build/host', exe);
+if (process.env.OGI_HOST_PREBUILT && (await Bun.file(outfile).exists())) {
+  console.log(`Using prebuilt build/host/${exe}`);
+  process.exit(0);
+}
+
 const result = await Bun.build({
   entrypoints: [join(import.meta.dir, '../src/bun/main.ts')],
-  compile: { target, outfile: join(import.meta.dir, '../build/host', exe) },
+  compile: { target, outfile },
   minify: true,
   sourcemap: 'linked',
   plugins: [embedNative],

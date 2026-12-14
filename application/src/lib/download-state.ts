@@ -194,6 +194,21 @@ const legacyFilePath = (
   return join(folder, paths.sanitizeSegment(file.name));
 };
 
+/**
+ * A renderer-era `downloadPath`, a folder always ending in a separator. A
+ * single-file download saved its file's path; folders were saved with or
+ * without the separator, so a bare one naming none of its files is a folder.
+ */
+const legacyPath = (info: DownloadStatusAndInfo): string => {
+  const path = info.downloadPath;
+  const name = paths.nameOf(path);
+  return /[/\\]$/.test(path) ||
+    info.files.length === 0 ||
+    info.files.some((file) => file.name === name)
+    ? path
+    : `${path}/`;
+};
+
 /** A renderer-era record, picked up where it was left. */
 const fromLegacy = (
   info: DownloadStatusAndInfo,
@@ -207,10 +222,10 @@ const fromLegacy = (
     info.isUpdate && info.updateVersion
       ? { version: info.updateVersion }
       : undefined,
-  path: info.downloadPath,
+  path: legacyPath(info),
   files: info.files.map((file) => ({
     link: file.downloadURL,
-    path: legacyFilePath(paths.folderOf(info.downloadPath), file),
+    path: legacyFilePath(paths.folderOf(legacyPath(info)), file),
     headers: file.headers,
   })),
   debrid:
@@ -264,7 +279,7 @@ export const toDownloadRecords = (
         // The renderer staged in the download's folder; a torrent's path may
         // have moved into its content root since.
         const staged = setup.downloadInfo.isUpdate
-          ? [setup.downloadInfo.downloadPath, setup.setupData.path]
+          ? [legacyPath(setup.downloadInfo), setup.setupData.path]
               .filter((path): path is string => Boolean(path))
               .map(paths.folderOf)
               .find(hasBackup)

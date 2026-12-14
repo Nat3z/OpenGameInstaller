@@ -172,8 +172,14 @@ test('downloads and failed setups from before the pipeline are restored', async 
       Effect.scoped
     )
   );
+  // A folder saved without its trailing separator is still the folder.
   expect(records).toEqual([
-    expect.objectContaining({ id: 'paused', step: 'download', path }),
+    expect.objectContaining({
+      id: 'paused',
+      step: 'download',
+      path: `${path}/`,
+      files: [expect.objectContaining({ path: join(path, 'game.zip') })],
+    }),
     expect.objectContaining({
       id: 'failed',
       step: 'extract-zip',

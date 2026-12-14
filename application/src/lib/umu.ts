@@ -550,25 +550,35 @@ const pipeOutput = (child: ChildProcess, prefix: string): void => {
 
 /**
  * Spawns a game, settling on its `spawn` or `error` so a failed start never
- * counts as a launch. `onExit` fires once per started game.
+ * counts as a launch. `onExit` fires once per started game. Its output goes
+ * straight to `log` (replaced each launch), not through pipes: a game
+ * outlives a host restart, and writing to a closed pipe would kill it.
  */
 export const startGameProcess = (
   spec: GameProcessSpec,
+  log: string,
   onExit: (code: number | null) => void
 ): Effect.Effect<ChildProcess, PlatformError> =>
   Effect.async<ChildProcess, PlatformError>((resume) => {
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    const output = fs.openSync(log, 'w');
     const options: SpawnOptions = {
       cwd: spec.cwd,
       env: spec.env,
       shell: spec.shell,
       detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', output, output],
     };
-    const child = spec.args
-      ? spawn(spec.command, spec.args, options)
-      : spawn(spec.command, options);
+    let child: ChildProcess;
+    try {
+      child = spec.args
+        ? spawn(spec.command, spec.args, options)
+        : spawn(spec.command, options);
+    } finally {
+      // The child has its own copy.
+      fs.closeSync(output);
+    }
     child.unref();
-    pipeOutput(child, '[game]');
     let started = false;
     let exited = false;
     const exit = (code: number | null) => {
@@ -625,7 +635,8 @@ export const launchGame = (
       catch: (cause) => platformError(formatError(cause)),
     });
     const launched = yield* Deferred.make<void>();
-    yield* startGameProcess(spec, (code) =>
+    const log = path.join(dataDir, 'logs', 'games', `${info.appID}.log`);
+    yield* startGameProcess(spec, log, (code) =>
       Effect.runFork(
         Deferred.await(launched).pipe(
           Effect.zipRight(library.notifyExited(info.appID)),

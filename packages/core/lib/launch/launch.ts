@@ -160,7 +160,8 @@ export const LaunchLive: Layer.Layer<
       hooks: (appID, stage) =>
         library.require(appID).pipe(
           Effect.mapError(
-            (cause) => new LibraryError({ message: cause.message, gameId: appID })
+            (cause) =>
+              new LibraryError({ message: cause.message, gameId: appID })
           ),
           Effect.flatMap((game) => hooks.run(game, stage))
         ),

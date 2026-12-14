@@ -25,7 +25,7 @@ import { addonDeadline, REPLY_TIMEOUT } from '../lib/addon-prompts';
 import { AddonMarketplace } from '../lib/marketplace';
 import { notify } from '../lib/umu';
 import { AddonRuntime } from './addons';
-import { Database } from './storage';
+import { Database, Settings } from './storage';
 
 const logger = createLogger(LOGGER_PREFIXES.core);
 
@@ -88,6 +88,7 @@ export const addonHost = Layer.scoped(
     const { server, root, securityCheck, restart, whileStopped } =
       yield* AddonRuntime;
     const database = yield* Database;
+    const settings = yield* Settings;
     const events = yield* Events;
     const context = yield* Effect.context<Events>();
     const toast = (
@@ -145,10 +146,9 @@ export const addonHost = Layer.scoped(
       Effect.mapError((cause) => addonError(cause.message))
     );
     const saveLinks = (addons: string[]) =>
-      database.settings.update({ addons }).pipe(
-        Effect.asVoid,
-        Effect.mapError((cause) => addonError(cause.message))
-      );
+      settings
+        .setAddons(addons)
+        .pipe(Effect.mapError((cause) => addonError(cause.message)));
 
     /** Runs the addon's setup scripts and records them in `installation.log`. */
     const runSetup = (path: string, name: string) =>

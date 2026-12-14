@@ -1,12 +1,13 @@
 import type { AppEvent, LibraryChange, Prompt } from '@ogi-sdk/protocol';
 import { ogi } from '@/frontend/lib/core/ogi';
-import { gamesLaunched } from '@/frontend/store.svelte';
+import { addonUpdates, gamesLaunched } from '@/frontend/store.svelte';
 
 /**
  * Host feeds (`events.watch`, `library.watch`, `prompts.watch`) turned into
  * the document events the views already listen for. Watches resubscribe on
  * reconnect, so a restarted host replays its open prompts and the ones it
- * lost are closed.
+ * lost are closed. Events have no replay, so sticky state (pending addon
+ * updates) is read again on every connect.
  */
 
 const emit = (name: string, detail?: unknown): void => {
@@ -108,13 +109,22 @@ const onPrompt = (prompt: Prompt): void => {
   });
 };
 
-/** Subscribes once for the window's lifetime. */
+/**
+ * Subscribes once for the window's lifetime. Call before anything slow at
+ * startup: what the host publishes before this is gone.
+ */
 export function watchHostFeeds(): void {
   ogi.events.watch((event) => {
     if (event._tag === 'Update') emit(...toDocumentEvent(event.value));
   });
-  // The desktop shell's own events (startup migrations, changelog).
-  window.electronAPI.onAppEvent((event) => emit(...toDocumentEvent(event)));
+  // The host found these before this window (or this connection) existed.
+  ogi.connection.subscribe((status) => {
+    if (status !== 'connected') return;
+    ogi.addons.pendingUpdates().then(
+      (links) => addonUpdates.set([...links]),
+      () => {}
+    );
+  });
   ogi.library.watch((event) => {
     if (event._tag === 'Update') onLibraryChange(event.value);
     else syncRunning();
@@ -129,4 +139,12 @@ export function watchHostFeeds(): void {
     } else if (event.value._tag === 'Opened') onPrompt(event.value.prompt);
     else closePrompt(event.value.id);
   });
+}
+
+/**
+ * The desktop shell's own events (startup migrations, changelog). Main
+ * queues them until this attaches, so call it once the views are mounted.
+ */
+export function watchShellEvents(): void {
+  window.electronAPI.onAppEvent((event) => emit(...toDocumentEvent(event)));
 }

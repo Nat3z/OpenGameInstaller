@@ -12,7 +12,7 @@ import GameLaunchOverlay from '@/frontend/components/GameLaunchOverlay.svelte';
 import ConfigurationModal from '@/frontend/components/modal/ConfigurationModal.svelte';
 import NotificationSideView from '@/frontend/components/NotificationSideView.svelte';
 import StorePage from '@/frontend/components/StorePage.svelte';
-import { watchHostFeeds } from '@/frontend/lib/core/feeds';
+import { watchHostFeeds, watchShellEvents } from '@/frontend/lib/core/feeds';
 import { ogi } from '@/frontend/lib/core/ogi';
 import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { appState, loadPersistedState } from '@/frontend/lib/core/state.svelte';
@@ -153,6 +153,8 @@ onMount(async () => {
   logger.sync.info('App mounted, initializing stores');
   showNotificationSideView.set(false);
   loading = true;
+  // Host events have no replay: listen before waiting on anything.
+  watchHostFeeds();
   // Settings and install state gate everything else, so load them first. If
   // they cannot be read, stay on the main view rather than re-running setup
   // over an existing installation.
@@ -180,7 +182,7 @@ onMount(async () => {
     loadPersistedUpdateState().pipe(Effect.asVoid),
     'Failed to load persisted update state'
   );
-  watchHostFeeds();
+  watchShellEvents();
   // The host decides this when it starts its addon server.
   runDetached(
     ogi.effect.addons.securityCheck().pipe(
@@ -410,10 +412,9 @@ let iTriggeredIt = false;
 document.addEventListener('addon:update-available', (event) => {
   if (event instanceof CustomEvent) {
     const { detail } = event;
-    addonUpdates.update((value) => {
-      value.push(detail);
-      return value;
-    });
+    addonUpdates.update((value) =>
+      value.includes(detail) ? value : [...value, detail]
+    );
   }
 });
 document.addEventListener('addon:updated', (event) => {
@@ -522,6 +523,9 @@ document.addEventListener('migration:event:install-steam-addon', async () => {
 
 <RootPasswordGranter />
 <ConfirmPromptModal />
+<!-- Mounted while loading: the host's prompts and launch events arrive then. -->
+<ConfigurationModal />
+<GameManager />
 <Notifications />
 {#if !finishedOOBE}
   <OOBE
@@ -1089,8 +1093,6 @@ document.addEventListener('migration:event:install-steam-addon', async () => {
       </main>
     </div>
 
-    <ConfigurationModal />
-    <GameManager />
     <Debug />
     <NotificationSideView />
     <AppUpdateManager />

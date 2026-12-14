@@ -1,4 +1,11 @@
-import { AppSettings, Events, Tools } from '@ogi-sdk/core';
+import { isAbsolute } from 'node:path';
+import {
+  AppSettings,
+  Events,
+  isUnsafeDownloadLocation,
+  Tools,
+} from '@ogi-sdk/core';
+import { ValidationError } from '@ogi-sdk/errors';
 import type { Settings as SettingsValue } from '@ogi-sdk/protocol';
 import { Effect, Layer, Stream } from 'effect';
 import { Settings } from '../lib/settings-service';
@@ -10,8 +17,31 @@ import { addonHost } from './addons-host';
 import { games } from './games';
 import { Database } from './storage';
 
+/**
+ * The checks the wire schema can't make. Setup may rewrite anything under the
+ * download location, so it must be absolute and stay narrow.
+ */
+export const validateSettingsPatch = (
+  patch: Partial<SettingsValue>,
+  dataDir: string
+): Effect.Effect<void, ValidationError> => {
+  const location = patch.fileDownloadLocation;
+  const invalid = (message: string) =>
+    Effect.fail(
+      new ValidationError({ message, field: 'fileDownloadLocation' })
+    );
+  if (location === undefined) return Effect.void;
+  if (!isAbsolute(location))
+    return invalid('fileDownloadLocation must be an absolute path');
+  if (isUnsafeDownloadLocation(location, dataDir))
+    return invalid(
+      'fileDownloadLocation cannot contain the home or OpenGameInstaller data directory'
+    );
+  return Effect.void;
+};
+
 /** Settings and app state, straight from the shared ogi.sqlite. */
-const appSettings = () =>
+const appSettings = (dataDir: string) =>
   Layer.effect(
     AppSettings,
     Effect.gen(function* () {
@@ -20,7 +50,10 @@ const appSettings = () =>
       return {
         get: () => settings.get,
         // Readonly arrays on the wire, mutable rows in storage.
-        set: (patch) => settings.update(patch as Partial<SettingsRow>),
+        set: (patch) =>
+          validateSettingsPatch(patch, dataDir).pipe(
+            Effect.zipRight(settings.update(patch as Partial<SettingsRow>))
+          ),
         watch: () =>
           Effect.gen(function* () {
             const updates = Stream.fromQueue(yield* settings.subscribe);
@@ -64,7 +97,7 @@ const tools = (dataDir: string) =>
 /** Protocol services beyond the pipeline, for `hostServices`. */
 export const protocolServices = (dataDir: string) =>
   Layer.mergeAll(
-    appSettings(),
+    appSettings(dataDir),
     games(dataDir),
     tools(dataDir),
     addonHost

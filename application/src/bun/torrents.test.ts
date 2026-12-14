@@ -9,8 +9,6 @@ test('a qBittorrent torrent is adopted only for the same folder', () => {
   );
   expect(claimOf({ tags: '', save_path: '/dl/Game' }, folder)).toBe('adopt');
   // Anywhere else it is the user's, tagged or not.
-  expect(claimOf({ tags: 'ogi', save_path: '/other' }, folder)).toBe(
-    'foreign'
-  );
+  expect(claimOf({ tags: 'ogi', save_path: '/other' }, folder)).toBe('foreign');
   expect(claimOf({ tags: '', save_path: '/other' }, folder)).toBe('foreign');
 });

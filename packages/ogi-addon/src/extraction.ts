@@ -79,9 +79,15 @@ const waitForChildProcess = (
     };
     child.once('error', onError);
     child.once('close', onClose);
-    return Effect.sync(() => {
+    // An interrupt settles only once the child is gone, so nothing writes
+    // into a folder the caller is about to delete.
+    return Effect.async<void>((exited) => {
       cleanup();
-      if (child.exitCode === null && !child.killed) child.kill();
+      if (child.exitCode !== null || child.signalCode !== null)
+        return exited(Effect.void);
+      child.once('close', () => exited(Effect.void));
+      child.once('error', () => exited(Effect.void));
+      child.kill();
     });
   });
 
@@ -442,12 +448,17 @@ const extractArchiveEffect = (
     );
   });
 
-/** Promise-based archive extraction; the Effect pipeline stays internal. */
+/**
+ * Promise-based archive extraction; the Effect pipeline stays internal.
+ * Aborting `signal` stops the extractor and rejects once it has exited.
+ */
 export const extraction = (
   filePath: string,
   outputDir: string,
-  onProgress?: ExtractionProgressCallback
+  onProgress?: ExtractionProgressCallback,
+  signal?: AbortSignal
 ): Promise<void> =>
   Effect.runPromise(
-    logger.observe(extractArchiveEffect(filePath, outputDir, onProgress))
+    logger.observe(extractArchiveEffect(filePath, outputDir, onProgress)),
+    { signal }
   );

@@ -54,7 +54,9 @@ const once = await OGIClient.connect({ url, token });
 With `live`:
 
 - calls wait for a connection, then are sent **once**. A call in flight when
-  the socket drops fails with `Disconnected` and is never replayed.
+  the socket drops fails with `Disconnected` and is never replayed. A call
+  that finds no connection within `connectTimeout` (default 15 seconds)
+  fails with `Disconnected` too.
 - watches resubscribe after a drop and start over with a fresh `Snapshot`.
 - any other stream failure (the server ending it with an error) goes to the
   watch's `onError` (logged if you pass none) and is not retried.

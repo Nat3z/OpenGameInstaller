@@ -260,3 +260,15 @@ test('close ends the client: waiting calls fail, disconnected settles', async ()
   expect(((await waiting) as ProtocolError).tag).toBe('Disconnected');
   expect(await ogi.disconnected).toBe('Client closed');
 });
+
+test('a call with no connection fails after connectTimeout', async () => {
+  client = OGIClient.live({
+    credentials: Effect.fail('app not running'),
+    retryDelay: '20 millis',
+    connectTimeout: '100 millis',
+  });
+  const error = (await client.library
+    .launch({ appID: 1 })
+    .catch((e: ProtocolError) => e)) as ProtocolError;
+  expect(error.tag).toBe('Disconnected');
+});

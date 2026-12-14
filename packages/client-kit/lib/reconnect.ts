@@ -27,6 +27,11 @@ export type ReconnectOptions = Omit<OGIClientOptions, 'url' | 'token'> & {
   readonly credentials: Effect.Effect<Credentials, unknown>;
   /** Wait between attempts. Defaults to 1 second. */
   readonly retryDelay?: Duration.DurationInput;
+  /**
+   * Longest a call waits for a connection before failing with
+   * `Disconnected`. Defaults to 15 seconds.
+   */
+  readonly connectTimeout?: Duration.DurationInput;
 };
 
 type AnyMethod = (...args: unknown[]) => unknown;
@@ -34,9 +39,9 @@ type AnyMethod = (...args: unknown[]) => unknown;
 /**
  * A client that keeps itself connected until its scope closes.
  *
- * - Calls wait for a connection, then go out once. A call in flight when the
- *   socket drops fails with `Disconnected`; it is never re-sent, since the
- *   server may already have acted on it.
+ * - Calls wait for a connection (up to `connectTimeout`), then go out once.
+ *   A call in flight when the socket drops fails with `Disconnected`; it is
+ *   never re-sent, since the server may already have acted on it.
  * - Streams resubscribe on the next connection and start over with a fresh
  *   `Snapshot`. Any other failure (the server ending the stream with an
  *   error, a bad frame) reaches the consumer.
@@ -61,6 +66,14 @@ export const reconnect = (
         done === undefined
           ? Deferred.await(slot)
           : Effect.fail(disconnected(done))
+    );
+    // Streams wait as long as it takes; a call's caller is waiting on it.
+    const nextForCall = next.pipe(
+      Effect.timeoutFail({
+        duration: options.connectTimeout ?? '15 seconds',
+        onTimeout: () =>
+          disconnected(lastWarning ?? 'No connection to the server'),
+      })
     );
 
     const session = Effect.scoped(
@@ -144,7 +157,7 @@ export const reconnect = (
           def._tag === 'call'
             ? (...args) =>
                 Effect.flatMap(
-                  next,
+                  nextForCall,
                   (client) =>
                     on(client)(...args) as Effect.Effect<unknown, ProtocolError>
                 )

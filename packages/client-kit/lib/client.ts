@@ -126,7 +126,8 @@ export class OGIClient {
   }
 
   /**
-   * Stays connected until `close()`: calls wait for a connection, watches
+   * Stays connected until `close()`: calls wait for a connection (up to
+   * `connectTimeout`, then fail with `Disconnected`), watches
    * resubscribe after a drop (starting over with a fresh `Snapshot`), and a
    * call cut off mid-flight fails instead of being sent twice.
    */

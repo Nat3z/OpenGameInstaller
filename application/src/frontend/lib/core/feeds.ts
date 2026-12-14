@@ -4,7 +4,8 @@ import { ogi } from '@/frontend/lib/core/ogi';
 /**
  * Host feeds (`events.watch`, `library.watch`, `prompts.watch`) turned into
  * the document events the views already listen for. Watches resubscribe on
- * reconnect, so a restarted host just replays its open prompts.
+ * reconnect, so a restarted host replays its open prompts and the ones it
+ * lost are closed.
  */
 
 const emit = (name: string, detail?: unknown): void => {
@@ -49,12 +50,26 @@ const onLibraryChange = (change: LibraryChange): void => {
     emit('game:exit', { id: change.appID, managed: change.managed });
 };
 
+/** Prompts the host has open; a restarted host's snapshot drops dead ones. */
+const openPrompts = new Set<string>();
+
+const closePrompt = (id: string): void => {
+  openPrompts.delete(id);
+  emit('input-closed', { id });
+};
+
+// Not accepted: another client answered first (or the prompt is gone), so
+// this window just closes it.
 const reply = (
   id: string,
   answer: Parameters<typeof ogi.prompts.reply>[0]['answer']
-) => ogi.prompts.reply({ id, answer }).then(() => undefined);
+) =>
+  ogi.prompts.reply({ id, answer }).then(({ accepted }) => {
+    if (!accepted) closePrompt(id);
+  });
 
 const onPrompt = (prompt: Prompt): void => {
+  openPrompts.add(prompt.id);
   if (prompt._tag === 'Input') {
     emit('input-asked', {
       id: prompt.id,
@@ -84,8 +99,13 @@ export function watchHostFeeds(): void {
     if (event._tag === 'Update') onLibraryChange(event.value);
   });
   ogi.prompts.watch((event) => {
-    if (event._tag === 'Snapshot') event.value.forEach(onPrompt);
-    else if (event.value._tag === 'Opened') onPrompt(event.value.prompt);
-    else emit('input-closed', { id: event.value.id });
+    if (event._tag === 'Snapshot') {
+      // After a reconnect: what the old host had open and this one doesn't
+      // will never be answered.
+      const live = new Set(event.value.map((prompt) => prompt.id));
+      for (const id of [...openPrompts]) if (!live.has(id)) closePrompt(id);
+      event.value.forEach(onPrompt);
+    } else if (event.value._tag === 'Opened') onPrompt(event.value.prompt);
+    else closePrompt(event.value.id);
   });
 }

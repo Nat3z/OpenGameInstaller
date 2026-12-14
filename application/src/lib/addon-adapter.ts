@@ -217,21 +217,13 @@ export const addonCalls = (
             )
       )
     ),
+  // No deadline: setup writes into the game folder until the addon answers
+  // or stops (its socket closing fails the call). Failing earlier would let
+  // a retry or dismiss act on files the addon is still writing.
   setup: (addonId, data, onProgress) =>
     addon(addonId).pipe(
       Effect.flatMap((connection) =>
         connection.deferred('setup', [data], onProgress)
-      ),
-      Effect.raceFirst(
-        addonDeadline(
-          addonId,
-          '30 minutes',
-          () =>
-            new AddonError({
-              message: 'Addon did not finish setup',
-              addonName: addonId,
-            })
-        )
       ),
       Effect.map((reply) => reply as SetupEventResponse),
       Effect.mapError(

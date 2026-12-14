@@ -511,12 +511,17 @@ export const addonHost = Layer.scoped(
               links,
               (raw) =>
                 Effect.tryPromise({
-                  try: () =>
-                    rm(pathOf(parseAddonLink(raw)), {
+                  try: async () => {
+                    const link = parseAddonLink(raw);
+                    // A `local:` link is the user's own folder (a dev
+                    // checkout), never ours to delete.
+                    if (link.kind === 'local') return;
+                    await rm(pathOf(link), {
                       recursive: true,
                       force: true,
                       maxRetries: 5,
-                    }),
+                    });
+                  },
                   catch: (cause) =>
                     addonError(
                       `Failed to clean addon ${raw}: ${String(cause)}`

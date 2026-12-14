@@ -1,9 +1,15 @@
 import { Database as Sqlite } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LibraryStore } from '@ogi-sdk/core';
+import { LibraryStore, writeManifests } from '@ogi-sdk/core';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect } from 'effect';
 import { AppDatabase } from '../lib/database/database.js';
@@ -63,4 +69,53 @@ test('opens the desktop profile without rewriting it', async () => {
   expect(reopened.getSettings()).toEqual(before);
   expect(reopened.listGames()).toEqual(games);
   after.close();
+});
+
+test('startup only adds to the library and never touches game folders', async () => {
+  scratch = mkdtempSync(join(tmpdir(), 'ogi-profile-'));
+  const directory = join(scratch, 'profile');
+  const downloads = join(scratch, 'games');
+  const installed = join(downloads, 'Installed');
+  mkdirSync(directory);
+  mkdirSync(installed, { recursive: true });
+  writeFileSync(join(installed, 'game.exe'), 'x');
+  const game = (appID: number, cwd: string) => ({
+    appID,
+    name: `Game ${appID}`,
+    version: '1.0.0',
+    cwd,
+    launchExecutable: 'game.exe',
+    capsuleImage: '',
+    coverImage: '',
+    storefront: 'steam',
+    addonsource: 'test',
+  });
+  const desktop = new Sqlite(join(directory, 'ogi.sqlite'));
+  const seeded = new AppDatabase(drizzle(desktop), migrations);
+  prepareProfile(directory, seeded);
+  seeded.updateSettings({ fileDownloadLocation: downloads });
+  // One game on disk, one whose folder is gone (an unplugged drive).
+  seeded.saveGame(game(1, installed));
+  seeded.saveGame(game(2, join(scratch, 'unplugged', 'Missing')));
+  // A crash mid-removal leaves the row staged; it must come back.
+  seeded.saveGame(game(3, installed));
+  seeded.stageGameRemoval(3);
+  desktop.close();
+  // A manifest for a game the library doesn't know yet.
+  const found = join(downloads, 'Found');
+  mkdirSync(found);
+  await Effect.runPromise(writeManifests(Effect.succeed([game(4, found)])));
+
+  // Twice, like a restart after a kill.
+  for (let run = 0; run < 2; run++) {
+    const games = await Effect.runPromise(
+      Effect.flatMap(LibraryStore, (library) => library.list).pipe(
+        Effect.provide(storage(directory)),
+        Effect.scoped
+      )
+    );
+    expect(games.map((g) => g.appID).sort()).toEqual([1, 2, 3, 4]);
+  }
+  expect(readdirSync(downloads).sort()).toEqual(['Found', 'Installed']);
+  expect(readdirSync(installed)).toContain('game.exe');
 });

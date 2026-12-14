@@ -1,3 +1,4 @@
+import { join, resolve } from 'node:path';
 import type { AddonConnection, AddonServer } from '@ogi-sdk/addon-server';
 import type {
   ConfigurationFile,
@@ -7,7 +8,6 @@ import type {
 import type { AddonCallsShape, AddonsShape } from '@ogi-sdk/core';
 import { AddonError, formatError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { join, resolve } from 'node:path';
 import { type Context, Effect } from 'effect';
 import { buildDefaultConfig } from './addon-config.js';
 import { normalizeAddonLink, parseAddonLink } from './addon-links.js';

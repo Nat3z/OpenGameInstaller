@@ -136,7 +136,10 @@ export const AddonsGroup = group('addons', {
    * `AddonUpdateAvailable` since the host started, minus `AddonUpdated`.
    * Events have no replay, so a client reads this on connect.
    */
-  pendingUpdates: call({ params: Schema.Void, result: Schema.Array(Schema.String) }),
+  pendingUpdates: call({
+    params: Schema.Void,
+    result: Schema.Array(Schema.String),
+  }),
   /** Reinstalls the given addons from scratch. */
   clean: call({ params: Links, result: Schema.Void }),
   /** Deletes an installed addon and removes it from settings. */

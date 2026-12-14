@@ -2,15 +2,7 @@ import type { LibraryInfo } from '@ogi-sdk/connect';
 import { LibraryError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { LaunchErrorTags, LibraryGroup } from '@ogi-sdk/protocol';
-import {
-  Context,
-  Data,
-  Effect,
-  FiberSet,
-  Layer,
-  Option,
-  Stream,
-} from 'effect';
+import { Context, Data, Effect, FiberSet, Layer, Option, Stream } from 'effect';
 import { Events } from '../events/events';
 import { Library } from '../library/library';
 import { Prompts } from '../prompts/prompts';

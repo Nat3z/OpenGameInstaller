@@ -187,12 +187,17 @@ export const games = (dataDir: string) =>
 
       // ---- background removals ---------------------------------------------
       // Snapshots outlive a client so a reload can re-query them; the scope
-      // waits for running deletions before the host exits.
+      // waits for running deletions before the host exits, but only for a
+      // while: the shell kills the host after 30s, which would orphan the
+      // addons that stop after this. The next start finishes the rest (its
+      // claimed folder is a leftover removal).
       const removals = new Map<string, GameRemoval>();
       const progress = yield* PubSub.unbounded<ReadonlyArray<GameRemoval>>();
       const running = yield* Effect.makeSemaphore(Number.MAX_SAFE_INTEGER);
       yield* Effect.addFinalizer(() =>
-        running.withPermits(Number.MAX_SAFE_INTEGER)(Effect.void)
+        running
+          .withPermits(Number.MAX_SAFE_INTEGER)(Effect.void)
+          .pipe(Effect.timeout('20 seconds'), Effect.ignore)
       );
       let sequence = 0;
       const publishRemovals = Effect.suspend(() =>

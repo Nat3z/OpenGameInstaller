@@ -17,6 +17,18 @@ import { nativeSetup } from './setup';
 import { Database, downloadRoots, Settings, storage } from './storage';
 import { withTorrents } from './torrents';
 
+/**
+ * Keeps Windows awake (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) until stdin
+ * closes, which a crashed host does too. Encoded to dodge argument quoting;
+ * the flags are an int since PowerShell reads 0x80000001 as a negative Int32.
+ */
+const WINDOWS_AWAKE = Buffer.from(
+  `$k = Add-Type -Name Power -Namespace Ogi -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(int flags);'
+[void]$k::SetThreadExecutionState(0x80000001)
+[void][Console]::In.ReadToEnd()`,
+  'utf16le'
+).toString('base64');
+
 const sleepLock = Layer.scoped(
   SleepLock,
   Effect.gen(function* () {
@@ -45,6 +57,17 @@ const sleepLock = Layer.scoped(
             );
           } else if (process.platform === 'darwin') {
             lock = Bun.spawn(['caffeinate', '-i', '-w', String(process.pid)]);
+          } else if (process.platform === 'win32') {
+            lock = Bun.spawn(
+              [
+                'powershell.exe',
+                '-NoProfile',
+                '-NonInteractive',
+                '-EncodedCommand',
+                WINDOWS_AWAKE,
+              ],
+              { stdin: 'pipe', stdout: 'ignore', stderr: 'ignore' }
+            );
           }
         }).pipe(Effect.ignore),
     };

@@ -121,6 +121,9 @@ export class PipelineConfig extends Context.Tag('@ogi-sdk/core/PipelineConfig')<
 
 // ---- files on disk ------------------------------------------------------------
 
+/** Archives the pipeline extracts itself (tar covers .tar.gz and friends). */
+export type ArchiveKind = 'rar' | 'zip' | '7z' | 'tar';
+
 /**
  * Adapter: the setup's filesystem steps. All paths are checked by the host
  * to sit under a download root before anything is moved or deleted.
@@ -143,7 +146,7 @@ export type SetupFilesShape = {
   ) => Effect.Effect<string, FileSystemError>;
   readonly findArchive: (
     path: string,
-    kind: 'rar' | 'zip' | '7z' | 'tar'
+    kind: ArchiveKind
   ) => Effect.Effect<string | null, FileSystemError>;
   /**
    * Extracts, leaving the archive (the pipeline removes it once the next step
@@ -250,7 +253,7 @@ export type DownloadRecord = {
    * the update fully succeeds, restored on any failure or cancel.
    */
   readonly staged?: string;
-  /** The folder a ZIP was extracted into; removed on cancel. */
+  /** The folder a non-RAR archive was extracted into; removed on cancel. */
   readonly extracted?: string;
   readonly error?: string;
   readonly retryCount: number;
@@ -263,8 +266,7 @@ export type DownloadRecord = {
  */
 export type PipelineStep =
   | 'download'
-  | 'extract-rar'
-  | 'extract-zip'
+  | `extract-${ArchiveKind}`
   | 'setup'
   | 'redistributables';
 

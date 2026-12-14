@@ -15,6 +15,7 @@ import { EventsLive } from '../events/events';
 import { LibraryLive, LibraryStore } from '../library/library';
 import {
   AddonCalls,
+  type ArchiveKind,
   Debrid,
   type DownloadRecord,
   type DownloadRequest,
@@ -62,6 +63,8 @@ type Options = {
   /** Saving a record at this step fails (a full disk, say). */
   saveFailsAt?: DownloadRecord['step'];
   records?: DownloadRecord[];
+  /** An archive debrid's download holds, beside the zip every folder has. */
+  archive?: { kind: ArchiveKind; name: string };
 };
 
 const harness = (options: Options = {}) => {
@@ -144,7 +147,13 @@ const harness = (options: Options = {}) => {
         Effect.sync(() => void calls.push(`discard:${folder}`)),
       contentRoot: (directory) => Effect.succeed(`${directory}/Game`),
       findArchive: (path, kind) =>
-        Effect.succeed(kind === 'zip' ? `${path}/game.zip` : null),
+        Effect.succeed(
+          kind === 'zip'
+            ? `${path}/game.zip`
+            : kind === options.archive?.kind
+              ? `${path}/${options.archive.name}`
+              : null
+        ),
       extract: (_, archive, output) =>
         Effect.sync(() => {
           calls.push(`extract:${archive}`);
@@ -325,6 +334,28 @@ describe('pipeline', () => {
       'install:Game',
     ]);
     await h.runtime.dispose();
+  });
+
+  test('real-debrid: a 7z or tar extracts into its own folder before setup', async () => {
+    for (const [kind, name] of [
+      ['7z', 'game.7z.001'],
+      ['tar', 'game.tar.gz'],
+    ] as const) {
+      const h = harness({ torrents: 'realdebrid', archive: { kind, name } });
+      const id = await h.pipeline((p) =>
+        p.enqueue({ appID: 7, request: magnet })
+      );
+      await h.until(id, (d) => d.status === 'completed');
+      expect(h.calls).toEqual([
+        'debrid:realdebrid',
+        'direct:/dl/Game/game.zip',
+        `extract:/dl/Game/${name}`,
+        `remove:/dl/Game/${name}`,
+        'setup:/dl/Game/game/Game/',
+        'install:Game',
+      ]);
+      await h.runtime.dispose();
+    }
   });
 
   test('an update stages old files before extracting the new ones', async () => {

@@ -28,6 +28,7 @@ import { Library } from '../library/library';
 import { type Implementation, implement } from '../server/router';
 import {
   AddonCalls,
+  type ArchiveKind,
   Debrid,
   type DebridService,
   type DownloadRecord,
@@ -37,6 +38,7 @@ import {
   type FileJob,
   Installer,
   PipelineConfig,
+  type PipelineStep,
   SetupFiles,
   SleepLock,
 } from './adapters';
@@ -111,6 +113,15 @@ export type PipelineServices =
   | SleepLock;
 
 const newId = (): string => Math.random().toString(36).slice(2, 12);
+
+/** What a non-RAR archive's extraction folder drops from its name. */
+const ARCHIVE_SUFFIX =
+  /\.(?:zip|7z(?:\.0*1)?|tar(?:\.(?:gz|xz|bz2))?|tgz|txz|tbz2)$/i;
+
+const archiveOf = (step: PipelineStep): ArchiveKind | undefined =>
+  step.startsWith('extract-')
+    ? (step.slice('extract-'.length) as ArchiveKind)
+    : undefined;
 
 const failure = (id: string, message: string): DownloadError =>
   new DownloadError({ message, downloadId: id });
@@ -362,12 +373,15 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           };
           if (record.debrid === 'torbox' || record.debrid === 'premiumize')
             return { ...record, step: 'extract-zip' as const };
-          if (record.debrid === 'realdebrid' || record.debrid === 'alldebrid') {
-            const rar = yield* files
-              .findArchive(folderOf(record.path), 'rar')
-              .pipe(Effect.orElseSucceed(() => null));
-            if (rar) return { ...record, step: 'extract-rar' as const };
-          }
+          // Debrid hands back the torrent's own files, often archives.
+          if (record.debrid === 'realdebrid' || record.debrid === 'alldebrid')
+            for (const kind of ['rar', '7z', 'tar'] as const) {
+              const archive = yield* files
+                .findArchive(folderOf(record.path), kind)
+                .pipe(Effect.orElseSucceed(() => null));
+              if (archive)
+                return { ...record, step: `extract-${kind}` as const };
+            }
           // Torrents land in a wrapper folder; hand the addon the real root.
           const path = isLocalTorrent(record)
             ? `${yield* files.contentRoot(folderOf(record.path)).pipe(Effect.orElseSucceed(() => folderOf(record.path)))}/`
@@ -375,7 +389,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           return { ...record, path, step: 'setup' as const };
         });
 
-      const extract = (record: DownloadRecord, kind: 'rar' | 'zip') =>
+      const extract = (record: DownloadRecord, kind: ArchiveKind) =>
         Effect.gen(function* () {
           const archive =
             (yield* files
@@ -385,8 +399,13 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             return yield* failure(record.id, `No ${kind} archive to extract`);
           yield* show(record, 'extracting');
           yield* log(record.id, `Extracting ${nameOf(archive)}...`);
-          const output =
-            kind === 'zip' ? archive.replace(/\.zip$/i, '') : folderOf(archive);
+          // A RAR extracts beside its parts, where an update's `old_files`
+          // may also live, so that folder is left alone on cancel. The rest
+          // extract into their own folder, which a cancel removes.
+          const beside = kind === 'rar';
+          const output = beside
+            ? folderOf(archive)
+            : archive.replace(ARCHIVE_SUFFIX, '');
           // Extraction fails transiently while antivirus scans the archive.
           const extracted = yield* files
             .extract(record.id, archive, output)
@@ -394,21 +413,17 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               Effect.retry({ times: 2 }),
               Effect.mapError((error) => failure(record.id, error.message))
             );
-          // ZIPs commonly wrap everything in one folder.
-          const root =
-            kind === 'zip'
-              ? yield* files
-                  .contentRoot(extracted)
-                  .pipe(Effect.orElseSucceed(() => extracted))
-              : extracted;
+          // Archives commonly wrap everything in one folder.
+          const root = beside
+            ? extracted
+            : yield* files
+                .contentRoot(extracted)
+                .pipe(Effect.orElseSucceed(() => extracted));
           return {
             record: {
               ...record,
               path: `${root.replace(/[/\\]+$/, '')}/`,
-              // A ZIP extracts into its own folder, which a cancel removes. A
-              // RAR extracts beside its parts, where an update's `old_files`
-              // may also live, so that folder is left alone.
-              extracted: kind === 'zip' ? output : undefined,
+              extracted: beside ? undefined : output,
               step: 'setup' as const,
             },
             archive,
@@ -620,11 +635,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               return yield* failure(record.id, outcome.error);
             record = yield* save(yield* afterDownload(record));
           }
-          if (record.step === 'extract-rar' || record.step === 'extract-zip') {
-            const done = yield* extract(
-              record,
-              record.step === 'extract-rar' ? 'rar' : 'zip'
-            );
+          const archive = archiveOf(record.step);
+          if (archive) {
+            const done = yield* extract(record, archive);
             // Saved before the archive goes: a restart in between still finds
             // it and extracts again instead of failing on a missing archive.
             record = yield* save(done.record);

@@ -229,9 +229,11 @@ const countRegularFiles = async (directory: string): Promise<number> => {
   return total;
 };
 
+/** Moves `sourceDir` into `destinationDir`, stopping between entries on abort. */
 const mergeDirectory = async (
   sourceDir: string,
   destinationDir: string,
+  signal: AbortSignal,
   onFileMoved?: () => void
 ): Promise<void> => {
   const destinationStat = await fsAsync
@@ -243,10 +245,11 @@ const mergeDirectory = async (
   await fsAsync.mkdir(destinationDir, { recursive: true });
   const entries = await fsAsync.readdir(sourceDir, { withFileTypes: true });
   for (const entry of entries) {
+    signal.throwIfAborted();
     const source = join(sourceDir, entry.name);
     const destination = join(destinationDir, entry.name);
     if (entry.isDirectory()) {
-      await mergeDirectory(source, destination, onFileMoved);
+      await mergeDirectory(source, destination, signal, onFileMoved);
       await fsAsync.rm(source, { recursive: true, force: true });
       continue;
     }
@@ -423,12 +426,15 @@ const extractArchiveEffect = (
       );
       // Move staged files into the output directory, reporting per-file
       // progress so big games don't look stuck after extraction finishes.
-      yield* Effect.tryPromise({
-        try: async () => {
+      // An interrupt stops between entries and waits for the one in flight,
+      // so nothing moves after the caller is told it stopped.
+      yield* Effect.async<void, FileSystemError>((resume) => {
+        const controller = new AbortController();
+        const move = async (): Promise<void> => {
           const totalFiles = await countRegularFiles(stagingDir).catch(() => 0);
           reportProgress(onProgress, totalFiles > 0 ? 0 : null, 'moving');
           let movedFiles = 0;
-          await mergeDirectory(stagingDir, outputDir, () => {
+          await mergeDirectory(stagingDir, outputDir, controller.signal, () => {
             movedFiles++;
             if (totalFiles > 0) {
               reportProgress(
@@ -438,13 +444,24 @@ const extractArchiveEffect = (
               );
             }
           });
-        },
-        catch: (cause) =>
-          new FileSystemError({
-            message: `Failed to move extracted files: ${String(cause)}`,
-            path: outputDir,
-            cause,
-          }),
+        };
+        const settled = move().then(
+          () => resume(Effect.void),
+          (cause) =>
+            resume(
+              Effect.fail(
+                new FileSystemError({
+                  message: `Failed to move extracted files: ${String(cause)}`,
+                  path: outputDir,
+                  cause,
+                })
+              )
+            )
+        );
+        return Effect.promise(() => {
+          controller.abort();
+          return settled;
+        });
       });
       reportProgress(onProgress, 1, 'moving');
     }).pipe(

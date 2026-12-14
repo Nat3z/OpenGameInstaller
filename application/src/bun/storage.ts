@@ -48,6 +48,31 @@ const downloadStore = Layer.effect(
   }))
 );
 
+/**
+ * One manifest per app ID. A copied game folder repeats its ID: the library's
+ * current folder wins, otherwise the first one found. Never fatal, since the
+ * host would only restart into the same folders.
+ */
+const uniqueGames = (
+  db: AppDatabase,
+  games: readonly LibraryInfo[]
+): Effect.Effect<LibraryInfo[]> =>
+  Effect.gen(function* () {
+    const byId = new Map<number, LibraryInfo>();
+    for (const game of games) {
+      const kept = byId.get(game.appID);
+      if (!kept) {
+        byId.set(game.appID, game);
+        continue;
+      }
+      if (db.getGame(game.appID)?.cwd === game.cwd) byId.set(game.appID, game);
+      yield* Effect.logWarning(
+        `App ${game.appID} has manifests in both ${kept.cwd} and ${game.cwd}; using ${byId.get(game.appID)?.cwd}`
+      );
+    }
+    return [...byId.values()];
+  });
+
 const importManifests = (db: AppDatabase, games: readonly LibraryInfo[]) => {
   // The library is shared with the desktop app, so scans only add games.
   // A delayed manifest write must not undo an install or update; a moved
@@ -114,11 +139,10 @@ export const storage = (
         db.getSettings().fileDownloadLocation,
         ...roots,
       ]);
-      const games = found.map(({ game }) => game);
-      if (new Set(games.map((game) => game.appID)).size !== games.length)
-        return yield* onError(
-          'Duplicate app IDs in game folders. Select a single installation of each game.'
-        );
+      const games = yield* uniqueGames(
+        db,
+        found.map(({ game }) => game)
+      );
       yield* Effect.try({
         try: () => db.transaction(() => importManifests(db, games)),
         catch: onError,

@@ -9,8 +9,8 @@ import {
 } from '../server/router';
 
 /**
- * Adapter: the running addons. The Electron host backs it with its
- * in-process addon server; core never opens a socket to itself.
+ * Adapter: the running addons. The desktop's Bun host backs it with its
+ * private addon server; core never opens a socket to itself.
  */
 export type AddonsShape = {
   readonly list: Effect.Effect<ConnectedAddon[]>;

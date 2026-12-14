@@ -11,8 +11,9 @@ import { type Implementation, implement } from '../server/router';
 const logger = createLogger(LOGGER_PREFIXES.core);
 
 /**
- * Adapter: runs every addon's `launch-app` hook for a game. The Electron host
- * calls its in-process addon server; fails with the first hook's error.
+ * Adapter: runs every addon's `launch-app` hook for a game. The desktop's
+ * Bun host asks its addon server; every hook runs, and the errors of all
+ * that failed come back together.
  */
 export type LaunchHooksShape = {
   readonly run: (

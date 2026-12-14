@@ -11,9 +11,9 @@ export type StagedRemoval = {
 };
 
 /**
- * Adapter: where library rows live. The Electron host backs it with
- * better-sqlite3; a headless host could use bun:sqlite with the same SQL.
- * This is the only part of the library a host implements.
+ * Adapter: where library rows live. The desktop's Bun host backs it with
+ * bun:sqlite (ogi.sqlite). This is the only part of the library a host
+ * implements.
  */
 export type LibraryStoreShape = {
   readonly get: (

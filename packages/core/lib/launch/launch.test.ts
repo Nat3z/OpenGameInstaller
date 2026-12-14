@@ -131,7 +131,7 @@ describe('Launcher', () => {
         return yield* Effect.flip((yield* Launcher).launch(1));
       }).pipe(Effect.scoped, Effect.provide(layer))
     );
-    expect(error.message).toBe('Launch cancelled');
+    expect(error._tag).toBe('LaunchCancelled');
     expect(calls).toEqual(['hook:pre']);
   });
 
@@ -192,7 +192,7 @@ describe('Launcher', () => {
         return yield* Effect.flip(launcher.launch(1));
       }).pipe(Effect.provide(layer))
     );
-    expect(error.message).toBe('Game is already running');
+    expect(error._tag).toBe('GameAlreadyRunning');
     expect(calls).toEqual(['hook:pre', 'start:1']);
   });
 

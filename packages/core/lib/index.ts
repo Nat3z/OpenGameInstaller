@@ -29,8 +29,10 @@ export {
 } from './events/events';
 // Launch
 export {
+  GameAlreadyRunning,
   GameRunner,
   type GameRunnerShape,
+  LaunchCancelled,
   Launcher,
   type LauncherShape,
   LaunchHandlers,

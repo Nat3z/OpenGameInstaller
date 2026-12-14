@@ -129,6 +129,14 @@ export const SteamShortcutResult = Schema.Union(
 );
 export type SteamShortcutResult = typeof SteamShortcutResult.Type;
 
+/** Error tags `library.launch` fails with, so clients need not match text. */
+export const LaunchErrorTags = {
+  /** The user declined to launch after a pre hook failed. */
+  Cancelled: 'LaunchCancelled',
+  /** The game, or its pre or post hooks, is already running. */
+  AlreadyRunning: 'GameAlreadyRunning',
+} as const;
+
 export const LibraryGroup = group('library', {
   /** Every game, most recently launched first. */
   list: call({ params: Schema.Void, result: Schema.Array(LibraryEntry) }),
@@ -144,7 +152,8 @@ export const LibraryGroup = group('library', {
   /**
    * Runs pre hooks, starts the game; post hooks run when it exits.
    * `wrapper` is a Steam launch command (`... waitforexitandrun ...`) to run
-   * the game under; `env` is added to the game's environment.
+   * the game under; `env` is added to the game's environment. Fails with a
+   * `LaunchErrorTags` tag, or `LibraryError`.
    */
   launch: call({
     params: Schema.Struct({

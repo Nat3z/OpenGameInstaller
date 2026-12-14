@@ -141,8 +141,8 @@ a `Secret` prompt.
 
 ```
 Launcher.launch(appID)
-  pre hooks ── fail? ── Prompts: "Launch anyway?" ── no → LibraryError
-  claimHooks(appID)        // this session is "managed"
+  claimHooks(appID)        // this session is "managed"; taken → GameAlreadyRunning
+  pre hooks ── fail? ── Prompts: "Launch anyway?" ── no → LaunchCancelled
   GameRunner.start(appID)  // host adapter: umu / legacy spawn
   ...game exits → Exited { managed: true } → post hooks
 ```

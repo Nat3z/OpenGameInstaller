@@ -1,8 +1,16 @@
 import type { LibraryInfo } from '@ogi-sdk/connect';
 import { LibraryError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { LibraryGroup } from '@ogi-sdk/protocol';
-import { Context, Effect, FiberSet, Layer, Option, Stream } from 'effect';
+import { LaunchErrorTags, LibraryGroup } from '@ogi-sdk/protocol';
+import {
+  Context,
+  Data,
+  Effect,
+  FiberSet,
+  Layer,
+  Option,
+  Stream,
+} from 'effect';
 import { Events } from '../events/events';
 import { Library } from '../library/library';
 import { Prompts } from '../prompts/prompts';
@@ -49,6 +57,14 @@ export class GameRunner extends Context.Tag('@ogi-sdk/core/GameRunner')<
   GameRunnerShape
 >() {}
 
+export class LaunchCancelled extends Data.TaggedError(
+  LaunchErrorTags.Cancelled
+)<{ readonly message: string; readonly gameId: number }> {}
+
+export class GameAlreadyRunning extends Data.TaggedError(
+  LaunchErrorTags.AlreadyRunning
+)<{ readonly message: string; readonly gameId: number }> {}
+
 /**
  * The launch flow every frontend shares:
  *   pre hooks -> (on failure, ask whether to launch anyway) -> start
@@ -58,7 +74,11 @@ export type LauncherShape = {
   readonly launch: (
     appID: number,
     options?: LaunchOptions
-  ) => Effect.Effect<void, LibraryError, Library | Prompts>;
+  ) => Effect.Effect<
+    void,
+    LibraryError | LaunchCancelled | GameAlreadyRunning,
+    Library | Prompts
+  >;
   /** Runs one stage's hooks without launching (hook-only Steam launches). */
   readonly hooks: (
     appID: number,
@@ -141,12 +161,10 @@ export const LaunchLive: Layer.Layer<
             })
           );
           if (answer._tag !== 'Confirm' || !answer.confirmed) {
-            return yield* Effect.fail(
-              new LibraryError({
-                message: 'Launch cancelled',
-                gameId: game.appID,
-              })
-            );
+            return yield* new LaunchCancelled({
+              message: 'Launch cancelled',
+              gameId: game.appID,
+            });
           }
         }
 
@@ -183,12 +201,10 @@ export const LaunchLive: Layer.Layer<
           // Claimed before the hooks so a second launch (or a running
           // desktop session) can't share, then drop, this session's hooks.
           if (!(yield* library.claimHooks(appID)))
-            return yield* Effect.fail(
-              new LibraryError({
-                message: 'Game is already running',
-                gameId: appID,
-              })
-            );
+            return yield* new GameAlreadyRunning({
+              message: 'Game is already running',
+              gameId: appID,
+            });
           yield* startClaimed(game, options).pipe(
             // Whatever stops the launch (hooks, cancel, runner) frees the
             // claim; a game that did start keeps it (`releaseHooks` only drops

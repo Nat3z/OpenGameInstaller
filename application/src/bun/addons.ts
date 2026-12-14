@@ -292,7 +292,7 @@ export const addonRuntime = (directory: string) =>
         });
       return Context.make(
         Addons,
-        addonAdapter(() => server, database)
+        addonAdapter(() => server, database, root)
       ).pipe(
         Context.add(AddonRuntime, {
           server,

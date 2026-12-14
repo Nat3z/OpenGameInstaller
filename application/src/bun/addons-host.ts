@@ -347,6 +347,19 @@ export const addonHost = Layer.scoped(
         );
     });
 
+    // Events have no replay, so `pendingUpdates` keeps what is still behind
+    // for clients that connect later. Subscribed before the check publishes.
+    const pending = new Set<string>();
+    const published = yield* events.subscribe;
+    yield* Effect.forkScoped(
+      Effect.forever(
+        Effect.map(published.take, (event) => {
+          if (event._tag === 'AddonUpdateAvailable') pending.add(event.addon);
+          else if (event._tag === 'AddonUpdated') pending.delete(event.addon);
+        })
+      )
+    );
+
     // Like the desktop's startup check: tell clients what is behind, then
     // update those addons in the background. Offline just skips it.
     yield* Effect.forkScoped(
@@ -502,6 +515,8 @@ export const addonHost = Layer.scoped(
         }),
 
       update: () => update,
+
+      pendingUpdates: () => Effect.sync(() => [...pending]),
 
       clean: ({ links }) =>
         Effect.gen(function* () {

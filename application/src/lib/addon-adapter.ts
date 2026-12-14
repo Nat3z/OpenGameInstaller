@@ -7,8 +7,10 @@ import type {
 import type { AddonCallsShape, AddonsShape } from '@ogi-sdk/core';
 import { AddonError, formatError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { join, resolve } from 'node:path';
 import { type Context, Effect } from 'effect';
 import { buildDefaultConfig } from './addon-config.js';
+import { normalizeAddonLink, parseAddonLink } from './addon-links.js';
 import { addonDeadline, REPLY_TIMEOUT } from './addon-prompts.js';
 import type { Database } from './database-service.js';
 import type { AddonConfigValues } from './state.js';
@@ -62,14 +64,45 @@ const configureOne = (
     } else yield* logger.warn(`[addons] ${id} rejected its settings`);
   });
 
-const describe = (connection: AddonConnection) => {
+/**
+ * Each addon folder's settings link, normalized like the host's update
+ * events, so a client can tell which addon an `AddonUpdateAvailable` means.
+ */
+const linksByFolder = (
+  database: Context.Tag.Service<Database>,
+  root: string
+): Effect.Effect<Map<string, string>> =>
+  database.settings.get.pipe(
+    Effect.map(({ addons }) => {
+      const folders = new Map<string, string>();
+      for (const raw of addons) {
+        try {
+          const link = parseAddonLink(normalizeAddonLink(raw));
+          const folder =
+            link.kind === 'local' ? link.path : join(root, link.addonName);
+          folders.set(resolve(folder), link.normalized);
+        } catch {
+          // a bad link has no folder to match
+        }
+      }
+      return folders;
+    }),
+    Effect.orElseSucceed(() => new Map<string, string>())
+  );
+
+const describe = (
+  connection: AddonConnection,
+  links: ReadonlyMap<string, string>
+) => {
   const info = connection.addonInfo;
+  const folder = connection.filePath;
   return info
     ? {
         id: info.id,
         name: info.name,
         version: info.version,
         description: info.description,
+        link: folder ? links.get(resolve(folder)) : undefined,
         storefronts: info.storefronts ?? [],
         events: connection.eventsAvailable.map(String),
         configTemplate: connection.configTemplate,
@@ -91,10 +124,14 @@ export const readyAddon = (
     )
   );
 
-/** The desktop can replace its addon server while the adapter stays live. */
+/**
+ * The desktop can replace its addon server while the adapter stays live.
+ * `root` is where installed (non-`local:`) addons have their folders.
+ */
 export const addonAdapter = (
   getAddonServer: () => AddonServer,
-  database: Context.Tag.Service<Database>
+  database: Context.Tag.Service<Database>,
+  root: string
 ): AddonsShape => ({
   // Connected addons as they are now; listing never waits on a config.
   // Each one is made ready in the background for the next request.
@@ -110,9 +147,10 @@ export const addonAdapter = (
         }
       )
     ).pipe(
-      Effect.as(
+      Effect.zipRight(linksByFolder(database, root)),
+      Effect.map((links) =>
         connections.flatMap((connection) => {
-          const addon = describe(connection);
+          const addon = describe(connection, links);
           return addon ? [addon] : [];
         })
       )
@@ -125,7 +163,8 @@ export const addonAdapter = (
       if (!connection) return Effect.succeed(null);
       // Read after `ready`: configuring is what announces the events.
       return readyAddon(getAddonServer(), database, connection).pipe(
-        Effect.map(() => describe(connection))
+        Effect.zipRight(linksByFolder(database, root)),
+        Effect.map((links) => describe(connection, links))
       );
     }),
   call: (addonId, event, args) =>

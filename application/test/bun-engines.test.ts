@@ -128,16 +128,21 @@ test('a symlinked parent cannot redirect a download outside the root', async () 
   expect(requests).toHaveLength(0);
 });
 
-test('a target that cannot be replaced restores the ones before it', async () => {
+test('a target that cannot be replaced undoes the ones before it', async () => {
   const engines = await runtime.runPromise(Engines);
   const small = file('small');
+  const fresh = { ...file('small'), path: join(root, 'fresh') };
   const blocked = { ...file('small'), path: join(root, 'blocked') };
   await Bun.write(small.path, 'existing');
   await mkdir(join(blocked.path, 'inside'), { recursive: true });
-  const { done } = await runtime.runPromise(engines.direct([small, blocked]));
+  const { done } = await runtime.runPromise(
+    engines.direct([small, fresh, blocked])
+  );
   expect((await runtime.runPromise(done))._tag).toBe('Failed');
   expect(await Bun.file(small.path).text()).toBe('existing');
+  // A target that did not exist before is gone again, back in its part.
   expect(
     (await readdir(root)).filter((name) => !name.includes('.ogi-part')).sort()
   ).toEqual(['blocked', 'small']);
+  expect(await Bun.file(partOf(fresh.path)).text()).toBe('small');
 });

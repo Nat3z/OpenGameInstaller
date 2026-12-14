@@ -100,8 +100,8 @@ class Transfer {
 
   async run(files: readonly FileJob[]): Promise<EngineOutcome> {
     const staged = new Map<string, string>();
-    /** Targets already swapped out, with where the original went. */
-    const replaced = new Map<string, string>();
+    /** Targets already swapped in, with where the original (if any) went. */
+    const swapped: { target: string; part: string; backup?: string }[] = [];
     let completedBytes = 0;
     let roots: readonly string[] = [];
     try {
@@ -133,8 +133,9 @@ class Transfer {
       }
 
       // A failed HTTP response must never replace a working installation,
-      // so targets are all replaced or none: each one is set aside first
-      // and put back if a later one fails or the download is cancelled.
+      // so targets are all replaced or none: each original is set aside
+      // first, and if a later one fails or the download is cancelled, every
+      // new file goes back to its part and the originals return.
       while (this.paused) await this.paused.promise;
       if (this.stop) return { _tag: 'Cancelled' };
       for (const [target, part] of staged) {
@@ -144,25 +145,28 @@ class Transfer {
         const current = await lstat(target).catch(() => null);
         if (current && !current.isFile())
           throw new Error(`Not a file: ${target}`);
-        if (current) {
-          const backup = join(dirname(target), `.ogi-${randomUUID()}.bak`);
-          await rename(target, backup);
-          replaced.set(target, backup);
-        }
+        const backup = current
+          ? join(dirname(target), `.ogi-${randomUUID()}.bak`)
+          : undefined;
+        if (backup) await rename(target, backup);
+        swapped.push({ target, part, backup });
         await rename(part, target);
-        await rm(identityOf(target), { force: true });
-        staged.delete(target);
       }
-      for (const backup of replaced.values()) await rm(backup, { force: true });
-      replaced.clear();
+      for (const { target, backup } of swapped.splice(0)) {
+        if (backup) await rm(backup, { force: true });
+        await rm(identityOf(target), { force: true });
+      }
+      staged.clear();
       return { _tag: 'Completed' };
     } catch (cause) {
       return this.stop
         ? { _tag: 'Cancelled' }
         : { _tag: 'Failed', error: formatError(cause) };
     } finally {
-      for (const [target, backup] of replaced)
-        await rename(backup, target).catch(() => {});
+      for (const { target, part, backup } of swapped.reverse()) {
+        await rename(target, part).catch(() => {});
+        if (backup) await rename(backup, target).catch(() => {});
+      }
       // A failed transfer parks in the pipeline; its resume continues here.
       if (this.stop === 'cancel')
         for (const [target, part] of staged)

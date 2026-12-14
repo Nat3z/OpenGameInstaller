@@ -367,20 +367,8 @@ export default function DevCommand({
       offline: false,
     });
 
-    const hosted: boolean =
-      (yield* launch.hasHost(tag)) ?? hostsOwnAddonServer(tag);
-    if (hosted) {
-      // the app's host binds `port`; anything already on it (e.g. a running
-      // desktop app) would get the addon instead
-      yield* Effect.async<void, Error>((resume) => {
-        const probe = createServer()
-          .once('error', () =>
-            resume(Effect.fail(new Error(`Port ${port} is already in use`)))
-          )
-          .listen(port, () => probe.close(() => resume(Effect.void)));
-      });
-    } else {
-      // host the addon server for the gui, listening before the addon connects
+    // host the addon server for the gui, listening before the addon connects
+    const serveAddons: Effect.Effect<void, Error> = Effect.gen(function* () {
       const ogiBuilder = new OgiMaker();
       // only this machine's gui and addons should reach a dev server
       const started: AddonServer = yield* Effect.tryPromise({
@@ -397,7 +385,23 @@ export default function DevCommand({
         connections.delete(secret);
         if (connected) Deferred.unsafeDone(connected, Exit.void);
       });
-    }
+    });
+
+    // undefined when the build can't be inspected (an AppImage): then the
+    // tag is only a guess, checked against the app's /health below
+    const known: boolean | undefined = yield* launch.hasHost(tag);
+    const hosted: boolean = known ?? hostsOwnAddonServer(tag);
+    if (hosted) {
+      // the app's host binds `port`; anything already on it (e.g. a running
+      // desktop app) would get the addon instead
+      yield* Effect.async<void, Error>((resume) => {
+        const probe = createServer()
+          .once('error', () =>
+            resume(Effect.fail(new Error(`Port ${port} is already in use`)))
+          )
+          .listen(port, () => probe.close(() => resume(Effect.void)));
+      });
+    } else yield* serveAddons;
 
     views.show('addon');
     // closing the gui stops the addon and ends dev; interrupting it kills the gui
@@ -429,20 +433,38 @@ export default function DevCommand({
         Effect.forkScoped
       );
 
-    // addons dial once and don't retry, so wait until the host is listening
-    if (hosted)
-      yield* Effect.tryPromise(() =>
+    // addons dial once and don't retry, so wait until the host is listening.
+    // A guessed host that stays silent is most likely an older app after
+    // all, so ogi serves the addons itself, as it does for those.
+    if (hosted) {
+      const healthy: Effect.Effect<void, Error> = Effect.tryPromise(() =>
         fetch(`http://127.0.0.1:${port}/health`).then((response) => {
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
         })
-      ).pipe(
-        Effect.retry(Schedule.spaced(Duration.millis(250))),
-        Effect.timeoutFail({
-          duration: Duration.minutes(2),
-          onTimeout: () =>
-            new Error(`The app's addon server never listened on port ${port}`),
-        })
+      ).pipe(Effect.retry(Schedule.spaced(Duration.millis(250))));
+      const silent: Error = new Error(
+        `The app's addon server never listened on port ${port}`
       );
+      if (known === undefined)
+        yield* healthy.pipe(
+          Effect.timeoutFail({
+            duration: Duration.seconds(30),
+            onTimeout: () => silent,
+          }),
+          Effect.catchAll(() =>
+            Console.warn(
+              `No Bun host answered on port ${port}; serving addons from ogi instead.`
+            ).pipe(Effect.andThen(serveAddons))
+          )
+        );
+      else
+        yield* healthy.pipe(
+          Effect.timeoutFail({
+            duration: Duration.minutes(2),
+            onTimeout: () => silent,
+          })
+        );
+    }
 
     // ignored paths are relative to the addon root, e.g. `dist` or `src/generated`
     const ignoredWatchPaths: string[] = extraInfo.ignoredWatchFiles.map(

@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import {
   chmod,
   lstat,
@@ -46,7 +47,21 @@ const nativeExtractor = (
   if (SUFFIXES.tar.some((suffix) => lower.endsWith(suffix)))
     return (into) => ['tar', '-xf', archive, '-C', into];
   if (!SUFFIXES['7z'].some((suffix) => lower.endsWith(suffix))) return null;
-  const sevenZip = ['7z', '7zz', '7za'].find((name) => Bun.which(name));
+  // The live PATH (Bun.which alone uses the one at startup). The app's tool
+  // setup installs 7-Zip on Windows without adding it to PATH.
+  const sevenZip =
+    ['7z', '7zz', '7za']
+      .map((name) => Bun.which(name, { PATH: process.env.PATH ?? '' }))
+      .find(Boolean) ??
+    (process.platform === 'win32'
+      ? [
+          join(
+            process.env.ProgramFiles ?? 'C:\\Program Files',
+            '7-Zip',
+            '7z.exe'
+          ),
+        ].find(existsSync)
+      : undefined);
   if (!sevenZip)
     throw new Error('No 7-Zip found in PATH. Install 7zip (7z, 7zz or 7za).');
   return (into) => [sevenZip, 'x', '-y', `-o${into}`, archive];

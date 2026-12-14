@@ -29,11 +29,16 @@ export type DownloadRequest = SearchResult & {
   readonly storefront: string;
 };
 
-/** A file an engine should write. `headers` go on the HTTP request. */
+/**
+ * A file an engine should write. `headers` go on the HTTP request. A
+ * `trusted` path (an addon's own raw download) may sit anywhere; every other
+ * path must stay under a download root.
+ */
 export type FileJob = {
   readonly link: string;
   readonly path: string;
   readonly headers?: Record<string, string>;
+  readonly trusted?: boolean;
 };
 
 /** How an engine's download ended. Progress arrives through `Downloads`. */

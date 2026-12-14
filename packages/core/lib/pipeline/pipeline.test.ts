@@ -63,8 +63,8 @@ type Options = {
   /** Saving a record at this step fails (a full disk, say). */
   saveFailsAt?: DownloadRecord['step'];
   records?: DownloadRecord[];
-  /** An archive debrid's download holds, beside the zip every folder has. */
-  archive?: { kind: ArchiveKind; name: string };
+  /** The files debrid hands back (default: one `game.zip`). */
+  debridFiles?: string[];
 };
 
 const harness = (options: Options = {}) => {
@@ -124,7 +124,10 @@ const harness = (options: Options = {}) => {
           calls.push(`debrid:${service}`);
           return {
             zipped: service === 'torbox',
-            files: [{ link: 'https://debrid/file', name: 'game.zip' }],
+            files: (options.debridFiles ?? ['game.zip']).map((name) => ({
+              link: `https://debrid/${name}`,
+              name,
+            })),
           };
         }),
     }),
@@ -147,13 +150,7 @@ const harness = (options: Options = {}) => {
         Effect.sync(() => void calls.push(`discard:${folder}`)),
       contentRoot: (directory) => Effect.succeed(`${directory}/Game`),
       findArchive: (path, kind) =>
-        Effect.succeed(
-          kind === 'zip'
-            ? `${path}/game.zip`
-            : kind === options.archive?.kind
-              ? `${path}/${options.archive.name}`
-              : null
-        ),
+        Effect.succeed(kind === 'zip' ? `${path}/game.zip` : null),
       extract: (_, archive, output) =>
         Effect.sync(() => {
           calls.push(`extract:${archive}`);
@@ -336,26 +333,42 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
-  test('real-debrid: a 7z or tar extracts into its own folder before setup', async () => {
-    for (const [kind, name] of [
-      ['7z', 'game.7z.001'],
-      ['tar', 'game.tar.gz'],
-    ] as const) {
-      const h = harness({ torrents: 'realdebrid', archive: { kind, name } });
+  test('real-debrid: a 7z or tar payload extracts, and all its parts go', async () => {
+    for (const parts of [['game.7z.001', 'game.7z.002'], ['game.tar.gz']]) {
+      const h = harness({ torrents: 'realdebrid', debridFiles: parts });
       const id = await h.pipeline((p) =>
         p.enqueue({ appID: 7, request: magnet })
       );
       await h.until(id, (d) => d.status === 'completed');
+      const paths = parts.map((name) => `/dl/Game/${name}`);
       expect(h.calls).toEqual([
         'debrid:realdebrid',
-        'direct:/dl/Game/game.zip',
-        `extract:/dl/Game/${name}`,
-        `remove:/dl/Game/${name}`,
+        `direct:${paths.join(',')}`,
+        `extract:${paths[0]}`,
+        `remove:${paths.join(',')}`,
         'setup:/dl/Game/game/Game/',
         'install:Game',
       ]);
       await h.runtime.dispose();
     }
+  });
+
+  test('real-debrid: a 7z inside an unpacked game is left alone', async () => {
+    const h = harness({
+      torrents: 'realdebrid',
+      debridFiles: ['game.exe', 'data.7z'],
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await h.until(id, (d) => d.status === 'completed');
+    expect(h.calls).toEqual([
+      'debrid:realdebrid',
+      'direct:/dl/Game/game.exe,/dl/Game/data.7z',
+      'setup:/dl/Game/',
+      'install:Game',
+    ]);
+    await h.runtime.dispose();
   });
 
   test('an update stages old files before extracting the new ones', async () => {

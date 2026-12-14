@@ -118,6 +118,29 @@ const newId = (): string => Math.random().toString(36).slice(2, 12);
 const ARCHIVE_SUFFIX =
   /\.(?:zip|7z(?:\.0*1)?|tar(?:\.(?:gz|xz|bz2))?|tgz|txz|tbz2)$/i;
 
+/** A whole download that is just one 7z or tar (debrid unpacks the rest). */
+const PAYLOAD: Record<'7z' | 'tar', RegExp> = {
+  '7z': /\.7z(?:\.\d{3})?$/i,
+  tar: /\.(?:tar(?:\.(?:gz|xz|bz2))?|tgz|txz|tbz2)$/i,
+};
+
+/** One name for every volume of a split archive (`a.7z.002` → `a.7z`). */
+const volumeKey = (path: string): string =>
+  path
+    .replace(/\.(?:part\d+\.rar|r\d{2,3}|rar)$/i, '.rar')
+    .replace(/\.7z(?:\.\d{3})?$/i, '.7z')
+    .replace(/\.(?:z\d{2}|zip)$/i, '.zip');
+
+/** The downloaded volumes of the archive extraction started from. */
+const volumesOf = (record: DownloadRecord, archive: string): string[] => [
+  ...new Set([
+    archive,
+    ...record.files
+      .map((file) => file.path)
+      .filter((path) => volumeKey(path) === volumeKey(archive)),
+  ]),
+];
+
 const archiveOf = (step: PipelineStep): ArchiveKind | undefined =>
   step.startsWith('extract-')
     ? (step.slice('extract-'.length) as ArchiveKind)
@@ -381,15 +404,24 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           };
           if (record.debrid === 'torbox' || record.debrid === 'premiumize')
             return { ...record, step: 'extract-zip' as const };
-          // Debrid hands back the torrent's own files, often archives.
-          if (record.debrid === 'realdebrid' || record.debrid === 'alldebrid')
-            for (const kind of ['rar', '7z', 'tar'] as const) {
-              const archive = yield* files
-                .findArchive(folderOf(record.path), kind)
-                .pipe(Effect.orElseSucceed(() => null));
-              if (archive)
+          // Debrid hands back the torrent's own files, often archives. A RAR
+          // anywhere is the payload (scene releases carry .nfo/.sfv beside
+          // it); a 7z or tar only when it is all that was downloaded, since
+          // an unpacked game may ship one of its own.
+          if (record.debrid === 'realdebrid' || record.debrid === 'alldebrid') {
+            const rar = yield* files
+              .findArchive(folderOf(record.path), 'rar')
+              .pipe(Effect.orElseSucceed(() => null));
+            if (rar) return { ...record, step: 'extract-rar' as const };
+            for (const kind of ['7z', 'tar'] as const)
+              if (
+                record.files.length > 0 &&
+                record.files.every((file) =>
+                  PAYLOAD[kind].test(nameOf(file.path))
+                )
+              )
                 return { ...record, step: `extract-${kind}` as const };
-            }
+          }
           // Torrents land in a wrapper folder; hand the addon the real root.
           const path = isLocalTorrent(record)
             ? `${yield* files.contentRoot(folderOf(record.path)).pipe(Effect.orElseSucceed(() => folderOf(record.path)))}/`
@@ -649,7 +681,10 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             // Saved before the archive goes: a restart in between still finds
             // it and extracts again instead of failing on a missing archive.
             record = yield* save(done.record);
-            yield* files.remove([done.archive]).pipe(Effect.ignore);
+            // A split archive goes whole, not just its first volume.
+            yield* files
+              .remove(volumesOf(record, done.archive))
+              .pipe(Effect.ignore);
           }
           if (record.step === 'setup') {
             const next = yield* setup(record);

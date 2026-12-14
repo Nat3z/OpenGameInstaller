@@ -1,5 +1,6 @@
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { SearchResult, SetupCommandData } from '@ogi-sdk/connect';
-import type { DownloadRecord } from '@ogi-sdk/core';
+import { type DownloadRecord, paths } from '@ogi-sdk/core';
 
 // Download and recovery records are shared by the renderer (live state) and
 // the main process (persistence), so they live outside both trees.
@@ -170,6 +171,29 @@ const legacyRequest = (
   } as DownloadRecord['request'];
 };
 
+/**
+ * Where a renderer-era file entry wrote: its saved path when that stays
+ * inside the download's folder, else the folder plus its sanitized name
+ * (entries from before per-file paths only had a name).
+ */
+const legacyFilePath = (
+  folder: string,
+  file: DownloadStatusAndInfo['files'][number]
+): string => {
+  if (file.path) {
+    const target = resolve(folder, file.path);
+    const child = relative(folder, target);
+    if (
+      child &&
+      !isAbsolute(child) &&
+      child !== '..' &&
+      !child.startsWith(`..${sep}`)
+    )
+      return target;
+  }
+  return join(folder, paths.sanitizeSegment(file.name));
+};
+
 /** A renderer-era record, picked up where it was left. */
 const fromLegacy = (
   info: DownloadStatusAndInfo,
@@ -186,7 +210,7 @@ const fromLegacy = (
   path: info.downloadPath,
   files: info.files.map((file) => ({
     link: file.downloadURL,
-    path: file.path ?? info.downloadPath,
+    path: legacyFilePath(paths.folderOf(info.downloadPath), file),
     headers: file.headers,
   })),
   debrid:
@@ -209,11 +233,14 @@ const legacyStep: Record<FailedSetup['should'], DownloadRecord['step']> = {
 /**
  * Core's records from the `downloads` and `failed_setups` tables. Rows from
  * before the pipeline still show up: a download as paused (it resumes by
- * downloading again), a failed setup as a failed setup.
+ * downloading again), a failed setup as a failed setup. A failed update
+ * whose folder still has its backup (`hasBackup`: an `old_files` inside)
+ * gets it back as `staged`, so dismissing it restores the old install.
  */
 export const toDownloadRecords = (
   rows: readonly PersistedDownload[],
-  failed: readonly FailedSetup[]
+  failed: readonly FailedSetup[],
+  hasBackup: (folder: string) => boolean = () => false
 ): DownloadRecord[] => {
   const records = rows.flatMap((row): DownloadRecord[] => {
     const info = row.downloadInfo;
@@ -233,13 +260,22 @@ export const toDownloadRecords = (
     ...records,
     ...failed
       .filter((setup) => !known.has(setup.id))
-      .map((setup) =>
-        fromLegacy(setup.downloadInfo, legacyStep[setup.should], {
+      .map((setup) => {
+        // The renderer staged in the download's folder; a torrent's path may
+        // have moved into its content root since.
+        const staged = setup.downloadInfo.isUpdate
+          ? [setup.downloadInfo.downloadPath, setup.setupData.path]
+              .filter((path): path is string => Boolean(path))
+              .map(paths.folderOf)
+              .find(hasBackup)
+          : undefined;
+        return fromLegacy(setup.downloadInfo, legacyStep[setup.should], {
           path: setup.setupData.path,
+          staged,
           error: setup.error,
           retryCount: setup.retryCount,
           updatedAt: setup.timestamp,
-        })
-      ),
+        });
+      }),
   ];
 };

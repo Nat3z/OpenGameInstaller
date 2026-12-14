@@ -22,6 +22,7 @@ import { FileSystemError, formatError, LibraryError } from '@ogi-sdk/errors';
 import { Effect, Layer } from 'effect';
 import { extraction } from 'ogi-addon';
 import { Settings } from '../lib/settings-service';
+import { addDeckGameToSteam } from '../lib/steam-service';
 import { installRedistributables, withUmuConfig } from '../lib/umu';
 import { partOf } from './engines';
 import { ensureUmuGame } from './games';
@@ -366,6 +367,11 @@ export const nativeSetup = (
               })
           )
         );
+      /** On a Steam Deck, a UMU game gets its Steam shortcut in the background. */
+      const addToDeck = (appID: number) =>
+        Effect.forkDaemon(
+          addDeckGameToSteam(appID).pipe(Effect.provide(context))
+        ).pipe(Effect.asVoid);
       return {
         install: (setup) =>
           Effect.gen(function* () {
@@ -375,9 +381,10 @@ export const nativeSetup = (
             // Redistributables run in the UMU prefix or on Windows; a native
             // Linux or macOS game has nowhere to run them.
             const canInstall = info.umu || process.platform === 'win32';
-            return info.redistributables?.length && canInstall
-              ? ('needs-redistributables' as const)
-              : ('installed' as const);
+            if (info.redistributables?.length && canInstall)
+              return 'needs-redistributables' as const;
+            if (info.umu) yield* addToDeck(info.appID);
+            return 'installed' as const;
           }),
         update: (
           appID: number,
@@ -451,7 +458,7 @@ export const nativeSetup = (
                       message: 'Game not found',
                     })
                   )
-                : Effect.succeed(result)
+                : addToDeck(appID).pipe(Effect.as(result))
             ),
             Effect.mapError(
               (error) =>

@@ -171,7 +171,12 @@ export const addonHost = Layer.scoped(
             `Could not find ${link.addonName} in marketplace.`,
             link.addonName
           );
-        return listed.pinnedCommit ?? 'latest';
+        const pin = listed.pinnedCommit ?? 'latest';
+        // A full hash, so a short pin compares equal to the checkout's HEAD.
+        // One not fetched yet stays short: it differs, so it gets fetched.
+        return pin === 'latest'
+          ? pin
+          : yield* git.resolveRef(pin).pipe(Effect.orElseSucceed(() => pin));
       });
 
     /**

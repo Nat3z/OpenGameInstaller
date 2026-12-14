@@ -44,8 +44,11 @@ type Client = {
   readonly poll: () => Promise<Snapshot | undefined>;
   readonly pause: () => Promise<void>;
   readonly resume: () => Promise<void>;
-  /** Drops the torrent; `files` also deletes what it wrote. */
-  readonly remove: (files: boolean) => Promise<void>;
+  /**
+   * Drops the torrent and keeps its files: an update's torrent shares them
+   * with the installed game, so the pipeline decides what it owns.
+   */
+  readonly remove: () => Promise<void>;
 };
 
 const finite = (value: number): number => (Number.isFinite(value) ? value : 0);
@@ -118,8 +121,8 @@ async function qbittorrent(
     resume: async () => {
       await client.startTorrent(hash);
     },
-    remove: async (files) => {
-      await client.removeTorrent(hash, files);
+    remove: async () => {
+      await client.removeTorrent(hash, false);
     },
   };
 }
@@ -131,22 +134,21 @@ async function webtorrent(
   source: string | Uint8Array<ArrayBuffer>,
   folder: string
 ): Promise<Client> {
-  const destroy = (torrent: WebTorrent.Torrent, files: boolean) =>
+  const destroy = (torrent: WebTorrent.Torrent) =>
     new Promise<void>((resolve, reject) =>
-      torrent.destroy({ destroyStore: files }, (error) =>
+      torrent.destroy({ destroyStore: false }, (error) =>
         error ? reject(error) : resolve()
       )
     );
   // The client is this host's alone, so a leftover is a finished seed.
   const stale = await client.get(hash);
-  if (stale) await destroy(stale, false);
+  if (stale) await destroy(stale);
 
   const torrent = client.add(
     typeof source === 'string' ? source : Buffer.from(source),
     { path: folder }
   );
   let error: string | undefined;
-  let unsafe = false;
   let paused = false;
   torrent.on('error', (cause) => {
     error = formatError(cause);
@@ -157,7 +159,6 @@ async function webtorrent(
       torrent.files.map((file) => safePath(root, join(folder, file.path)))
     ).catch((cause) => {
       error = formatError(cause);
-      unsafe = true;
       torrent.pause();
     });
   });
@@ -182,8 +183,7 @@ async function webtorrent(
       for (const file of torrent.files) file.select();
       torrent.resume();
     },
-    // Never let the store delete paths that failed the root check.
-    remove: (files) => destroy(torrent, files && !unsafe),
+    remove: () => destroy(torrent),
   };
 }
 
@@ -191,6 +191,9 @@ class TorrentJob {
   private stop?: 'cancel' | 'shutdown';
   private readonly wake = Promise.withResolvers<void>();
   private paused = false;
+  /** Settles once the download ends; a finished one keeps seeding after. */
+  readonly downloaded = Promise.withResolvers<EngineOutcome>();
+  seeding = false;
 
   constructor(
     private readonly client: Client,
@@ -204,26 +207,32 @@ class TorrentJob {
     await this.report({ status: 'paused', speed: 0 });
   }
 
+  // Not gated on `paused`: an adopted torrent may have been stopped before
+  // this host (or outside OGI), and starting a running one is harmless.
   async resume(): Promise<void> {
-    if (this.stop || !this.paused) return;
+    if (this.stop) return;
     await this.client.resume();
     this.paused = false;
-    await this.report({ status: 'downloading' });
+    await this.report({ status: this.seeding ? 'seeding' : 'downloading' });
   }
 
-  /** A cancel deletes the torrent's files; a shutdown leaves them to resume. */
+  /** A cancel drops the torrent (never its files); a shutdown leaves it. */
   end(reason: 'cancel' | 'shutdown'): void {
     this.stop ??= reason;
     this.wake.resolve();
   }
 
-  async run(): Promise<EngineOutcome> {
+  /** Runs until cancelled, shut down, failed or no longer seeding. */
+  async run(): Promise<void> {
     let missing = 0;
+    let outcome: EngineOutcome = { _tag: 'Cancelled' };
     try {
       while (!this.stop) {
         const snapshot = await this.client.poll();
         if (snapshot?.error) throw new Error(snapshot.error);
         if (!snapshot) {
+          // A seed removed in the user's client is simply over.
+          if (this.seeding) break;
           if (++missing >= LOOKUP_POLLS)
             throw new Error('The torrent client never listed the torrent');
         } else if (snapshot.done) {
@@ -235,7 +244,10 @@ class TorrentJob {
             size: snapshot.size,
             ratio: snapshot.ratio,
           });
-          return { _tag: 'Completed' };
+          if (!this.seeding) {
+            this.seeding = true;
+            this.downloaded.resolve({ _tag: 'Completed' });
+          }
         } else {
           const paused = this.paused || snapshot.paused;
           await this.report({
@@ -249,15 +261,13 @@ class TorrentJob {
         await Promise.race([Bun.sleep(POLL_MS), this.wake.promise]);
       }
     } catch (cause) {
-      if (!this.stop) {
-        await this.client.remove(true).catch(() => {});
-        return { _tag: 'Failed', error: formatError(cause) };
-      }
+      if (!this.stop) outcome = { _tag: 'Failed', error: formatError(cause) };
     }
     if (this.stop === 'shutdown')
-      return { _tag: 'Failed', error: 'The torrent engine stopped' };
-    await this.client.remove(true).catch(() => {});
-    return { _tag: 'Cancelled' };
+      outcome = { _tag: 'Failed', error: 'The torrent engine stopped' };
+    else await this.client.remove().catch(() => {});
+    // No-op once completed: a seed's end is not the download's outcome.
+    this.downloaded.resolve(outcome);
   }
 }
 
@@ -286,7 +296,7 @@ export const withTorrents = (
       const settings = yield* Settings;
       const active = new Map<
         string,
-        { hash: string; job: TorrentJob; done: Promise<EngineOutcome> }
+        { hash: string; job: TorrentJob; done: Promise<void> }
       >();
       type Local = { client: WebTorrent.Instance; error?: string };
       let local: Local | undefined;
@@ -320,8 +330,17 @@ export const withTorrents = (
           const hash = yield* getTorrentInfoHash(source).pipe(
             Effect.mapError(startFailed)
           );
-          if ([...active.values()].some((task) => task.hash === hash))
+          const previous = [...active.values()].find(
+            (task) => task.hash === hash
+          );
+          if (previous && !previous.job.seeding)
             return yield* startFailed('this torrent is already downloading');
+          // A finished seed of the same torrent makes way (files stay).
+          if (previous)
+            yield* Effect.promise(() => {
+              previous.job.end('cancel');
+              return previous.done;
+            });
 
           const client = yield* attempt(async () => {
             switch (current.torrentClient) {
@@ -369,9 +388,10 @@ export const withTorrents = (
           const job = new TorrentJob(client, (patch) =>
             Effect.runPromise(downloads.report(id, patch))
           );
+          // Registered until seeding stops, so its controls still reach it.
           const done = job.run().finally(() => active.delete(id));
           active.set(id, { hash, job, done });
-          return { id, done: Effect.promise(() => done) };
+          return { id, done: Effect.promise(() => job.downloaded.promise) };
         });
 
       const cancel = (id: string) => {

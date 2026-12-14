@@ -162,20 +162,44 @@ test('qBittorrent download is tagged, controlled and completes', async () => {
   const torrent = torrents[0];
   if (torrent) torrent.progress = 1;
   expect(await runtime.runPromise(done)).toEqual({ _tag: 'Completed' });
-  // Finished torrents keep seeding in the user's client.
+  // Finished torrents keep seeding in the user's client, still under control.
   expect(torrents).toHaveLength(1);
   expect((await runtime.runPromise(downloads.get(id)))?.status).toBe('seeding');
+  calls = [];
+  await runtime.runPromise(control.pause(id));
+  await runtime.runPromise(control.cancel(id));
+  expect(calls).toContain('/torrents/stop');
+  expect(calls).toContain('/torrents/delete:false');
+  expect(httpCalls).toEqual([]);
 });
 
-test('qBittorrent cancel removes only the owned torrent', async () => {
+test('qBittorrent cancel drops the torrent but never its files', async () => {
   const engines = await runtime.runPromise(Engines);
   const { id, done } = await runtime.runPromise(
     engines.torrent('magnet', magnet, join(root, 'game'))
   );
   await runtime.runPromise(engines.cancel(id));
   expect(await runtime.runPromise(done)).toEqual({ _tag: 'Cancelled' });
-  expect(calls).toContain('/torrents/delete:true');
+  // An update's torrent shares the installed files; the pipeline owns those.
+  expect(calls).toContain('/torrents/delete:false');
   expect(torrents).toEqual([]);
+});
+
+test('an adopted torrent stopped before the host started resumes', async () => {
+  torrents.push({
+    hash,
+    tags: 'ogi',
+    save_path: join(root, 'game'),
+    progress: 0.5,
+    state: 'stoppedDL',
+  });
+  const engines = await runtime.runPromise(Engines);
+  const control = await runtime.runPromise(DownloadControl);
+  const { id } = await runtime.runPromise(
+    engines.torrent('magnet', magnet, join(root, 'game'))
+  );
+  await runtime.runPromise(control.resume(id));
+  expect(calls).toContain('/torrents/start');
 });
 
 test('an existing user torrent is never adopted or deleted', async () => {
@@ -239,7 +263,7 @@ test('WebTorrent downloads from a local peer and cancel cleans up', async () => 
       (await Bun.file(join(root, 'game', 'game.bin')).arrayBuffer()).byteLength
     ).toBe(256 * 1024);
 
-    // A .torrent with no peers stalls after metadata; cancel deletes only it.
+    // A .torrent with no peers stalls after metadata; cancel touches only it.
     await Bun.write(join(root, 'keep.txt'), 'mine');
     const file = Bun.serve({
       hostname: '127.0.0.1',

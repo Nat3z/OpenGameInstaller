@@ -398,7 +398,12 @@ onMount(async () => {
     searchingAddons[addon.id] = undefined;
     (
       runFrontendEffect(
-        addonCall.search(addon.id, libraryInfo.appID, libraryInfo.storefront)
+        addonCall.search(
+          addon.id,
+          libraryInfo.appID,
+          libraryInfo.storefront,
+          'task'
+        )
       ) as Promise<SearchResult[]>
     )
       .then((tasks) => {

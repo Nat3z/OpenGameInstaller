@@ -155,7 +155,7 @@ async function loadUpdateSources() {
     searchPromises.push(
       (
         runFrontendEffect(
-          addonCall.search(addon.id, appID, storefront)
+          addonCall.search(addon.id, appID, storefront, 'update', libraryInfo)
         ) as Promise<SearchResult[]>
       )
         .then((searchResults = []) => {

@@ -60,7 +60,7 @@ onMount(() => {
       storedConfig = { ...stored };
       const addon = data.find((a) => a.id === addonId);
       if (addon) {
-        // Hosts that don't report a template leave nothing to configure.
+        // An addon that never connected has no template and nothing to set.
         selectedAddon = {
           ...addon,
           configTemplate: (addon.configTemplate ?? {}) as ConfigurationFile,
@@ -383,18 +383,8 @@ async function handleActionClick(key: string) {
       },
       ''
     ).pipe(
-      Effect.catchAll((error) =>
-        Effect.sync(() =>
-          notifications.update((update) => [
-            ...update,
-            {
-              id: Math.random().toString(36).substring(7),
-              type: 'error',
-              message: `Failed to run action: ${error}`,
-            },
-          ])
-        )
-      ),
+      // runTask reports its own failure
+      Effect.ignore,
       Effect.ensuring(
         Effect.sync(() => {
           runningActions = { ...runningActions, [key]: false };

@@ -181,6 +181,24 @@ onMount(async () => {
     'Failed to load persisted update state'
   );
   watchHostFeeds();
+  // The host decides this when it starts its addon server.
+  runDetached(
+    ogi.effect.addons.securityCheck().pipe(
+      Effect.tap((enabled) =>
+        enabled
+          ? Effect.void
+          : Effect.sync(() =>
+              createNotification({
+                id: 'security-check-disabled',
+                message:
+                  "Security checks are disabled and application security LOWERED. Only enable if you know what you're doing.",
+                type: 'warning',
+              })
+            )
+      )
+    ),
+    'Failed to read the addon security check'
+  );
 });
 
 // Initialize when DOM is ready

@@ -1,6 +1,7 @@
 <script lang="ts">
 import type { LibraryInfo, SearchResult, StoreData } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
 import { onMount } from 'svelte';
 import { fly, slide } from 'svelte/transition';
 import AddonPicture from '@/frontend/components/AddonPicture.svelte';
@@ -213,7 +214,12 @@ async function loadCustomStoreData() {
     searchPromises.push(
       (
         runFrontendEffect(
-          addonCall.search(addon.id, appID, storefront)
+          addonCall.search(
+            addon.id,
+            appID,
+            storefront,
+            alreadyOwns ? 'task' : 'game'
+          )
         ) as Promise<SearchResult[]>
       )
         .then((searchResults = []) => {
@@ -299,7 +305,12 @@ function handleDownloadClick(result: SearchResultWithAddon) {
   // Proceed with download
   if (result.downloadType === 'task') {
     void runFrontendEffect(
-      runTask(result, alreadyOwns ? originalFilePath || '' : '', libraryInfo)
+      // runTask reports its own failure
+      runTask(
+        result,
+        alreadyOwns ? originalFilePath || '' : '',
+        libraryInfo
+      ).pipe(Effect.ignore)
     );
   } else {
     // Core runs the whole pipeline; the card appears on downloads.watch.

@@ -63,14 +63,11 @@ export const downloadsReducer: ListReducer<DownloadsWatch, Download> = (
     : list.filter((d) => d.id !== change.id);
 };
 
-/** `library.removals` → background deletions, each replaced by its latest report. */
+/** `library.removals` → background deletions; every event is the whole list. */
 export const removalsReducer: ListReducer<RemovalsWatch, GameRemoval> = (
-  list,
+  _list,
   event
-) =>
-  event._tag === 'Snapshot'
-    ? event.value
-    : upsert(list, event.value, (r) => r.id === event.value.id);
+) => event.value;
 
 /**
  * An `onEvent` callback that hands `onList` the whole current list each

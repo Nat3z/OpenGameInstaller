@@ -176,11 +176,14 @@ export const LibraryGroup = group('library', {
     }),
     result: RemoveResult,
   }),
-  /** Background deletions: the current list, then each progress report. */
+  /**
+   * Background deletions: the current list, then the whole list again after
+   * each progress report or `clearRemovals`.
+   */
   removals: stream({
     params: Schema.Void,
     snapshot: Schema.Array(GameRemoval),
-    update: GameRemoval,
+    update: Schema.Array(GameRemoval),
   }),
   /** Forgets finished removals. */
   clearRemovals: call({

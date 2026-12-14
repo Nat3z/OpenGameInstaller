@@ -189,16 +189,19 @@ export const games = (dataDir: string) =>
       // Snapshots outlive a client so a reload can re-query them; the scope
       // waits for running deletions before the host exits.
       const removals = new Map<string, GameRemoval>();
-      const progress = yield* PubSub.unbounded<GameRemoval>();
+      const progress = yield* PubSub.unbounded<ReadonlyArray<GameRemoval>>();
       const running = yield* Effect.makeSemaphore(Number.MAX_SAFE_INTEGER);
       yield* Effect.addFinalizer(() =>
         running.withPermits(Number.MAX_SAFE_INTEGER)(Effect.void)
       );
       let sequence = 0;
+      const publishRemovals = Effect.suspend(() =>
+        PubSub.publish(progress, [...removals.values()])
+      );
       const report = (removal: GameRemoval) =>
         Effect.suspend(() => {
           removals.set(removal.id, removal);
-          return PubSub.publish(progress, removal);
+          return publishRemovals;
         });
 
       /** Claims the folder by renaming it, then deletes the copy with progress. */
@@ -526,11 +529,13 @@ export const games = (dataDir: string) =>
             return { snapshot: [...removals.values()], updates };
           }),
 
+        // Published, so every client (and its reducer) drops them too.
         clearRemovals: ({ ids }) =>
-          Effect.sync(() => {
+          Effect.suspend(() => {
             for (const id of ids)
               if (removals.get(id)?.status !== 'running') removals.delete(id);
-          }),
+            return publishRemovals;
+          }).pipe(Effect.asVoid),
 
         missing: () =>
           library.list.pipe(

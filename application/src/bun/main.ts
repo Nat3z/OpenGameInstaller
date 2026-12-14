@@ -68,7 +68,8 @@ const removeOwnedFile = (path: string, contents: string) =>
 
 const run = Effect.gen(function* () {
   const directory = dataDirectory();
-  mkdirSync(directory, { recursive: true });
+  // Private: the profile holds credentials (see storage.ts).
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
   const roots = process.argv.slice(2).map((root) => resolve(root));
   for (const root of roots) {
     if (!statSync(root).isDirectory())

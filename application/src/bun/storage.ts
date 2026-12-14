@@ -1,5 +1,5 @@
 import { Database as Sqlite } from 'bun:sqlite';
-import { existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
 import { DownloadStore, findManifests, LibraryStore } from '@ogi-sdk/core';
@@ -82,8 +82,13 @@ export const storage = (
       const client = yield* Effect.acquireRelease(
         Effect.try({
           try: () => {
-            mkdirSync(directory, { recursive: true });
-            return new Sqlite(filename);
+            mkdirSync(directory, { recursive: true, mode: 0o700 });
+            const client = new Sqlite(filename);
+            // It holds debrid keys and the qBittorrent password. SQLite gives
+            // its WAL files the database's mode, so set before they exist.
+            for (const file of [filename, `${filename}-wal`, `${filename}-shm`])
+              if (existsSync(file)) chmodSync(file, 0o600);
+            return client;
           },
           catch: onError,
         }),

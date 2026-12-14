@@ -77,6 +77,7 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
   const proc = spawn(executable, args, {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
   });
   child = proc;
   // Ending stdin of a host that just died must not crash the shell.

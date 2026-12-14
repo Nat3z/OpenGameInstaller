@@ -364,7 +364,10 @@ export const nativeSetup = (
             yield* launchable(setup.appID, setup);
             const info = yield* configure(setup.appID, setup);
             yield* save(info);
-            return info.redistributables?.length
+            // Redistributables run in the UMU prefix or on Windows; a native
+            // Linux or macOS game has nowhere to run them.
+            const canInstall = info.umu || process.platform === 'win32';
+            return info.redistributables?.length && canInstall
               ? ('needs-redistributables' as const)
               : ('installed' as const);
           }),

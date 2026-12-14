@@ -308,6 +308,7 @@ export const withTorrents = (
         Effect.promise(async () => {
           for (const task of active.values()) task.job.end('shutdown');
           await Promise.all([...active.values()].map((task) => task.done));
+          // An errored client destroyed itself and is no longer `local`.
           const client = local?.client;
           if (client)
             await new Promise<void>((done) => client.destroy(() => done()));
@@ -355,9 +356,11 @@ export const withTorrents = (
                     // the process), so peers connect over TCP/WebRTC only.
                     client: new WebTorrent({ ...options, utp: false }),
                   };
-                  // Client errors (e.g. a port) fail every torrent it holds.
+                  // Client errors (e.g. a port) fail every torrent it holds
+                  // and destroy the client, so the next start makes a new one.
                   state.client.on('error', (cause: Error | string) => {
                     state.error = formatError(cause);
+                    if (local === state) local = undefined;
                   });
                   local = state;
                 }

@@ -207,6 +207,11 @@ enqueue(result) ─▶ record saved (step: download)
   card, so one download is one card while engines come and go underneath.
 - the sleep lock watches `downloads.watch` itself: awake while anything is
   resolving, downloading, extracting, or setting up.
+- `Pipeline.enqueueFiles` is `addon.download()`: an addon's raw files wait in
+  the same one-transfer lane and show as a card, but have no setup and no
+  record. The host bridges the addon server's `download-request` into it
+  (`addonDownloads` in `application/src/bun/addons.ts`) and reports status
+  back to the addon; a disconnect cancels that addon's downloads.
 
 Adapters (all in `lib/pipeline/adapters.ts`; the host's are wired in
 `application/src/bun/runtime.ts`):

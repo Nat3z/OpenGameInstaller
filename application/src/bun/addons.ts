@@ -2,24 +2,47 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { type AddonConnection, AddonServer } from '@ogi-sdk/addon-server';
-import type { LibraryInfo } from '@ogi-sdk/connect';
+import type {
+  AddonDownloadAck,
+  AddonDownloadRequest,
+  AddonDownloadStatusUpdate,
+  LibraryInfo,
+} from '@ogi-sdk/connect';
 import {
   AddonCalls,
   Addons,
+  Downloads,
+  type EngineOutcome,
   Events,
+  type FileJob,
   LaunchHooks,
+  Library,
+  Pipeline,
   Prompts,
+  paths,
 } from '@ogi-sdk/core';
 import { AddonError, formatError, LibraryError } from '@ogi-sdk/errors';
 import { Addon } from '@ogi-sdk/executor';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Context, Effect, Exit, Layer, Schema, Scope } from 'effect';
+import type { Download } from '@ogi-sdk/protocol';
+import {
+  Context,
+  Effect,
+  Exit,
+  Fiber,
+  FiberSet,
+  Layer,
+  Schema,
+  Scope,
+  Stream,
+} from 'effect';
 import { addonAdapter, addonCalls, readyAddon } from '../lib/addon-adapter';
 import { parseAddonLink } from '../lib/addon-links';
 import { addonDeadline, whileAsking } from '../lib/addon-prompts';
 import { Database } from '../lib/database-service';
+import { Settings } from '../lib/settings-service';
 import { notify } from '../lib/umu';
 
 const logger = createLogger(LOGGER_PREFIXES.core);
@@ -382,3 +405,174 @@ export const addonRuntime = (directory: string) =>
       );
     })
   );
+
+const toAddonStatus = (
+  status: string
+): 'queued' | 'downloading' | 'paused' | undefined =>
+  status === 'queued' || status === 'paused'
+    ? status
+    : status === 'downloading' || status === 'merging'
+      ? 'downloading'
+      : undefined;
+
+/**
+ * `addon.download()`: an addon's raw files go through the pipeline's
+ * `enqueueFiles` (the same one-transfer lane and card as any download), and
+ * its progress and status go back to the addon. Relative paths land under the
+ * download location; an addon's downloads stop when it disconnects.
+ */
+export const addonDownloads = Layer.scopedDiscard(
+  Effect.gen(function* () {
+    const { server } = yield* AddonRuntime;
+    const pipeline = yield* Pipeline;
+    const downloads = yield* Downloads;
+    const library = yield* Library;
+    const settings = yield* Settings;
+    const run = yield* FiberSet.makeRuntime<never>();
+    /** Download ids each addon started and that are still running. */
+    const owned = new Map<string, Set<string>>();
+    const send = (addonID: string, update: AddonDownloadStatusUpdate) =>
+      server.sendDownloadStatus(addonID, update);
+
+    /**
+     * Forwards the card's progress and status until the transfer ends. Runs
+     * after the ack: the addon only knows the id from then on.
+     */
+    const follow = (
+      addonID: string,
+      id: string,
+      done: Effect.Effect<EngineOutcome>
+    ) =>
+      Effect.gen(function* () {
+        let last: string | undefined;
+        const forward = (download: Download) =>
+          Effect.gen(function* () {
+            const status = toAddonStatus(download.status);
+            if (status && status !== last) {
+              last = status;
+              yield* send(addonID, { id, kind: 'status', status });
+            }
+            if (status === 'downloading')
+              yield* send(addonID, {
+                id,
+                kind: 'progress',
+                progress: download.progress,
+                downloadSpeed: download.speed,
+                queuePosition: download.queuePosition,
+                part: download.part,
+                totalParts: download.totalParts,
+              });
+          });
+        const { snapshot, updates } = yield* downloads.watch;
+        const now = snapshot.find((download) => download.id === id);
+        if (now) yield* forward(now);
+        const watcher = yield* updates.pipe(
+          Stream.filter(
+            (change) => change._tag === 'Upsert' && change.download.id === id
+          ),
+          Stream.runForEach((change) =>
+            change._tag === 'Upsert' ? forward(change.download) : Effect.void
+          ),
+          Effect.forkScoped
+        );
+        const outcome = yield* done;
+        yield* Fiber.interrupt(watcher);
+        yield* send(
+          addonID,
+          outcome._tag === 'Completed'
+            ? { id, kind: 'status', status: 'completed' }
+            : outcome._tag === 'Failed'
+              ? { id, kind: 'status', status: 'error', error: outcome.error }
+              : { id, kind: 'status', status: 'cancelled' }
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.ensuring(Effect.sync(() => owned.get(addonID)?.delete(id)))
+      );
+
+    const start = (addonID: string, request: AddonDownloadRequest) =>
+      Effect.gen(function* () {
+        if (!request?.files?.length)
+          return yield* Effect.fail(
+            'download request must include at least one file'
+          );
+        for (const file of request.files) {
+          if (typeof file?.path !== 'string')
+            return yield* Effect.fail('download file path is invalid');
+          const protocol = URL.canParse(file.link)
+            ? new URL(file.link).protocol
+            : '';
+          if (protocol !== 'http:' && protocol !== 'https:')
+            return yield* Effect.fail('download links must use http(s)');
+        }
+        const { fileDownloadLocation } = yield* settings.get;
+        const files: FileJob[] = request.files.map((file) => {
+          const parts = file.path
+            .split(/[/\\]+/)
+            .filter((part) => part && part !== '.' && part !== '..')
+            .map(paths.sanitizeSegment);
+          return {
+            link: file.link,
+            headers: file.headers,
+            path: isAbsolute(file.path)
+              ? file.path
+              : resolve(
+                  fileDownloadLocation,
+                  ...(parts.length ? parts : ['download'])
+                ),
+          };
+        });
+        const game = request.appID
+          ? yield* library
+              .get(request.appID)
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
+        // Gone while this was being set up: nobody would hear back.
+        if (!server.getClient(addonID))
+          return yield* Effect.fail('addon disconnected');
+        const { id, done } = yield* pipeline.enqueueFiles({
+          name: request.name,
+          addonSource: addonID,
+          appID: request.appID,
+          capsuleImage: request.capsuleImage ?? game?.capsuleImage,
+          coverImage: game?.coverImage,
+          files,
+        });
+        const mine = owned.get(addonID) ?? new Set<string>();
+        mine.add(id);
+        owned.set(addonID, mine);
+        const card = yield* downloads.get(id);
+        return { id, queuePosition: card?.queuePosition ?? 0, done };
+      });
+
+    const cancel = (addonID: string, id: string) => {
+      if (owned.get(addonID)?.has(id))
+        run(pipeline.cancel(id).pipe(Effect.ignore));
+    };
+    server.on('download-request', (addonID, request, reply) =>
+      run(
+        Effect.gen(function* () {
+          const answer = (ack: AddonDownloadAck) =>
+            Effect.tryPromise(async () => reply(ack)).pipe(Effect.ignore);
+          const started = yield* Effect.either(start(addonID, request));
+          if (started._tag === 'Left') {
+            const error = started.left;
+            return yield* answer({
+              error: typeof error === 'string' ? error : formatError(error),
+            });
+          }
+          const { id, queuePosition, done } = started.right;
+          yield* answer({ id, queuePosition });
+          yield* follow(addonID, id, done);
+        })
+      )
+    );
+    server.on('download-action', (addonID, id, action) => {
+      if (action === 'abort') cancel(addonID, id);
+    });
+    server.on('addon-disconnect', (addonID) => {
+      for (const id of owned.get(addonID) ?? []) cancel(addonID, id);
+      owned.delete(addonID);
+    });
+  })
+);

@@ -9,7 +9,7 @@ import {
 } from '@ogi-sdk/core';
 import { Effect, Layer } from 'effect';
 import { debridFromSettings, torrentMode } from '../lib/debrid';
-import { addonRuntime } from './addons';
+import { addonDownloads, addonRuntime } from './addons';
 import { directEngines } from './engines';
 import { nativeLaunch } from './library';
 import { protocolServices } from './services';
@@ -125,9 +125,14 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
       );
     })
   ).pipe(Layer.provideMerge(LibraryLive.pipe(Layer.provideMerge(base))));
-  return Layer.mergeAll(
-    PipelineLive,
-    nativeLaunch(directory),
-    protocolServices(directory)
-  ).pipe(Layer.provideMerge(adapters));
+  // Addon downloads need the pipeline, which needs the addons: wired after.
+  return addonDownloads.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        PipelineLive,
+        nativeLaunch(directory),
+        protocolServices(directory)
+      ).pipe(Layer.provideMerge(adapters))
+    )
+  );
 };

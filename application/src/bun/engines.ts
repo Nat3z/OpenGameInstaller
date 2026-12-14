@@ -188,9 +188,11 @@ class Transfer {
   /**
    * Fetches one file into `output`, continuing from what it already holds
    * with a Range + If-Range request. The validator is saved at `identity`,
-   * so a part with none (or a server sending none) starts over rather than
-   * splicing two versions together. A server that ignores the range sends
-   * the whole file, which replaces the part. Dropped connections and
+   * so a part left by an earlier run with none starts over rather than
+   * splicing two versions together. Within this call (a pause, a retry) a
+   * server that sends no validator still resumes, as long as its
+   * Content-Range names the size first seen. A server that ignores the range
+   * sends the whole file, which replaces the part. Dropped connections and
    * overloaded servers are retried with backoff. A `limit` (bytes per
    * second) paces the reads.
    */
@@ -215,9 +217,12 @@ class Transfer {
       (saved) => saved.trim() || null,
       () => null
     );
+    /** The file's total size as this call first saw it (0: not yet known). */
+    let firstSize = 0;
     const restart = async () => {
       await output.truncate(0);
       received = 0;
+      firstSize = 0;
     };
     let failures = 0;
     /** The furthest any attempt got: one starting over earns no new retries. */
@@ -225,18 +230,16 @@ class Transfer {
     for (;;) {
       while (this.paused) await this.paused.promise;
       if (this.stop) throw new Error('Cancelled');
-      // Bytes of unknown origin can't be proven to belong to this file.
-      if (received && !validator) await restart();
+      // Bytes of unknown origin (a part from an earlier run with no
+      // validator) can't be proven to belong to this file.
+      if (received && !validator && !firstSize) await restart();
       const request = new AbortController();
       this.request = request;
       // If-Range makes a changed file come back whole instead of spliced.
-      if (received && validator) {
-        headers.set('Range', `bytes=${received}-`);
-        headers.set('If-Range', validator);
-      } else {
-        headers.delete('Range');
-        headers.delete('If-Range');
-      }
+      if (received) headers.set('Range', `bytes=${received}-`);
+      else headers.delete('Range');
+      if (received && validator) headers.set('If-Range', validator);
+      else headers.delete('If-Range');
       try {
         await this.report({
           status: 'downloading',
@@ -270,9 +273,13 @@ class Transfer {
             Number(range[2]) + 1 !== Number(range[3])
           )
             throw new Error('Unexpected HTTP download range');
-          // A server that skipped If-Range still names the file it sent.
+          // A server that skipped If-Range still names the file it sent;
+          // one with no validator at least must still be the same size.
           const sent = validatorOf(response);
-          if (sent && sent !== validator) {
+          if (
+            (sent && sent !== validator) ||
+            (!validator && Number(range[3]) !== firstSize)
+          ) {
             await response.body?.cancel();
             await restart();
             continue;
@@ -291,7 +298,8 @@ class Transfer {
           if (
             total &&
             Number(total[1]) === received &&
-            validatorOf(response) === validator
+            validatorOf(response) === validator &&
+            (validator || received === firstSize)
           ) {
             await this.report({ progress: (index + 1) / count, speed: 0 });
             return received;
@@ -316,6 +324,7 @@ class Transfer {
           await saved.writeFile(validator ?? '').finally(() => saved.close());
         }
         if (!response.body) throw new Error('Missing download body');
+        firstSize ||= size;
 
         let previous = received;
         let since = performance.now();

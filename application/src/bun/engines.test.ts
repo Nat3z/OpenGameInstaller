@@ -197,3 +197,48 @@ test('a server dropping every attempt without a validator runs out of retries', 
     socket.stop(true);
   }
 });
+
+test('a dropped download without a validator resumes within the transfer', async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  const seen: (string | undefined)[] = [];
+  // No ETag or Last-Modified. The first answer hangs up halfway; the next
+  // honours the range.
+  const socket = Bun.listen({
+    hostname: '127.0.0.1',
+    port: 0,
+    socket: {
+      data(client, data) {
+        const range = /range: bytes=(\d+)-/i.exec(String(data))?.[1];
+        seen.push(range);
+        if (range === undefined)
+          return void client.end(
+            Buffer.concat([
+              Buffer.from(
+                `HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n`
+              ),
+              body.subarray(0, 4000),
+            ])
+          );
+        const from = Number(range);
+        client.end(
+          Buffer.concat([
+            Buffer.from(
+              `HTTP/1.1 206 Partial Content\r\nContent-Range: bytes ${from}-${body.length - 1}/${body.length}\r\nContent-Length: ${body.length - from}\r\n\r\n`
+            ),
+            body.subarray(from),
+          ])
+        );
+      },
+    },
+  });
+  try {
+    const target = join(root, 'game.bin');
+    expect(
+      await download(`http://127.0.0.1:${socket.port}/game.bin`, target)
+    ).toEqual({ _tag: 'Completed' });
+    expect(seen).toEqual([undefined, '4000']);
+    finished(target);
+  } finally {
+    socket.stop(true);
+  }
+});

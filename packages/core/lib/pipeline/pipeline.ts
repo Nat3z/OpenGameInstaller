@@ -11,7 +11,9 @@ import {
 } from '@ogi-sdk/protocol';
 import {
   Context,
+  Deferred,
   Effect,
+  Exit,
   FiberMap,
   Layer,
   type Scope,
@@ -34,6 +36,7 @@ import {
   type DownloadRecord,
   type DownloadRequest,
   DownloadStore,
+  type EngineOutcome,
   Engines,
   type FileJob,
   Installer,
@@ -41,6 +44,7 @@ import {
   type PipelineStep,
   SetupFiles,
   SleepLock,
+  type StartedDownload,
 } from './adapters';
 import {
   dedupeNames,
@@ -76,6 +80,22 @@ export type PipelineShape = {
    * addon's setup runs (it can't be stopped from core).
    */
   readonly cancel: (id: string) => Effect.Effect<boolean, DownloadError>;
+  /**
+   * An addon's raw files (`addon.download()`): one card, queued behind the
+   * same one-transfer lane as every download, with no setup and no record
+   * (there is nothing to resume into). `done` is how the transfer ended.
+   */
+  readonly enqueueFiles: (input: {
+    readonly name: string;
+    readonly addonSource: string;
+    readonly appID?: number;
+    readonly capsuleImage?: string;
+    readonly coverImage?: string;
+    readonly files: readonly FileJob[];
+  }) => Effect.Effect<{
+    readonly id: string;
+    readonly done: Effect.Effect<EngineOutcome>;
+  }>;
   readonly failedSetups: Effect.Effect<
     { snapshot: FailedSetup[]; updates: Stream.Stream<FailedSetup[]> },
     never,
@@ -369,21 +389,31 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
         });
 
       const transfer = (record: DownloadRecord) =>
+        transferOn(
+          record.id,
+          isLocalTorrent(record)
+            ? engines.torrent(
+                record.request.downloadType as 'torrent' | 'magnet',
+                record.files[0]?.link ?? '',
+                record.path
+              )
+            : engines.direct(record.files, record.part)
+        );
+
+      /** Starts an engine for card `id` and waits for it to end. */
+      const transferOn = (
+        id: string,
+        start: Effect.Effect<StartedDownload, DownloadError>
+      ) =>
         Effect.gen(function* () {
           // Starting and aliasing can't be interrupted apart: a cancel during
           // the handshake would otherwise leave an engine nobody can find.
           // It lands right after, and the engine is stopped with the fiber.
           const started = yield* Effect.uninterruptible(
             Effect.gen(function* () {
-              const engine = isLocalTorrent(record)
-                ? yield* engines.torrent(
-                    record.request.downloadType as 'torrent' | 'magnet',
-                    record.files[0]?.link ?? '',
-                    record.path
-                  )
-                : yield* engines.direct(record.files, record.part);
+              const engine = yield* start;
               // From here the engine's progress shows on this card.
-              yield* downloads.alias(engine.id, record.id);
+              yield* downloads.alias(engine.id, id);
               return engine;
             })
           );
@@ -395,6 +425,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             )
           );
         });
+
+      /** Cards of `enqueueFiles` downloads still running. */
+      const rawFiles = new Set<string>();
 
       // ---- after the download: where the content really is --------------------
 
@@ -885,8 +918,67 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             return true;
           }),
 
+        enqueueFiles: (input) =>
+          Effect.gen(function* () {
+            const id = newId();
+            const ended = yield* Deferred.make<EngineOutcome>();
+            rawFiles.add(id);
+            yield* downloads.report(id, {
+              status: 'queued',
+              name: input.name,
+              appID: input.appID,
+              addonSource: input.addonSource,
+              capsuleImage: input.capsuleImage,
+              coverImage: input.coverImage,
+              totalParts: input.files.length,
+            });
+            const run = transfers
+              .withPermits(1)(transferOn(id, engines.direct(input.files)))
+              .pipe(
+                Effect.catchAll((error) =>
+                  Effect.succeed<EngineOutcome>({
+                    _tag: 'Failed',
+                    error: error.message,
+                  })
+                ),
+                // A cancel removes the card itself (`cancel` below).
+                Effect.tap((outcome) =>
+                  outcome._tag === 'Completed'
+                    ? downloads.report(id, {
+                        status: 'completed',
+                        progress: 1,
+                        speed: 0,
+                      })
+                    : outcome._tag === 'Failed'
+                      ? downloads.report(id, {
+                          status: 'error',
+                          error: outcome.error,
+                          speed: 0,
+                        })
+                      : downloads.remove(id)
+                ),
+                Effect.onExit((exit) =>
+                  Deferred.succeed(
+                    ended,
+                    Exit.isSuccess(exit)
+                      ? exit.value
+                      : ({ _tag: 'Cancelled' } as const)
+                  )
+                ),
+                Effect.ensuring(Effect.sync(() => rawFiles.delete(id)))
+              );
+            yield* FiberMap.run(fibers, id, run);
+            return { id, done: Deferred.await(ended) };
+          }),
+
         cancel: (id) =>
           Effect.gen(function* () {
+            // Raw files: stopping the fiber stops (and cleans up) its engine.
+            if (rawFiles.has(id)) {
+              yield* FiberMap.remove(fibers, id);
+              yield* downloads.remove(id);
+              return true;
+            }
             const record = records.get(id);
             if (!record) return false;
             // An addon's setup can't be stopped from here: its handler keeps
@@ -962,7 +1054,7 @@ export const PipelineHandlers: Implementation<
     cancel: ({ id }) =>
       Effect.gen(function* () {
         if (yield* (yield* Pipeline).cancel(id)) return;
-        // Not a pipeline download (an addon's raw file): stop the engine.
+        // Not a pipeline download (an engine-only card): stop the engine.
         yield* controlEngine('cancel', id);
       }),
     failedSetups: () =>

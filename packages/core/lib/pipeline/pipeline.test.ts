@@ -319,6 +319,33 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test("an addon's raw files wait for the lane and skip setup", async () => {
+    const h = harness({ engine: 'hold' });
+    const game = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    await h.until(game, (d) => d.status === 'downloading');
+    const raw = await h.pipeline((p) =>
+      p.enqueueFiles({
+        name: 'Patch',
+        addonSource: 'addon',
+        files: [{ link: 'https://cdn/patch.bin', path: '/dl/patch.bin' }],
+      })
+    );
+    // Queued behind the game: no engine for it yet.
+    expect((await h.until(raw.id, (d) => d.name === 'Patch')).status).toBe(
+      'queued'
+    );
+    expect(h.calls).toEqual(['direct:/dl/Game/game.zip']);
+    await Effect.runPromise(Deferred.succeed(h.release, { _tag: 'Completed' }));
+    expect(await Effect.runPromise(raw.done)).toEqual({ _tag: 'Completed' });
+    expect(h.calls).toContain('direct:/dl/patch.bin');
+    expect(h.calls.filter((call) => call.startsWith('setup'))).toEqual([
+      'setup:/dl/Game/',
+    ]);
+    await h.runtime.dispose();
+  });
+
   test('torbox: magnet → debrid zip → extract → setup on the content root', async () => {
     const h = harness({ torrents: 'torbox' });
     const id = await h.pipeline((p) =>

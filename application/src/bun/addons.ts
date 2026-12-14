@@ -511,6 +511,7 @@ export const addonDownloads = Layer.scopedDiscard(
     ) =>
       Effect.gen(function* () {
         let last: string | undefined;
+        let place: number | undefined;
         const forward = (download: Download) =>
           Effect.gen(function* () {
             const status = toAddonStatus(download.status);
@@ -518,7 +519,10 @@ export const addonDownloads = Layer.scopedDiscard(
               last = status;
               yield* send(addonID, { id, kind: 'status', status });
             }
-            if (status === 'downloading')
+            // A queued one hears its place move up the lane too.
+            const moved = download.queuePosition !== place;
+            place = download.queuePosition;
+            if (status === 'downloading' || (status === 'queued' && moved))
               yield* send(addonID, {
                 id,
                 kind: 'progress',
@@ -603,7 +607,7 @@ export const addonDownloads = Layer.scopedDiscard(
         // Gone while this was being set up: nobody would hear back.
         if (!server.getClient(addonID))
           return yield* Effect.fail('addon disconnected');
-        const { id, done } = yield* pipeline.enqueueFiles({
+        const { id, queuePosition, done } = yield* pipeline.enqueueFiles({
           name: request.name,
           addonSource: addonID,
           appID: request.appID,
@@ -614,8 +618,7 @@ export const addonDownloads = Layer.scopedDiscard(
         const mine = owned.get(addonID) ?? new Set<string>();
         mine.add(id);
         owned.set(addonID, mine);
-        const card = yield* downloads.get(id);
-        return { id, queuePosition: card?.queuePosition ?? 0, done };
+        return { id, queuePosition, done };
       });
 
     const cancel = (addonID: string, id: string) => {

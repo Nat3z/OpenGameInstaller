@@ -9,7 +9,7 @@ import {
   rename,
   rm,
 } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   DownloadControl,
   type DownloadPatch,
@@ -59,16 +59,27 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
     signal.addEventListener('abort', done);
   });
 
-/** Deletes the part files (never the files themselves) of `targets`. */
+/**
+ * How `file`'s paths are checked: under `roots`, or (a trusted addon file)
+ * only resolved.
+ */
+const guardOf =
+  (roots: readonly string[], file: FileJob) =>
+  (path: string): Promise<string> =>
+    file.trusted ? Promise.resolve(resolve(path)) : safePath(roots, path);
+
+/** Deletes the part files (never the files themselves) of `files`. */
 const removeParts = async (
   roots: readonly string[],
-  targets: Iterable<string>
+  files: Iterable<FileJob>
 ): Promise<void> => {
-  for (const target of targets)
-    for (const path of [partOf(target), identityOf(target)])
-      await safePath(roots, path)
+  for (const file of files) {
+    const guard = guardOf(roots, file);
+    for (const path of [partOf(file.path), identityOf(file.path)])
+      await guard(path)
         .then((checked) => rm(checked, { force: true }))
         .catch(() => {});
+  }
 };
 
 /** Opens `path` for writing without following a link planted in its place. */
@@ -111,7 +122,8 @@ class Transfer {
   }
 
   async run(files: readonly FileJob[]): Promise<EngineOutcome> {
-    const staged = new Map<string, string>();
+    /** target → its part and the file it came from. */
+    const staged = new Map<string, { part: string; file: FileJob }>();
     /** Targets already swapped in, with where the original (if any) went. */
     const swapped: { target: string; part: string; backup?: string }[] = [];
     let completedBytes = 0;
@@ -121,14 +133,15 @@ class Transfer {
       roots = await this.downloadRoots();
       const limit = await this.limit();
       for (const [index, file] of files.entries()) {
-        const target = await safePath(roots, file.path);
+        const guard = guardOf(roots, file);
+        const target = await guard(file.path);
         if (staged.has(target)) throw new Error('Duplicate download filename');
         await mkdir(dirname(target), { recursive: true });
-        const part = await safePath(roots, partOf(target));
-        const identity = await safePath(roots, identityOf(target));
+        const part = await guard(partOf(target));
+        const identity = await guard(identityOf(target));
         // No symlink may stand in for the part file between check and open.
         const output = await openNoFollow(part, fsConstants.O_RDWR);
-        staged.set(target, part);
+        staged.set(target, { part, file });
         try {
           completedBytes += await this.download(
             file,
@@ -150,10 +163,11 @@ class Transfer {
       // new file goes back to its part and the originals return.
       while (this.paused) await this.paused.promise;
       if (this.stop) return { _tag: 'Cancelled' };
-      for (const [target, part] of staged) {
+      for (const [target, { part, file }] of staged) {
         if (this.stop) throw new Error('Cancelled');
-        await safePath(roots, part);
-        await safePath(roots, target);
+        const guard = guardOf(roots, file);
+        await guard(part);
+        await guard(target);
         const current = await lstat(target).catch(() => null);
         if (current && !current.isFile())
           throw new Error(`Not a file: ${target}`);
@@ -181,7 +195,11 @@ class Transfer {
       }
       // A failed transfer parks in the pipeline; its resume continues here
       // and its cancel goes through `discard`.
-      if (this.stop === 'cancel') await removeParts(roots, staged.keys());
+      if (this.stop === 'cancel')
+        await removeParts(
+          roots,
+          [...staged].map(([path, { file }]) => ({ ...file, path }))
+        );
     }
   }
 
@@ -471,12 +489,9 @@ export const directEngines = (
           ),
         cancel,
         discard: (files) =>
-          Effect.tryPromise(async () =>
-            removeParts(
-              await roots(),
-              files.map((file) => file.path)
-            )
-          ).pipe(Effect.ignore),
+          Effect.tryPromise(async () => removeParts(await roots(), files)).pipe(
+            Effect.ignore
+          ),
       }).pipe(
         Context.add(DownloadControl, {
           pause: (id) => control(id, 'pause'),

@@ -27,7 +27,7 @@ dl.abort();
 1. **Raw file primitive** — no setup phase, no library entry. Direct HTTP(S) only for v1 (no torrent/magnet/debrid; `downloadType` can be added later).
 2. **Same global `DOWNLOAD_QUEUE`** as user downloads — one-at-a-time invariant, shared bandwidth token bucket, parallel-chunk limits, real queue positions.
 3. **Shows in the download manager UI** as a normal card. Main process must push card creation to the renderer (new plumbing — today cards are created renderer-side in e.g. `DirectService`). Metadata resolution: explicit fields → appID lookup → name + generic fallback (card component may need a no-imagery fallback path).
-4. **Paths**: absolute allowed; relative resolves under the user's download dir (sanitized like `safeDownloadPath`). Addons are trusted local processes; no sandbox theater.
+4. **Paths**: absolute allowed anywhere (the host marks those `FileJob`s `trusted`); relative resolves under the user's download dir, sanitized segment by segment. Addons are trusted local processes; no sandbox theater. Pipeline game downloads keep the download-root guard.
 5. **Full user control from UI** — pause/resume/cancel all work on addon cards. Addon gets status events; user-cancel rejects `wait()` identically to `dl.abort()`.
 6. **Addon disconnect aborts its queued/in-flight downloads.** Partial files stay on disk (engine already resumes partials if re-enqueued).
 7. **Progress pushed to the addon** over the socket, throttled (~100ms cadence like `defer-update`'s reporter).

@@ -242,3 +242,31 @@ test('a dropped download without a validator resumes within the transfer', async
     socket.stop(true);
   }
 });
+
+test('only a trusted file may land outside the download roots', async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-elsewhere-')));
+  try {
+    const link = serve(true, []);
+    const path = join(elsewhere, 'patch.bin');
+    const run = (trusted?: boolean) =>
+      Effect.runPromise(
+        Effect.flatMap(Engines, (engines) =>
+          engines
+            .direct([{ link, path, trusted }])
+            .pipe(Effect.flatMap((d) => d.done))
+        ).pipe(
+          Effect.provide(
+            directEngines(async () => [root]).pipe(Layer.provide(DownloadsLive))
+          ),
+          Effect.scoped
+        )
+      );
+    expect((await run())._tag).toBe('Failed');
+    expect(await run(true)).toEqual({ _tag: 'Completed' });
+    expect(readFileSync(path).equals(body)).toBe(true);
+    expect(readdirSync(elsewhere)).toEqual(['patch.bin']);
+  } finally {
+    rmSync(elsewhere, { recursive: true, force: true });
+  }
+});

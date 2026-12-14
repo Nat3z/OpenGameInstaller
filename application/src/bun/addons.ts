@@ -484,7 +484,8 @@ const toAddonStatus = (
  * `addon.download()`: an addon's raw files go through the pipeline's
  * `enqueueFiles` (the same one-transfer lane and card as any download), and
  * its progress and status go back to the addon. Relative paths land under the
- * download location; an addon's downloads stop when it disconnects.
+ * download location, absolute ones where the addon says; an addon's
+ * downloads stop when it disconnects.
  */
 export const addonDownloads = Layer.scopedDiscard(
   Effect.gen(function* () {
@@ -576,16 +577,23 @@ export const addonDownloads = Layer.scopedDiscard(
             .split(/[/\\]+/)
             .filter((part) => part && part !== '.' && part !== '..')
             .map(paths.sanitizeSegment);
-          return {
-            link: file.link,
-            headers: file.headers,
-            path: isAbsolute(file.path)
-              ? file.path
-              : resolve(
+          // Addons are trusted code running as the user: an absolute path
+          // is theirs to pick, anywhere.
+          return isAbsolute(file.path)
+            ? {
+                link: file.link,
+                headers: file.headers,
+                path: file.path,
+                trusted: true,
+              }
+            : {
+                link: file.link,
+                headers: file.headers,
+                path: resolve(
                   fileDownloadLocation,
                   ...(parts.length ? parts : ['download'])
                 ),
-          };
+              };
         });
         const game = request.appID
           ? yield* library

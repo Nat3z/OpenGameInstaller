@@ -1,7 +1,12 @@
 import { AddonError } from '@ogi-sdk/errors';
 import { AddonsGroup, type ConnectedAddon } from '@ogi-sdk/protocol';
 import { Context, Effect } from 'effect';
-import { type Implementation, implement } from '../server/router';
+import {
+  delegate,
+  type HostShape,
+  type Implementation,
+  implement,
+} from '../server/router';
 
 /**
  * Adapter: the running addons. The Electron host backs it with its
@@ -75,3 +80,34 @@ export const AddonsHandlers: Implementation<Addons> = implement<
     ),
   catalog: ({ addonId }) => forward(addonId, 'catalog', undefined),
 });
+
+const hostMethods = [
+  'librarySearch',
+  'checkForUpdates',
+  'icon',
+  'config',
+  'configure',
+  'tasks',
+  'install',
+  'update',
+  'clean',
+  'remove',
+  'restart',
+] as const;
+
+/**
+ * Adapter: addon calls and management that core does not shape itself
+ * (installing, saved config, deferred tasks). Hosts serve it next to
+ * `Addons`; the two are separate so `Addons` stays a thin event forwarder.
+ */
+export type AddonHostShape = HostShape<
+  typeof AddonsGroup,
+  (typeof hostMethods)[number]
+>;
+
+export class AddonHost extends Context.Tag('@ogi-sdk/core/AddonHost')<
+  AddonHost,
+  AddonHostShape
+>() {}
+
+export const AddonHostHandlers = delegate(AddonsGroup, AddonHost, hostMethods);

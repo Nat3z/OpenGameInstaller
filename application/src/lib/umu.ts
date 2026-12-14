@@ -786,14 +786,16 @@ export const installRedistributables = (
       yield* progress(index, 'installing');
       yield* notify('info', `Installing ${item.name} for ${info.name}`);
       const prefix = `[redist:${item.name}]`;
-      const ok = yield* Effect.promise(async () => {
+      // A cancel interrupts this and the signal kills the installer.
+      const ok = yield* Effect.promise(async (signal) => {
         if (item.path === 'winetricks')
           return umu
             ? runToEnd(
                 umu.right,
                 ['winetricks', '-q', '-f', item.name],
                 { env },
-                prefix
+                prefix,
+                signal
               )
             : false;
         const file = path.resolve(info.cwd, item.path);
@@ -807,9 +809,10 @@ export const installRedistributables = (
               umu.right,
               [path.basename(file), ...flags],
               { env, cwd: path.dirname(file) },
-              prefix
+              prefix,
+              signal
             )
-          : runToEnd(file, flags, { cwd: path.dirname(file) }, prefix);
+          : runToEnd(file, flags, { cwd: path.dirname(file) }, prefix, signal);
       }).pipe(Effect.catchAllDefect(() => Effect.succeed(false)));
       if (ok) completedCount++;
       else failedCount++;

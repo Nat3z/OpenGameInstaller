@@ -112,7 +112,10 @@ test('a failed part leaves the original files intact', async () => {
   );
   expect((await runtime.runPromise(done))._tag).toBe('Failed');
   expect(await Bun.file(file('small').path).text()).toBe('existing');
-  expect(await readdir(root)).toEqual(['small']);
+  // Only parts stay, for a resume (a cancel removes them).
+  expect(
+    (await readdir(root)).filter((name) => !name.includes('.ogi-part'))
+  ).toEqual(['small']);
 });
 
 test('a symlinked parent cannot redirect a download outside the root', async () => {
@@ -134,5 +137,7 @@ test('a target that cannot be replaced restores the ones before it', async () =>
   const { done } = await runtime.runPromise(engines.direct([small, blocked]));
   expect((await runtime.runPromise(done))._tag).toBe('Failed');
   expect(await Bun.file(small.path).text()).toBe('existing');
-  expect((await readdir(root)).sort()).toEqual(['blocked', 'small']);
+  expect(
+    (await readdir(root)).filter((name) => !name.includes('.ogi-part')).sort()
+  ).toEqual(['blocked', 'small']);
 });

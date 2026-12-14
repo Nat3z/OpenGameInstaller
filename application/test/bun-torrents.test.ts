@@ -202,11 +202,27 @@ test('an adopted torrent stopped before the host started resumes', async () => {
   expect(calls).toContain('/torrents/start');
 });
 
-test('an existing user torrent is never adopted or deleted', async () => {
+test("the old backend's untagged torrent in the same folder is adopted", async () => {
   torrents.push({
     hash,
     tags: '',
     save_path: join(root, 'game'),
+    progress: 0.5,
+    state: 'downloading',
+  });
+  const engines = await runtime.runPromise(Engines);
+  await runtime.runPromise(
+    engines.torrent('magnet', magnet, join(root, 'game'))
+  );
+  expect(calls).toContain('/torrents/addTags');
+  expect(calls).not.toContain('/torrents/add');
+});
+
+test('an existing user torrent is never adopted or deleted', async () => {
+  torrents.push({
+    hash,
+    tags: '',
+    save_path: join(root, 'elsewhere'),
     progress: 0.5,
     state: 'downloading',
   });

@@ -40,7 +40,8 @@ document.addEventListener('game:launch', (event: Event) => {
 document.addEventListener('game:launch-error', (event: Event) => {
   const appID = (event as CustomEvent).detail.id;
   gamesLaunched.update((games) => {
-    delete games[appID];
+    // A forwarded launch of a game already running fails too; it still runs.
+    if (games[appID] !== 'launched') delete games[appID];
     return games;
   });
 });

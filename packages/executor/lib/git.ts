@@ -9,7 +9,9 @@ const logger = createLogger(LOGGER_PREFIXES.executor);
 const runGitProcess = (
   cwd: string,
   args: string[],
-  operation: string
+  operation: string,
+  /** Expected failures (probes) stay out of the error log. */
+  quiet: boolean = false
 ): Effect.Effect<string, AddonError> =>
   Effect.gen(function* () {
     const filteredArgs = args.filter(Boolean);
@@ -40,7 +42,7 @@ const runGitProcess = (
       child.stderr?.on('data', (data) => {
         const text = data.toString();
         stderr += text;
-        logger.sync.error(text);
+        if (!quiet) logger.sync.error(text);
       });
       child.on('error', (cause) => {
         if (settled) return;
@@ -85,9 +87,10 @@ export class Git {
 
   private execGit(
     args: string[],
-    operation: string
+    operation: string,
+    quiet?: boolean
   ): Effect.Effect<string, AddonError> {
-    return runGitProcess(this.addon.path, args, operation);
+    return runGitProcess(this.addon.path, args, operation, quiet);
   }
 
   public clone(
@@ -123,10 +126,21 @@ export class Git {
   > {
     return Effect.gen(this, function* () {
       yield* this.execGit(['fetch', ...extraArgs], 'fetch');
-      const behind = yield* this.execGit(
-        ['rev-list', '--count', 'HEAD..@{upstream}'],
-        'count upstream commits'
-      ).pipe(Effect.orElseSucceed(() => undefined));
+      // A detached HEAD has no upstream: asked first, quietly, so git never
+      // logs a `fatal:` for it.
+      const branch = yield* this.execGit(
+        ['symbolic-ref', '-q', 'HEAD'],
+        'check for a branch',
+        true
+      ).pipe(Effect.option);
+      const behind =
+        branch._tag === 'None'
+          ? undefined
+          : yield* this.execGit(
+              ['rev-list', '--count', 'HEAD..@{upstream}'],
+              'count upstream commits',
+              true
+            ).pipe(Effect.orElseSucceed(() => undefined));
       const status: FetchStatus =
         behind === undefined
           ? 'no-upstream'

@@ -5,4 +5,4 @@ export type {
 } from './addon.ts';
 export { Addon, AddonFileConfigurationSchema } from './addon.ts';
 export { AddonSetup } from './addon-setup.ts';
-export { Git } from './git.ts';
+export { type FetchStatus, Git } from './git.ts';

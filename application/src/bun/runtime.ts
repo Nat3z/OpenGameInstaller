@@ -68,7 +68,7 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
         addonRuntime(directory),
         withTorrents(root, directEngines(root)),
         debridFromSettings(directory),
-        nativeSetup(root),
+        nativeSetup(root, directory),
         sleepLock,
         Layer.succeed(PipelineConfig, {
           get: settings.get.pipe(
@@ -82,7 +82,9 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
       );
     })
   ).pipe(Layer.provideMerge(LibraryLive.pipe(Layer.provideMerge(base))));
-  return Layer.mergeAll(PipelineLive, nativeLaunch, protocolServices).pipe(
-    Layer.provideMerge(adapters)
-  );
+  return Layer.mergeAll(
+    PipelineLive,
+    nativeLaunch(directory),
+    protocolServices
+  ).pipe(Layer.provideMerge(adapters));
 };

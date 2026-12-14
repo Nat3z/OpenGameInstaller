@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
 import {
   DownloadsLive,
+  EventsLive,
   Installer,
   LibraryLive,
   LibraryStore,
@@ -31,7 +32,8 @@ const run = <A, E>(effect: Effect.Effect<A, E, SetupFiles | Installer>) =>
   Effect.runPromise(
     effect.pipe(
       Effect.provide(
-        nativeSetup(root).pipe(
+        nativeSetup(root, root).pipe(
+          Layer.provide(EventsLive),
           Layer.provide(DownloadsLive),
           Layer.provide(
             LibraryLive.pipe(
@@ -244,16 +246,11 @@ describe('installer', () => {
     writeFileSync(join(folder, 'run.sh'), '');
     symlinkSync(join(outside, 'keep'), join(folder, 'escape'));
     const rejected = [
-      { ...game(folder, 'run.sh'), umu: { umuId: 'umu:7' } },
-      {
-        ...game(folder, 'run.sh'),
-        redistributables: [{ name: 'vc', path: 'vc.exe' }],
-      },
       game(folder, '../../outside'),
       game(folder, 'escape'),
       game(folder, 'missing'),
       game(outside, 'keep'),
-      ...(process.platform === 'win32' ? [] : [game(folder, 'Game.exe')]),
+      ...(process.platform === 'darwin' ? [game(folder, 'Game.exe')] : []),
     ];
     for (const info of rejected)
       await expect(
@@ -261,4 +258,34 @@ describe('installer', () => {
       ).rejects.toThrow();
     expect(saved.size).toBe(0);
   });
+
+  test.if(process.platform === 'linux')(
+    'gives Windows games a UMU prefix and defers redistributables',
+    async () => {
+      const home = process.env.HOME;
+      process.env.HOME = outside;
+      try {
+        const folder = join(root, 'Game');
+        mkdirSync(folder);
+        writeFileSync(join(folder, 'Game.exe'), '');
+        const outcome = await run(
+          Effect.flatMap(installer, (i) =>
+            i.install({
+              ...game(folder, 'Game.exe'),
+              redistributables: [{ name: 'vcrun2022', path: 'winetricks' }],
+            })
+          )
+        );
+        expect(outcome).toBe('needs-redistributables');
+        const prefix = join(outside, '.ogi-wine-prefixes', 'umu-7');
+        expect(saved.get(7)?.umu).toEqual({
+          umuId: 'umu:7',
+          winePrefixPath: prefix,
+        });
+        expect(statSync(prefix).isDirectory()).toBe(true);
+      } finally {
+        process.env.HOME = home;
+      }
+    }
+  );
 });

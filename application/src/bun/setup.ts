@@ -10,10 +10,21 @@ import {
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { LibraryInfo, SetupEventResponse } from '@ogi-sdk/connect';
-import { Downloads, Installer, Library, SetupFiles } from '@ogi-sdk/core';
+import {
+  Downloads,
+  Events,
+  Installer,
+  Library,
+  SetupFiles,
+} from '@ogi-sdk/core';
 import { FileSystemError, formatError, LibraryError } from '@ogi-sdk/errors';
 import { Effect, Layer } from 'effect';
 import { extraction } from 'ogi-addon';
+import {
+  installRedistributables,
+  migrateToUmu,
+  withUmuConfig,
+} from '../lib/umu';
 import { safePath } from './paths';
 
 /** Where an update parks a game's previous files until it succeeds. */
@@ -105,14 +116,16 @@ const dropEscapingLinks = async (folder: string): Promise<string[]> => {
 };
 
 /**
- * Setup's filesystem steps and installer for the portable host. Every path
+ * Setup's filesystem steps and installer for the portable host. UMU and its
+ * prefixes live under `dataDir`. Every path
  * must sit strictly under `root` with no symlink on the way (see `safePath`),
  * so nothing outside the download root is moved, extracted into or deleted.
  * `root` should be canonical: a symlinked root is refused by the guard.
  */
 export const nativeSetup = (
-  root: string
-): Layer.Layer<SetupFiles | Installer, never, Library | Downloads> => {
+  root: string,
+  dataDir: string
+): Layer.Layer<SetupFiles | Installer, never, Library | Downloads | Events> => {
   const base = resolve(root);
   // Strict descendants only, so no step can ever act on the root itself.
   const guard = (path: string) => fsTry(path, () => safePath(base, path));
@@ -276,25 +289,21 @@ export const nativeSetup = (
   );
 
   /**
-   * A setup result this host can launch: no UMU, no Windows executable off
-   * Windows, and a regular file under the root. On POSIX the file gets its
-   * execute bits, since plain HTTP downloads arrive without them.
+   * A setup result this host can launch: a regular file under the root. A
+   * Windows executable needs UMU, so only Linux and Windows take one. On
+   * POSIX a native file gets its execute bits, since plain HTTP downloads
+   * arrive without them.
    */
   const launchable = (
     appID: number,
-    setup: Pick<LibraryInfo, 'cwd' | 'launchExecutable' | 'umu'>
+    setup: Pick<LibraryInfo, 'cwd' | 'launchExecutable'>
   ) =>
     Effect.gen(function* () {
       const reject = (message: string) =>
         new LibraryError({ gameId: appID, message });
-      if (setup.umu) return yield* reject('UMU games require the desktop host');
-      if (
-        process.platform !== 'win32' &&
-        setup.launchExecutable.toLowerCase().endsWith('.exe')
-      )
-        return yield* reject(
-          'Windows games need UMU/Proton, which only the desktop host sets up'
-        );
+      const windows = setup.launchExecutable.toLowerCase().endsWith('.exe');
+      if (windows && process.platform === 'darwin')
+        return yield* reject('Windows games are not supported on macOS');
       yield* Effect.tryPromise({
         try: async () => {
           const cwd = await safePath(base, setup.cwd);
@@ -307,16 +316,31 @@ export const nativeSetup = (
           const stat = await lstat(executable);
           if (!stat.isFile()) throw new Error(`Not a file: ${executable}`);
           // Give execute to whoever can read it, as `chmod +x` would.
-          if (process.platform !== 'win32' && (stat.mode & 0o100) === 0)
+          if (
+            !windows &&
+            process.platform !== 'win32' &&
+            (stat.mode & 0o100) === 0
+          )
             await chmod(executable, stat.mode | ((stat.mode & 0o444) >> 2));
         },
         catch: (cause) => reject(`Cannot launch game: ${formatError(cause)}`),
       });
     });
 
+  /** Adds UMU (and its prefix) for Windows games on Linux. */
+  const configure = (appID: number, info: LibraryInfo) =>
+    Effect.try({
+      try: () => withUmuConfig(info),
+      catch: (cause) =>
+        new LibraryError({ gameId: appID, message: formatError(cause) }),
+    });
+
   const installer = Layer.effect(
     Installer,
-    Effect.map(Library, (library) => {
+    Effect.gen(function* () {
+      const library = yield* Library;
+      const events = yield* Events;
+      const downloads = yield* Downloads;
       const save = (info: LibraryInfo) =>
         library.save(info).pipe(
           Effect.mapError(
@@ -328,17 +352,14 @@ export const nativeSetup = (
           )
         );
       return {
-        install: ({ redistributables, ...info }) =>
+        install: (setup) =>
           Effect.gen(function* () {
-            if (redistributables?.length)
-              return yield* new LibraryError({
-                gameId: info.appID,
-                message:
-                  'This game needs redistributables, which only the desktop host installs',
-              });
-            yield* launchable(info.appID, info);
+            yield* launchable(setup.appID, setup);
+            const info = yield* configure(setup.appID, setup);
             yield* save(info);
-            return 'installed' as const;
+            return info.redistributables?.length
+              ? ('needs-redistributables' as const)
+              : ('installed' as const);
           }),
         update: (
           appID: number,
@@ -375,14 +396,47 @@ export const nativeSetup = (
               ...(setup.umu !== undefined && { umu: setup.umu }),
             };
             yield* launchable(appID, next);
-            yield* save(next);
+            const configured = yield* configure(appID, next);
+            // A game turning Windows on Linux keeps any legacy Wine prefix.
+            if (configured.umu && !existing.umu)
+              return yield* migrateToUmu(appID, dataDir, {
+                updates: { ...next, umu: configured.umu },
+              }).pipe(
+                Effect.provideService(Library, library),
+                Effect.asVoid,
+                Effect.mapError(
+                  (error) =>
+                    new LibraryError({ gameId: appID, message: error.message })
+                )
+              );
+            yield* save(configured);
           }),
-        redistributables: (appID: number) =>
-          Effect.fail(
-            new LibraryError({
-              gameId: appID,
-              message: 'Redistributables require the desktop host',
+        redistributables: (appID: number, downloadId: string) =>
+          installRedistributables(appID, dataDir, (progress) =>
+            downloads.report(downloadId, {
+              progress: progress.overallProgress / 100,
+              ...(progress.redistributableName && {
+                phase: `Installing ${progress.redistributableName}`,
+              }),
+              ...(progress.kind === 'done' && { phase: null }),
             })
+          ).pipe(
+            Effect.provideService(Library, library),
+            Effect.provideService(Events, events),
+            Effect.flatMap((result) =>
+              result === 'not-found'
+                ? Effect.fail(
+                    new LibraryError({
+                      gameId: appID,
+                      message: 'Game not found',
+                    })
+                  )
+                : Effect.succeed(result)
+            ),
+            Effect.mapError(
+              (error) =>
+                new LibraryError({ gameId: appID, message: error.message })
+            )
           ),
       };
     })

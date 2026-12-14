@@ -5,21 +5,24 @@ It shows your library, connection state and, on hosts with download support,
 live progress. The host launches games on its own machine.
 
 From the repository root, install dependencies and build the workspace packages
-once with `bun install` and `bun run build`. Start the Bun host in one terminal.
+once with `bun install` and `bun run build`. Start the Bun host in one terminal,
+or keep the desktop app running.
 
 ```sh
 bun run host /path/to/games
 ```
 
-In another terminal, select the host's data directory and start the client.
+In another terminal, start the client. On Linux it finds the host's
+`client.json` in `~/.local/share/OpenGameInstaller`, the default profile.
 
 ```sh
-OGI_DIRECTORY="$HOME/.ogi/host" bun examples/frontend
+bun examples/frontend
 ```
 
-For an existing host, set `OGI_DIRECTORY` to the directory containing its
-`client.json`. For example, `ogi dev` uses `$HOME/.ogi/dev`. Keep this file
-private. The client waits for it and reconnects when the host restarts.
+For a host on another profile, or on Windows and macOS, set `OGI_DIRECTORY`
+to the directory containing its `client.json`. For example, `ogi dev` uses
+`$HOME/.ogi/dev`. Keep this file private. The client waits for it and
+reconnects when the host restarts.
 
 | Command | Action |
 | --- | --- |

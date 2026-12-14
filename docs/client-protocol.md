@@ -14,33 +14,38 @@ frontends   Svelte (Electron) · terminal example · third-party
                │  adapters: LibraryStore, Engines, Debrid, Installer, DownloadStore …
             application/          Electron or standalone Bun host
                │
-            addon-server ─ ws /   bun addons (unchanged; `ogi dev` hosts it
-                                  itself and the app joins as an SDK client)
+            addon-server ─ ws /   bun addons (each host starts its own,
+                                  application/src/bun/addons.ts)
 ```
 
 ## Choosing a host
 
-Both hosts serve the same protocol. Frontends discover the endpoint through
-`client.json` and use the SDK. Loading a library, rendering changes and
-invoking commands work independently of the host's storage implementation.
+There is one host, `application/src/bun/main.ts`. Frontends discover the
+endpoint through `client.json` and use the SDK. Loading a library, rendering
+changes and invoking commands work independently of the host's storage
+implementation.
 
-| Host | Use it for |
+| Run it with | Use it for |
 | --- | --- |
-| Electron, with a window or `--headless` | Desktop database, addons, managed launching and the download pipeline |
-| `bun run host /path/to/games` | Addons, search, HTTP/debrid/torrent downloads, native setup and launching without Electron |
+| Electron, with a window or `--headless` | The desktop app; it starts the Bun host on its data directory and restarts it if it crashes |
+| `bun run host /path/to/games` | Addons, search, downloads, setup and launching without Electron |
 
 The Bun host scans trusted roots for `.ogi-game.json` at startup. Launches
 execute the manifest's command as the current user. Only select folders you
-trust. Without a path it scans `$OGI_DIRECTORY/games`. Its default profile
-is `~/.ogi/host`. Keep it separate from the desktop profile. Stop with Ctrl+C
-to release the credentials file. After a forced kill, the next Bun start checks
-the previous host PID before reclaiming the file.
+trust. Without a path it scans only the download location (`downloads` in the
+profile by default). Its profile is `$OGI_DIRECTORY`, else the desktop app's
+data directory (`~/.local/share/OpenGameInstaller` on Linux, see
+`application/src/bun/paths.ts`), so it shares the desktop library and settings.
+One host holds a profile at a time through a lock on `host.lock`, which the OS
+releases when the host dies, even after a forced kill. A second host on the
+same profile fails to start. Stop with Ctrl+C to remove `client.json`. After a
+forced kill it stays until the next host replaces it, and clients retry until
+then.
 
-Launch order lasts for the Bun session. Restart to rescan the folders. Addons
-run from `$OGI_DIRECTORY/addons` and torrent/debrid settings come from
-`$OGI_DIRECTORY/providers.json`. Through qBittorrent, the host only manages
-torrents tagged `ogi`. UMU, redistributables and desktop configuration require
-the Electron host.
+Library, launch order and settings, including torrent and debrid keys, live in
+`ogi.sqlite`. Restart to rescan the folders. Addons run from `addons` in the
+profile. Through qBittorrent, the host only manages torrents tagged `ogi`.
+UMU launches, redistributables and game configuration run in the host itself.
 An unsupported method reports `MethodNotFound`. The [reference frontend](../examples/frontend)
 shows how to keep the library usable when download subscriptions are unavailable.
 
@@ -81,7 +86,7 @@ stop()           ── unsubscribe { id: 2 } ───────────�
 | pipeline: `downloads.enqueue`, sources + setup | #278 | done  |
 | renderer downloads on `OGIClient`       | #278 | done  |
 | client-kit: `OGIClient.live`, list reducers, `/local` | — | done |
-| renderer launch on `OGIClient`; delete bridges | — | next |
+| renderer launch on `OGIClient`; delete bridges | — | done |
 | library reads and collection subscriptions | — | done |
 | standalone Bun manifest host and terminal client | — | done |
 | Rust `ogi-client` and GPUI Deck | — | later |

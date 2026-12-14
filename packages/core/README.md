@@ -59,8 +59,9 @@ const server = yield* OGIServer.make({
 addonServer.routeUpgrade('/client', (ws) => server.serve(fromWs(ws)));
 ```
 
-The Electron host does this in `application/src/electron/server/client-server.ts`
-and provides `Library` with `LibraryLive` + `LibraryStoreFromDatabase`.
+The host does this in `application/src/bun/main.ts`, adapting `Bun.serve`'s
+socket to a `ServerSocket`, and provides `Library` with `LibraryLive` + the
+`LibraryStore` from `application/src/bun/storage.ts`.
 
 ### Writing a handler
 
@@ -84,36 +85,37 @@ desktop app must behave the same after every pass.
 ### Done: protocol + library slice
 
 - `OGIServer`, router, socket adapter, contract test (`server.test.ts`)
-- `Library` service moved here; the app keeps only `LibraryStoreFromDatabase`
+- `Library` service moved here; the app keeps only its `LibraryStore`
 - manifests and delete guards moved here with their tests
 - `Events` service; `sendNotification` publishes to it
 - game launch/exit published as `library.watch` updates
 
 ### Done: events
 
-Notices go through core `Events`; nothing outside the bridge talks to a window.
+Notices go through core `Events`; nothing in the host talks to a window.
 
-- `publishEvent(...)` in `application/src/electron/server/events-bridge.ts` is
-  the only way to emit: notifications, addon started/updated/manifests,
-  launch requested/failed, migrations, changelog, OOBE log
+- the host emits with `Events.publish`: notifications, addon
+  started/updated/manifests, OOBE log. Electron's own startup notices
+  (migrations, changelog, launch requested/failed) go to the window through
+  `publishShellEvent` in `application/src/electron/lib/renderer-events.ts`
 - game launch/exit are `Library.notifyLaunched/Exited`, delivered on
   `library.watch`
-- `forwardEventsToRenderer` maps each event back to its old IPC channel, so the
-  Svelte app is unchanged. It is deleted once the renderer subscribes over the
-  protocol.
+- the renderer subscribes over the protocol; `application/src/frontend/lib/core/feeds.ts`
+  maps each event to the document event older views listen for
 - `checkForAddonUpdates` and `AddonManagerHandler` no longer take `mainWindow`
 
-Still on IPC, on purpose. These are **state**, so each moves with the pass that
-owns it, onto that group's `watch`, not onto `Events`:
+These IPC channels were **state**, so each moved with the pass that owned it,
+onto that group's stream, not onto `Events`. Of these, only `splash-*` is
+still IPC:
 
-| Channel                                   | Moves with | Becomes                 |
+| Channel                                   | Moved with | Became                  |
 | ----------------------------------------- | ---------- | ----------------------- |
 | `ddl:*`, `torrent:*`, `addon-downloads`   | downloads  | `downloads.watch`       |
 | `setup:log`, `processing:progress`        | downloads  | `downloads.logs/watch`  |
 | `app:redistributable-progress`            | downloads  | `downloads.watch`       |
-| `game:removal-progress`                   | launch     | `library.watch`         |
+| `game:removal-progress`                   | launch     | `library.removals`      |
 | `input-asked`                             | prompts    | `prompts.watch`         |
-| `splash-*`                                | stays      | host-only (splash UI)   |
+| `splash-*`                                | stays      | shell-only (splash UI)  |
 
 ### Done: prompts
 
@@ -126,9 +128,8 @@ owns it, onto that group's `watch`, not onto `Events`:
   routers no longer take `mainWindow`
 - addon `input-asked` goes through `AddonServer({ askInput })` to an `Input`
   prompt; `sendAskForInput`, `currentScreens`, and `screenInputCallbacks` are gone
-- `showPromptsInWindow` (`application/.../server/prompts-bridge.ts`) shows
-  prompts in the desktop UI: `Input` on the existing modal, `Confirm` as the
-  same native dialog. Deleted once the renderer uses `prompts.watch`.
+- the renderer shows them from `prompts.watch` (`feeds.ts`): `Input` on the
+  existing modal, `Confirm` on `ConfirmPromptModal`.
 
 Not moved: the root password prompt. `app.grantRootPassword` was never
 implemented (it throws), so there is no flow to port yet. When one exists, add
@@ -147,18 +148,16 @@ Launcher.launch(appID)
 ```
 
 - adapters: `LaunchHooks` (run `launch-app` on every addon) and `GameRunner`
-  (start the process). The Electron host's are in
-  `application/src/electron/server/launch-adapters.ts`.
-- `Launched`/`Exited` carry `managed`. Core runs hooks only for managed
-  sessions; the renderer runs them only for the rest, so a session never gets
-  hooks twice while both paths exist.
+  (start the process). The host's are in `application/src/bun/addons.ts` and
+  `application/src/bun/library.ts`.
+- `Launched`/`Exited` carry `managed`. Core runs post hooks only for managed
+  sessions, the ones its `Launcher` started.
 - the Launcher is built inside the client server's scope, so its post-hook
   watcher stops with the protocol.
 
-Still in the renderer: `PlayPage` / `GameManager` / `GameLaunchOverlay` keep
-their own launch + hooks for desktop launches. They switch to `library.launch`
-when the renderer moves to `OGIClient`. The Steam `--game-id` flow in `main.ts`
-also keeps its own hooks, because the wrapper command runs between them.
+`PlayPage` and the Steam `--game-id` flow (`GameLaunchOverlay`) call
+`library.launch`, passing the Steam wrapper command, and `library.hooks` for
+hook-only launches. `GameManager` follows `library.watch` for launch state.
 
 ### Done: download state
 
@@ -166,18 +165,15 @@ Core owns what every client sees about downloads; engines no longer hold a
 window.
 
 ```
-engine (ddl / torrent / setup / redist / addon card)
-  └─ emitDownload(channel, data)          application/.../downloads-bridge.ts
-       ├─ toPatch → Downloads.report/remove/log   (core: downloads.watch, logs)
-       └─ sendIPCMessage(channel, data)           (renderer, unchanged)
+engine (direct / torrent / setup / redist)    application/src/bun/*.ts
+  └─ Downloads.report/log                     (core: downloads.watch, logs)
 ```
 
 - `Downloads` merges partial reports, so each source sends only what it
   knows (engines: progress; the addon card: name/appID; setup: status).
 - `downloads.pause/resume/cancel` go through the `DownloadControl` adapter,
   which finds the engine that owns the id (or the queue, if it hasn't started).
-- `Download` / `TorrentDownload` constructors and the ddl/torrent routers no
-  longer take `mainWindow`.
+- engines live in `application/src/bun/engines.ts` and `torrents.ts`.
 
 ### Done: pipeline
 
@@ -207,40 +203,35 @@ enqueue(result) ─▶ record saved (step: download)
 - the sleep lock watches `downloads.watch` itself: awake while anything is
   resolving, downloading, extracting, or setting up.
 
-Adapters (all in `lib/pipeline/adapters.ts`; Electron's in
-`application/src/electron/server/pipeline/`):
+Adapters (all in `lib/pipeline/adapters.ts`; the host's are wired in
+`application/src/bun/runtime.ts`):
 
-| Adapter         | Electron implementation                                  |
-| --------------- | -------------------------------------------------------- |
-| `Engines`       | ddl `DownloadService` + `startTorrent`, via `onTerminal` |
-| `Debrid`        | Real-Debrid / AllDebrid clients, TorBox / Premiumize HTTP |
-| `PipelineConfig`| settings: download root, torrent client                  |
-| `SetupFiles`    | guarded fs helpers from `handler.setup.ts`               |
-| `AddonCalls`    | `AddonConnection.deferred` (or the SDK under `ogi dev`)  |
-| `Installer`     | `insertApp` / `updateAppVersion` / redistributables      |
-| `DownloadStore` | the existing `downloads` table (`download_info.pipeline`) |
-| `SleepLock`     | Electron `powerSaveBlocker`                              |
+| Adapter         | Host implementation                                          |
+| --------------- | ------------------------------------------------------------ |
+| `Engines`       | HTTP in `bun/engines.ts`, webtorrent/qBittorrent in `bun/torrents.ts` |
+| `Debrid`        | Real-Debrid / AllDebrid / TorBox / Premiumize in `lib/debrid.ts` |
+| `PipelineConfig`| settings: download root, torrent client (`bun/runtime.ts`)   |
+| `SetupFiles`    | guarded fs helpers in `bun/setup.ts`                         |
+| `AddonCalls`    | `AddonConnection.deferred` (`lib/addon-adapter.ts`)          |
+| `Installer`     | library save / update / redistributables in `bun/setup.ts`   |
+| `DownloadStore` | the `downloads` table (`download_info.pipeline`), `bun/storage.ts` |
+| `SleepLock`     | `systemd-inhibit` / `caffeinate` in `bun/runtime.ts`         |
 
 ### Done: `ogi dev`
 
-`ogi dev` (ogi-kit) hosts the addon server itself and launches the app with
-`--no-server`. The app then serves `/client` on its own loopback port
-(`client.json` has the url) and core reaches addons as an SDK client of the
-CLI's server: `AddonsFromDevServer` and `LaunchHooksFromDevServer` in
-`application/src/electron/server/dev-addons.ts`. Addon `input-asked` from
-that server goes to core `Prompts` too, so any client can answer.
+`ogi dev` (ogi-kit) hosts an addon server itself and launches the app with
+`--no-server` and `OGI_DIRECTORY=~/.ogi/dev`. The app's host serves `/client`
+on that profile as usual (`client.json` has the url) and starts its own addon
+server (`application/src/bun/addons.ts`), whose `input-asked` goes to core
+`Prompts`, so any client can answer.
 
-### Next: the rest of the renderer
+### Done: Bun host
 
-Launch (`PlayPage`, `GameManager`) and the IPC bridges for events and prompts
-still exist; launch can move to `library.launch` the same way downloads moved.
-
-### Standalone Bun host
-
-`application/src/bun` provides a read-only manifest store and a native
-game runner. It uses the same core library, launcher and WebSocket protocol
-as Electron. See the [host guide](../../docs/client-protocol.md) for supported
-operations and the [terminal example](../../examples/frontend) to try it.
+`application/src/bun` is the only host. Electron (`application/src/electron/host.ts`)
+starts it on the desktop data directory and restarts it if it crashes;
+`bun run host` runs it alone. See the [host guide](../../docs/client-protocol.md)
+for supported operations and the [terminal example](../../examples/frontend)
+to try it.
 
 ## Migration map
 
@@ -264,7 +255,7 @@ in `application/` as an adapter or Electron glue.
 | debrid (renderer services + `handler.{realdebrid,alldebrid}.ts`) | host `Debrid` | done |
 | `handlers/handler.{setup,redists}.ts` | host `SetupFiles` / `Installer`  | done       |
 | `manager/manager.{queue,webtorrent}.ts` | host (engine internals)        | stays      |
-| `server/addon-{server,downloads,lifecycle}.ts` | `core/addons/`          | addons     |
+| `server/addon-{server,downloads,lifecycle}.ts` | host `bun/addons.ts` behind core `Addons` | done |
 | `manager/manager.addon*.ts`, `lib/addon-links.ts`, `lib/marketplace*.ts` | `core/addons/` | addons |
 | `startup.ts` (`checkForAddonUpdates`, `reinstallAddonDependencies`) | `core/addons/` | addons |
 | `database/`                           | `core/storage/` (host passes driver) | headless |

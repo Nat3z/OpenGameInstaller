@@ -35,7 +35,14 @@ test('only a full ogi dev pair is used', () => {
       OGI_ADDON_SERVER_PORT: '9000',
       OGI_ADDON_SERVER_SECRET: 's',
     })
-  ).toEqual({ port: 9000, secret: 's' });
+  ).toEqual({ port: 9000, secret: 's', addons: [] });
+  expect(
+    devAddonServer({
+      OGI_ADDON_SERVER_PORT: '9000',
+      OGI_ADDON_SERVER_SECRET: 's',
+      OGI_DEV_ADDONS: JSON.stringify([{ secret: 'a', path: '/addon' }]),
+    })?.addons
+  ).toEqual([{ secret: 'a', path: '/addon' }]);
 });
 
 test("under ogi dev the host serves addons on the CLI's port and secret", async () => {
@@ -44,11 +51,18 @@ test("under ogi dev the host serves addons on the CLI's port and secret", async 
   const port = await freePort();
   process.env.OGI_ADDON_SERVER_PORT = String(port);
   process.env.OGI_ADDON_SERVER_SECRET = 'dev-secret';
+  process.env.OGI_DEV_ADDONS = JSON.stringify([
+    { secret: 'addon-secret', path: '/addon' },
+  ]);
   const accepts = await Effect.runPromise(
     Effect.flatMap(AddonRuntime, ({ server }) =>
       Effect.promise(async () => {
         const health = await fetch(`http://127.0.0.1:${port}/health`);
-        return health.ok && server.acceptsSecret('dev-secret');
+        return (
+          health.ok &&
+          server.acceptsSecret('dev-secret') &&
+          server.acceptsSecret('addon-secret')
+        );
       })
     ).pipe(
       Effect.provide(

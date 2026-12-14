@@ -32,6 +32,8 @@ const EXECUTABLE: string =
 export interface DevServer {
   port: number;
   secret: string;
+  /** Each dev addon's own secret and folder, so the host can tell them apart. */
+  addons: { secret: string; path: string }[];
 }
 
 /** Tag that local builds installed with `fromBuild` live under. */
@@ -321,6 +323,7 @@ export class LaunchTool {
             OGI_DIRECTORY: join(homedir(), '.ogi', 'dev'),
             OGI_ADDON_SERVER_PORT: String(dev.port),
             OGI_ADDON_SERVER_SECRET: dev.secret,
+            OGI_DEV_ADDONS: JSON.stringify(dev.addons),
           })
         );
 

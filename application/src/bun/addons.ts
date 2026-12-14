@@ -24,18 +24,31 @@ const logger = createLogger(LOGGER_PREFIXES.core);
 /** The port older addon SDKs hardcode. */
 const LEGACY_ADDON_PORT = 7654;
 
+const DevAddons = Schema.parseJson(
+  Schema.Array(Schema.Struct({ secret: Schema.String, path: Schema.String }))
+);
+
 /**
- * `ogi dev` names the port and secret its addon dials, so the host serves
- * that addon on them instead of picking its own.
+ * `ogi dev` names the port and secret its addons dial, so the host serves
+ * them on those instead of picking its own. Each dev addon also has its own
+ * secret (OGI_DEV_ADDONS), which maps its connection to its checkout.
  */
 export const devAddonServer = (
   env: NodeJS.ProcessEnv = process.env
-): { port: number; secret: string } | undefined => {
+):
+  | {
+      port: number;
+      secret: string;
+      addons: readonly { secret: string; path: string }[];
+    }
+  | undefined => {
   const port = Number(env.OGI_ADDON_SERVER_PORT);
   const secret = env.OGI_ADDON_SERVER_SECRET;
-  return Number.isInteger(port) && port > 0 && secret
-    ? { port, secret }
-    : undefined;
+  if (!Number.isInteger(port) || port <= 0 || !secret) return undefined;
+  const addons = Schema.decodeUnknownOption(DevAddons)(
+    env.OGI_DEV_ADDONS ?? '[]'
+  );
+  return { port, secret, addons: addons._tag === 'Some' ? addons.value : [] };
 };
 
 const Overrides = Schema.parseJson(
@@ -206,6 +219,14 @@ export const addonRuntime = (directory: string) =>
           : Effect.orElse(listen(LEGACY_ADDON_PORT), () => listen(0)),
         ({ server }) => server.stop().pipe(Effect.ignore)
       );
+      // Dev addons connect on their own; their folder gives the icon.
+      for (const { secret } of dev?.addons ?? []) server.allowSecret(secret);
+      server.on('connect', (connection) => {
+        const path = dev?.addons.find(
+          ({ secret }) => secret === connection.secret
+        )?.path;
+        if (path) connection.filePath = path;
+      });
       server.on('notification', ({ id, type, message }) => {
         Effect.runSync(
           events.publish({ _tag: 'Notification', id, level: type, message })

@@ -5,15 +5,17 @@ import { Effect } from 'effect';
 import { app, BrowserWindow, globalShortcut, ipcMain, shell } from 'electron';
 import { join } from 'path';
 import { closeDatabase, getOpenDatabase } from '@/electron/database/index.js';
-import { startAddons } from '@/electron/handlers/handler.addon.js';
 import { shutdownDirectDownloads } from '@/electron/handlers/handler.ddl.js';
 import {
   awaitPendingFileDeletions,
-  type ExecuteWrapperResult,
-  executeWrapperCommandForApp,
   hasPendingFileDeletions,
-  launchGameFromLibrary,
 } from '@/electron/handlers/handler.library.js';
+import {
+  hostClient,
+  startHost,
+  stopHost,
+  waitForHost,
+} from '@/electron/host.js';
 import {
   isGamescopeSession,
   tagWindowForGamescope,
@@ -35,7 +37,6 @@ import {
   parseWrapperAfterSeparator,
 } from '@/electron/lib/single-instance-launch.js';
 import { Addon } from '@/electron/manager/manager.addon.js';
-import { waitForAddonManifests } from '@/electron/manager/manager.addon-readiness.js';
 import { __dirname, isDev } from '@/electron/manager/manager.paths.js';
 import { stopClient } from '@/electron/manager/manager.webtorrent.js';
 import { createElectronRouter } from '@/electron/rpc/router.js';
@@ -45,19 +46,15 @@ import {
   forkElectronEffect,
   runElectronEffect,
 } from '@/electron/runtime.js';
-import { runLaunchAppHooks } from '@/electron/server/addon-lifecycle.js';
 import {
   getAddonServer,
   isAddonServerListening,
   isSecurityCheckEnabled,
   port,
-  startAddonServer,
   stopAddonServer,
 } from '@/electron/server/addon-server.js';
-import { configureAddons } from '@/electron/server/addons-adapter.js';
 import {
   awaitManagedPostHooks,
-  startClientServer,
   stopClientServer,
 } from '@/electron/server/client-server.js';
 import {
@@ -67,15 +64,9 @@ import {
 import { showPromptsInWindow } from '@/electron/server/prompts-bridge.js';
 import {
   awaitEndingSessions,
-  finishOnExit,
   releaseWindowHolds,
 } from '@/electron/server/unmanaged-sessions.js';
-import { Library } from '@/electron/services/index.js';
-import {
-  checkForAddonUpdates,
-  IS_NIXOS,
-  startupEnvironmentReady,
-} from '@/electron/startup.js';
+import { IS_NIXOS, startupEnvironmentReady } from '@/electron/startup.js';
 import {
   closeSplashWindow,
   runStartupTasks,
@@ -305,71 +296,16 @@ function registerClientReadyListener() {
   });
 }
 
-async function ensureAddonServerRunning() {
-  if (isAddonServerListening) return;
-  if (hookArgs && hookArgs.noAddonServer) return;
-
-  try {
-    await runElectronEffect(startAddonServer());
-    logger.sync.info(`Addon Server is running on http://localhost:${port}`);
-    logger.sync.info(`Server is being executed by electron!`);
-  } catch (error) {
-    const err = error as NodeJS.ErrnoException;
-    if (err.code === 'EADDRINUSE') {
-      logger.sync.warn(
-        `[addon-server] Port ${port} is already in use, continuing startup`
-      );
-      return;
-    }
-    throw error;
-  }
-}
-
-/** Both the renderer and external clients read library and downloads here. */
-async function serveClientProtocol(): Promise<boolean> {
-  try {
-    if (isAddonServerListening) await startClientServer('addon-server');
-    else if (hookArgs?.noAddonServer) await startClientServer('standalone');
-    else throw new Error(`The addon server could not listen on port ${port}`);
-    return true;
-  } catch (error) {
-    logger.sync.error('[client] Could not start the client protocol', error);
-    if (!isHeadless()) {
-      sendNotification({
-        message: `Library and downloads unavailable. ${formatError(error)}. Restart OGI to reconnect.`,
-        id: 'client-startup-failed',
-        type: 'error',
-      });
-    }
-    return false;
-  }
-}
-
-/** `serveClients: false` leaves `/client` for the caller to start later. */
-async function startAddonRuntime({ serveClients = true } = {}) {
-  if (!hookArgs?.noAddonServer) await ensureAddonServerRunning();
-  sendNotification({
-    message: 'Addons Starting...',
-    id: Math.random().toString(36).substring(7),
-    type: 'success',
-  });
-  await runElectronEffect(startAddons());
-  // After the addons spawn: a launch from a client that just read
-  // `client.json` waits on their hooks, and restored setups on the addons
-  // they need.
-  if (serveClients) await serveClientProtocol();
+/** The Bun host owns addons and the protocol; the window waits for it. */
+async function startAddonRuntime() {
+  startHost();
+  if (!(await waitForHost()))
+    logger.sync.error('[host] The Bun host did not start in time');
 }
 
 async function onMainAppReady() {
   closeSplashWindow();
   if (!mainWindow || mainWindow.isDestroyed()) return;
-
-  // Run addon update check first so AddonUpdateAvailable is published before
-  // AddonsStarted; the renderer collects updates, then auto-updates on start.
-  await runElectronEffect(checkForAddonUpdates());
-  publishEvent({ _tag: 'AddonsStarted' });
-  await runElectronEffect(waitForAddonManifests());
-  publishEvent({ _tag: 'AddonManifestsReady' });
 
   // Register process-wide listeners only once
   if (!listenersRegistered) {
@@ -562,30 +498,13 @@ async function startHeadless(): Promise<void> {
     app.quit();
     return;
   }
-  await startAddonRuntime({ serveClients: false });
-  // Optional, and it must not hold up `/client` if the marketplace hangs.
-  await runElectronEffect(
-    checkForAddonUpdates().pipe(
-      Effect.timeout('30 seconds'),
-      Effect.catchAll((error) =>
-        logger.warn('[headless] Skipped the addon update check', error)
-      )
-    )
-  );
-  publishEvent({ _tag: 'AddonsStarted' });
-  await runElectronEffect(waitForAddonManifests());
-  // The renderer's config-update is the addon handshake (`connect`, saved
-  // settings, events); headless sends it from here, before any client can
-  // launch a game whose hooks aren't announced yet.
-  await runElectronEffect(configureAddons);
-  // Without a protocol endpoint nothing could drive this process: stop
-  // rather than report a readiness it lacks.
-  if (!(await serveClientProtocol())) {
+  // The Bun host serves the protocol; headless only keeps it running.
+  startHost();
+  if (!(await waitForHost())) {
     process.exitCode = 1;
     app.quit();
     return;
   }
-  publishEvent({ _tag: 'AddonManifestsReady' });
   logger.sync.info(
     '[headless] Ready; client.json written to the data directory'
   );
@@ -613,34 +532,7 @@ function focusMainWindow(): boolean {
   return true;
 }
 
-function sendLaunchRequestedToRenderer(gameId: number) {
-  publishEvent({ _tag: 'GameLaunchRequested', appID: gameId });
-}
-
-function sendLaunchErrorToRenderer(gameId: number) {
-  publishEvent({ _tag: 'GameLaunchFailed', appID: gameId });
-}
-
-async function runAddonLaunchEvent(
-  gameId: number,
-  launchType: 'pre' | 'post'
-): Promise<{ success: boolean; error?: string }> {
-  return runElectronEffect(
-    Effect.gen(function* () {
-      const library = yield* Library;
-      const libraryInfo = yield* library.get(gameId);
-      if (!libraryInfo) {
-        return { success: false, error: 'Game not found in library' };
-      }
-      return yield* runLaunchAppHooks(libraryInfo, launchType);
-    }).pipe(
-      Effect.catchAll((error) =>
-        Effect.succeed({ success: false, error: formatError(error) })
-      )
-    )
-  );
-}
-
+/** Forwards a second instance's launch to the host, which runs the hooks. */
 async function handleRemoteLaunchRequest(
   payload: LaunchForwardPayload
 ): Promise<{ success: boolean; error?: string }> {
@@ -648,129 +540,32 @@ async function handleRemoteLaunchRequest(
     `[single-instance] Remote launch requested for game ${payload.gameId}`,
     payload
   );
-
   focusMainWindow();
-
-  if (payload.noLaunch) {
-    if (!payload.runPre && !payload.runPost) {
-      return {
-        success: false,
-        error: 'No hook stage specified for no-launch request',
-      };
-    }
-
-    if (payload.runPre) {
-      const preResult = await runAddonLaunchEvent(payload.gameId, 'pre');
-      if (!preResult.success) {
-        return preResult;
-      }
-    }
-
-    if (payload.runPost) {
-      const postResult = await runAddonLaunchEvent(payload.gameId, 'post');
-      if (!postResult.success) {
-        return postResult;
-      }
-    }
-
-    return { success: true };
-  }
-
-  // The whole flow (pre hooks, game, post hooks) holds the game, so a core
-  // launch can't start it, or run its own hooks, in the middle.
-  const token = await holdGame(payload.gameId);
-  if (!token) {
-    sendLaunchErrorToRenderer(payload.gameId);
-    return { success: false, error: 'The game is already being launched' };
-  }
-
-  if (payload.wrapperCommand && payload.wrapperCommand.trim().length > 0) {
-    try {
-      sendLaunchRequestedToRenderer(payload.gameId);
-
-      const preResult = await runAddonLaunchEvent(payload.gameId, 'pre');
-      if (!preResult.success) {
-        sendLaunchErrorToRenderer(payload.gameId);
-        return preResult;
-      }
-
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.hide();
-      }
-
-      let wrapperResult: ExecuteWrapperResult;
-      try {
-        wrapperResult = await runElectronEffect(
-          executeWrapperCommandForApp(
-            payload.gameId,
-            payload.wrapperCommand,
-            payload.wrapperCommand.includes('steam-launch-wrapper')
-              ? 'steam-proton'
-              : 'unknown',
-            payload.launchEnv
-          )
-        );
-      } finally {
-        focusMainWindow();
-      }
-
-      if (!wrapperResult.success) {
-        sendLaunchErrorToRenderer(payload.gameId);
+  const library = hostClient().library;
+  try {
+    if (payload.noLaunch) {
+      if (!payload.runPre && !payload.runPost)
         return {
           success: false,
-          error: wrapperResult.error ?? 'Wrapped launch failed',
+          error: 'No hook stage specified for no-launch request',
         };
-      }
-
-      const postResult = await runAddonLaunchEvent(payload.gameId, 'post');
-      if (!postResult.success) {
-        sendLaunchErrorToRenderer(payload.gameId);
-        return postResult;
-      }
-      // The hooks already ran here: this only clears the window's state.
-      void sendIPCMessage('game:exit', { id: payload.gameId });
+      if (payload.runPre)
+        await library.hooks({ appID: payload.gameId, stage: 'pre' });
+      if (payload.runPost)
+        await library.hooks({ appID: payload.gameId, stage: 'post' });
       return { success: true };
-    } finally {
-      releaseGame(payload.gameId, token);
     }
+    const wrapper = payload.wrapperCommand?.trim() || undefined;
+    await library.launch({
+      appID: payload.gameId,
+      wrapper,
+      env: payload.launchEnv,
+    });
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: formatError(error) };
   }
-
-  sendLaunchRequestedToRenderer(payload.gameId);
-
-  const preResult = await runAddonLaunchEvent(payload.gameId, 'pre');
-  if (!preResult.success) {
-    releaseGame(payload.gameId, token);
-    sendLaunchErrorToRenderer(payload.gameId);
-    return preResult;
-  }
-
-  // Started: the session's exit runs the post hooks, then releases. A failed
-  // or rejected start cancels it, which releases right away.
-  const launchResult = await runElectronEffect(
-    Effect.gen(function* () {
-      const session = yield* finishOnExit(payload.gameId, token);
-      const result = yield* launchGameFromLibrary(
-        payload.gameId,
-        payload.launchEnv
-      ).pipe(Effect.onError(() => session.cancel));
-      if (!result.success) yield* session.cancel;
-      return result;
-    })
-  ).catch((error: unknown) => ({ success: false, error: formatError(error) }));
-
-  if (!launchResult.success) sendLaunchErrorToRenderer(payload.gameId);
-  return launchResult;
 }
-
-const holdGame = (gameId: number): Promise<string | null> =>
-  runElectronEffect(
-    Effect.flatMap(Library, (library) => library.reserve(gameId))
-  );
-
-const releaseGame = (gameId: number, token: string): void =>
-  void runElectronEffect(
-    Effect.flatMap(Library, (library) => library.unreserve(gameId, token))
-  );
 
 // the lock is scoped to userData, so a separate data directory (e.g. `ogi dev`)
 // gets its own instead of quitting into an installed OpenGameInstaller
@@ -804,7 +599,6 @@ if (!gotTheLock) {
           })
           .catch((error: unknown) => {
             focusMainWindow();
-            sendLaunchErrorToRenderer(launchPayload.gameId);
             logger.sync.error(
               `[single-instance] Launch failed for game ${launchPayload.gameId}:`,
               error
@@ -920,6 +714,7 @@ async function shutdown(): Promise<void> {
         ],
         { concurrency: 'unbounded', discard: true }
       );
+      yield* Effect.promise(stopHost);
       releasePowerSaveBlock();
       logger.sync.info('Stopping torrent client...');
       yield* stopClient();

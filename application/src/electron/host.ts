@@ -1,0 +1,155 @@
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { type Credentials, OGIClient } from '@ogi-sdk/client-kit';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Duration, Effect, Fiber, Schedule } from 'effect';
+import { app } from 'electron';
+import { __dirname as dataDirectory } from '@/electron/manager/manager.paths.js';
+
+const logger = createLogger(LOGGER_PREFIXES.electron);
+
+/**
+ * Supervises the Bun host, which owns addons, downloads and the library.
+ * Electron is only its desktop shell: it starts the host on the same data
+ * directory, restarts it when it crashes and stops it on quit.
+ */
+
+let child: ChildProcess | undefined;
+let connection: Credentials | undefined;
+let supervisor: Fiber.RuntimeFiber<void, never> | undefined;
+let client: OGIClient | undefined;
+
+/** Where the renderer and shell connect; undefined while the host starts. */
+export const hostConnection = (): Credentials | undefined => connection;
+
+const command = (): [string, string[]] => {
+  if (!app.isPackaged)
+    return ['bun', [join(app.getAppPath(), 'src', 'bun', 'main.ts')]];
+  const name = process.platform === 'win32' ? 'ogi-host.exe' : 'ogi-host';
+  return [join(process.resourcesPath, 'host', name), []];
+};
+
+/** client.json written by this child, once it listens. */
+const readCredentials = (pid: number): Credentials | undefined => {
+  const file = join(dataDirectory, 'client.json');
+  if (!existsSync(file)) return undefined;
+  try {
+    const { url, token, hostPid } = JSON.parse(readFileSync(file, 'utf8')) as {
+      url: string;
+      token: string;
+      hostPid: number;
+    };
+    return hostPid === pid ? { url, token } : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** One host process: resolves when it exits, after publishing its endpoint. */
+const runOnce = Effect.async<number | null, Error>((resume) => {
+  const [executable, args] = command();
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    OGI_DIRECTORY: dataDirectory,
+  };
+  if (app.isPackaged)
+    env.OGI_MIGRATIONS = join(process.resourcesPath, 'drizzle');
+  const proc = spawn(executable, args, {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child = proc;
+  proc.stdout?.on('data', (data) =>
+    logger.sync.info(`[host] ${String(data).trimEnd()}`)
+  );
+  proc.stderr?.on('data', (data) =>
+    logger.sync.warn(`[host] ${String(data).trimEnd()}`)
+  );
+
+  const poll = setInterval(() => {
+    if (!connection && proc.pid) connection = readCredentials(proc.pid);
+  }, 100);
+  const timeout = setTimeout(() => {
+    if (!connection) logger.sync.error('[host] No client.json after 30s');
+  }, 30_000);
+  const done = () => {
+    clearInterval(poll);
+    clearTimeout(timeout);
+    connection = undefined;
+    if (child === proc) child = undefined;
+  };
+  proc.once('error', (error) => {
+    done();
+    resume(Effect.fail(error));
+  });
+  proc.once('exit', (code) => {
+    done();
+    resume(Effect.succeed(code));
+  });
+  return Effect.sync(() => stopProcess(proc));
+});
+
+const stopProcess = (proc: ChildProcess): void => {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  proc.kill('SIGTERM');
+  setTimeout(() => {
+    if (proc.exitCode === null && proc.signalCode === null)
+      proc.kill('SIGKILL');
+  }, 5_000).unref();
+};
+
+/** Starts the host and keeps it running until `stopHost`. */
+export const startHost = (): void => {
+  if (supervisor) return;
+  const loop = runOnce.pipe(
+    Effect.flatMap((code) =>
+      Effect.fail(new Error(`Host exited with code ${code ?? 'signal'}`))
+    ),
+    Effect.tapError((error) => logger.warn('[host] Restarting', error)),
+    // Crashes restart with a growing delay, capped at 10 seconds.
+    Effect.retry(
+      Schedule.exponential('500 millis').pipe(
+        Schedule.union(Schedule.spaced('10 seconds'))
+      )
+    ),
+    Effect.ignore
+  );
+  supervisor = Effect.runFork(loop);
+};
+
+/** Waits until the host has published its endpoint. */
+export const waitForHost = (
+  timeout: Duration.DurationInput = '30 seconds'
+): Promise<Credentials | undefined> =>
+  Effect.runPromise(
+    Effect.suspend(() =>
+      connection ? Effect.succeed(connection) : Effect.fail('starting')
+    ).pipe(
+      Effect.retry(Schedule.spaced('100 millis')),
+      Effect.timeout(timeout),
+      Effect.orElseSucceed(() => undefined)
+    )
+  );
+
+/** The shell's own client to the host, for single-instance launches. */
+export const hostClient = (): OGIClient => {
+  client ??= OGIClient.live({
+    credentials: Effect.suspend(() =>
+      connection ? Effect.succeed(connection) : Effect.fail('not ready')
+    ),
+    retryDelay: '500 millis',
+  });
+  return client;
+};
+
+/** Stops supervising and terminates the host (SIGTERM, then SIGKILL). */
+export const stopHost = async (): Promise<void> => {
+  const running = child;
+  if (supervisor) await Effect.runPromise(Fiber.interrupt(supervisor));
+  supervisor = undefined;
+  await client?.close();
+  client = undefined;
+  if (running && running.exitCode === null && running.signalCode === null)
+    await new Promise<void>((resolve) => running.once('exit', () => resolve()));
+};

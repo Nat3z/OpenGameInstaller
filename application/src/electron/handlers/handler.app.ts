@@ -15,6 +15,7 @@ import { app } from 'electron';
 import { registerLibraryHandlers } from '@/electron/handlers/handler.library.js';
 import { registerRedistributableHandlers } from '@/electron/handlers/handler.redists.js';
 import { registerSteamHandlers } from '@/electron/handlers/handler.steam.js';
+import { hostConnection } from '@/electron/host.js';
 import { getEffectiveOnlineState } from '@/electron/lib/online.js';
 import { setQuitHold } from '@/electron/lib/quit-hold.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
@@ -26,7 +27,6 @@ import {
 } from '@/electron/rpc/router-core.js';
 import { runEffectBoundary as runBoundary } from '@/electron/runtime.js';
 import { getAddonServer } from '@/electron/server/addon-server.js';
-import { clientConnection } from '@/electron/server/client-server.js';
 import { answerInputPrompt } from '@/electron/server/prompts-bridge.js';
 import {
   getUpdateChannel,
@@ -182,7 +182,7 @@ export default function handler(mainWindow: Electron.BrowserWindow | null) {
       )
     ),
     procedure(ElectronRpc.app.clientConnection, () =>
-      runBoundary(Effect.sync(() => clientConnection() ?? null))
+      runBoundary(Effect.sync(() => hostConnection() ?? null))
     ),
     procedure(ElectronRpc.app.getAddonPath, (addonID: string) =>
       runBoundary(

@@ -34,6 +34,8 @@ const eventToIpc = (event: AppEvent): Ipc => {
       return ['game:launch-requested', { id: event.appID }];
     case 'GameLaunchFailed':
       return ['game:launch-error', { id: event.appID }];
+    case 'GameSessionEnded':
+      return ['game:session-ended', { id: event.appID }];
     case 'Migration':
       return ['migration:event', event.name];
     case 'ShowChangelog':

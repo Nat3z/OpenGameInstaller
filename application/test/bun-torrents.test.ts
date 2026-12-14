@@ -78,9 +78,11 @@ const serveQbit = () =>
             state: 'downloading',
           });
           return new Response('Ok.');
-        case '/torrents/delete':
-          torrents = torrents.filter((torrent) => torrent.hash !== hash);
+        case '/torrents/delete': {
+          const gone = String(body?.get('hashes')).split('|');
+          torrents = torrents.filter((torrent) => !gone.includes(torrent.hash));
           return new Response('');
+        }
         default:
           return new Response('');
       }
@@ -93,6 +95,7 @@ const http = Layer.succeed(Engines, {
   torrent: () => Effect.die('unused'),
   cancel: (id) => Effect.sync(() => void httpCalls.push(`cancel ${id}`)),
   discard: () => Effect.void,
+  release: () => Effect.void,
 }).pipe(
   Layer.merge(
     Layer.succeed(DownloadControl, {
@@ -216,11 +219,39 @@ test("the old backend's untagged torrent in the same folder is adopted", async (
     engines.torrent('magnet', magnet, join(root, 'game'))
   );
   expect(calls).not.toContain('/torrents/add');
-  // Not tagged, so never ours to remove, even after a restart.
+  // A cancel drops it like ours (it would otherwise keep writing into a
+  // folder the pipeline deletes), but never its files, and never tags it.
   await runtime.runPromise(engines.cancel(id));
   expect(calls).not.toContain('/torrents/addTags');
-  expect(calls.some((call) => call.startsWith('/torrents/delete'))).toBe(false);
-  expect(torrents).toHaveLength(1);
+  expect(calls).toContain('/torrents/delete:false');
+  expect(calls).not.toContain('/torrents/delete:true');
+  expect(torrents).toEqual([]);
+});
+
+test('release drops a parked torrent in its folder, but not the users', async () => {
+  torrents.push(
+    {
+      hash,
+      tags: 'ogi',
+      save_path: join(root, 'game'),
+      progress: 0.5,
+      state: 'stoppedDL',
+    },
+    {
+      hash: 'f'.repeat(40),
+      tags: '',
+      save_path: join(root, 'elsewhere'),
+      progress: 0.5,
+      state: 'downloading',
+    }
+  );
+  const engines = await runtime.runPromise(Engines);
+  // No job runs for it: a download parked across a restart.
+  await runtime.runPromise(engines.release(join(root, 'game')));
+  expect(calls).toContain('/torrents/delete:false');
+  expect(torrents.map((torrent) => torrent.save_path)).toEqual([
+    join(root, 'elsewhere'),
+  ]);
 });
 
 test('an existing user torrent is never adopted or deleted', async () => {

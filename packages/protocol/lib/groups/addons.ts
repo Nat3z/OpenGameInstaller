@@ -16,6 +16,10 @@ export const ConnectedAddon = Schema.Struct({
   storefronts: Schema.Array(Schema.String),
   /** Addon events it listens for, e.g. `search`, `catalog`, `launch-app`. */
   events: Schema.Array(Schema.String),
+  /** Option templates for the addon's settings page (`ConfigurationFile`). */
+  configTemplate: Schema.optional(
+    Schema.Record({ key: Schema.String, value: Schema.Unknown })
+  ),
 });
 export type ConnectedAddon = typeof ConnectedAddon.Type;
 
@@ -53,7 +57,13 @@ export const AddonsGroup = group('addons', {
   list: call({ params: Schema.Void, result: Schema.Array(ConnectedAddon) }),
   /** Download options one addon offers for a game. */
   search: call({
-    params: Schema.Struct(Game),
+    params: Schema.Struct({
+      ...Game,
+      /** What the results are for; defaults to `game`. */
+      for: Schema.optional(Schema.Literal('game', 'task', 'all', 'update')),
+      /** The installed game, required by addons when `for` is `update`. */
+      libraryInfo: Schema.optional(Schema.Unknown),
+    }),
     result: Schema.Array(Schema.Unknown),
   }),
   /** Store page data, or null when the addon has none. */
@@ -89,6 +99,26 @@ export const AddonsGroup = group('addons', {
       errors: Schema.Record({ key: Schema.String, value: Schema.String }),
     }),
   }),
+  /**
+   * Runs one of an addon's named tasks and waits for it to finish. Progress
+   * shows up in `tasks` while it runs.
+   */
+  runTask: call({
+    params: Schema.Struct({
+      addonId: Schema.String,
+      taskName: Schema.String,
+      manifest: Schema.optional(
+        Schema.Record({ key: Schema.String, value: Schema.Unknown })
+      ),
+      downloadPath: Schema.optional(Schema.String),
+      name: Schema.optional(Schema.String),
+      /** `LibraryInfo` of the game the task runs for, if any. */
+      libraryInfo: Schema.optional(Schema.Unknown),
+    }),
+    result: Schema.Void,
+  }),
+  /** Whether addons must present a secret; off means security is lowered. */
+  securityCheck: call({ params: Schema.Void, result: Schema.Boolean }),
   /** Every deferred task the addons are running or have finished. */
   tasks: call({ params: Schema.Void, result: Schema.Array(AddonTask) }),
   // ---- management -----------------------------------------------------------

@@ -70,10 +70,13 @@ export const AddonsHandlers: Implementation<Addons> = implement<
   Addons
 >(AddonsGroup, {
   list: () => Effect.flatMap(Addons, (addons) => addons.list),
-  search: ({ addonId, appID, storefront }) =>
-    forward(addonId, 'search', { appID, storefront, for: 'game' }).pipe(
-      Effect.map((results) => (Array.isArray(results) ? results : []))
-    ),
+  search: ({ addonId, appID, storefront, for: intent, libraryInfo }) =>
+    forward(addonId, 'search', {
+      appID,
+      storefront,
+      for: intent ?? 'game',
+      libraryInfo,
+    }).pipe(Effect.map((results) => (Array.isArray(results) ? results : []))),
   gameDetails: ({ addonId, appID, storefront }) =>
     forward(addonId, 'game-details', { appID, storefront }).pipe(
       Effect.map((details) => details ?? null)
@@ -87,6 +90,8 @@ const hostMethods = [
   'icon',
   'config',
   'configure',
+  'runTask',
+  'securityCheck',
   'tasks',
   'install',
   'update',

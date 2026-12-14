@@ -317,14 +317,17 @@ export const addonHost = Layer.scoped(
       );
     });
 
+    // git and setup scripts rewrite the checkout, so addons are stopped (and
+    // restarted after) for it. The lane also queues it behind the startup
+    // update.
     const update = Effect.gen(function* () {
       const links = (yield* settingsLinks)
         .map(normalizeAddonLink)
         .map(parseAddonLink);
-      const failed = (yield* Effect.forEach(
-        links,
-        (link) => Effect.either(updateOne(link)),
-        { concurrency: 1 }
+      const failed = (yield* whileStopped(
+        Effect.forEach(links, (link) => Effect.either(updateOne(link)), {
+          concurrency: 1,
+        })
       )).flatMap((result, index) => {
         if (result._tag === 'Right') return [];
         logger.sync.error(
@@ -333,7 +336,6 @@ export const addonHost = Layer.scoped(
         );
         return [links[index]!.addonName];
       });
-      yield* restart;
       if (failed.length === 0)
         yield* toast('info', 'Successfully updated addons.');
       else if (failed.length === links.length)
@@ -503,22 +505,26 @@ export const addonHost = Layer.scoped(
 
       clean: ({ links }) =>
         Effect.gen(function* () {
-          yield* Effect.forEach(
-            links,
-            (raw) =>
-              Effect.tryPromise({
-                try: () =>
-                  rm(pathOf(parseAddonLink(raw)), {
-                    recursive: true,
-                    force: true,
-                    maxRetries: 5,
-                  }),
-                catch: (cause) =>
-                  addonError(`Failed to clean addon ${raw}: ${String(cause)}`),
-              }),
-            { discard: true }
+          // Stopped first, like `remove`: a running addon would outlive its folder.
+          yield* whileStopped(
+            Effect.forEach(
+              links,
+              (raw) =>
+                Effect.tryPromise({
+                  try: () =>
+                    rm(pathOf(parseAddonLink(raw)), {
+                      recursive: true,
+                      force: true,
+                      maxRetries: 5,
+                    }),
+                  catch: (cause) =>
+                    addonError(
+                      `Failed to clean addon ${raw}: ${String(cause)}`
+                    ),
+                }),
+              { discard: true }
+            )
           );
-          yield* restart;
           yield* toast('info', 'Successfully cleaned addons.');
         }),
 

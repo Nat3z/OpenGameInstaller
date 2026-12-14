@@ -13,6 +13,7 @@ import {
   filterLibrary,
   findGamesOnDisk,
   findMissingGames,
+  getApp,
   getRecentlyPlayed,
   keepMissingGames,
   skipFoundGames,
@@ -21,7 +22,11 @@ import { keepWatching, ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import { updatesManager } from '@/frontend/states.svelte';
-import { createNotification, gameFocused } from '@/frontend/store.svelte';
+import {
+  createNotification,
+  gameFocused,
+  launchGameTrigger,
+} from '@/frontend/store.svelte';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 const connection = ogi.connection;
@@ -192,13 +197,26 @@ function hasVisibleAppUpdate(app: LibraryInfo): boolean {
   return !updatesManager.isAppUpdateDismissed(app.appID, update.updateVersion);
 }
 
-// A Steam shortcut can request a game before the first snapshot.
+// A Steam shortcut or store page can ask for a game before the first
+// snapshot has it (or after the watch failed): the host is asked directly.
 $effect(() => {
-  if ($gameFocused !== undefined && !loading) {
-    selectedApp = library.find((app) => app.appID === $gameFocused);
-    removeBusy = false;
-    gameFocused.set(undefined);
+  const appID: number | undefined = $gameFocused;
+  if (appID === undefined || loading) return;
+  gameFocused.set(undefined);
+  removeBusy = false;
+  const listed = library.find((app) => app.appID === appID);
+  if (listed) {
+    selectedApp = listed;
+    return;
   }
+  void getApp(appID)
+    .catch(() => null)
+    .then((app) => {
+      selectedApp = app ?? undefined;
+      // No play page opens for it, so nothing would take its launch.
+      if (!app)
+        launchGameTrigger.update((id) => (id === appID ? undefined : id));
+    });
 });
 
 $effect(() => {

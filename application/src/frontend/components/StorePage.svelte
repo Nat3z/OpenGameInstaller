@@ -281,10 +281,10 @@ function playGame() {
   viewOpenedWhenChanged.set('library');
   currentStorePageOpened.set(undefined);
   currentStorePageOpenedStorefront.set(undefined);
+  // Set together, so the library sees the launch when it resolves the game
+  // (and clears it if no play page opens).
+  launchGameTrigger.set(gameID);
   gameFocused.set(gameID);
-  setTimeout(() => {
-    launchGameTrigger.set(gameID);
-  }, 5);
 }
 
 function showSourceInfo(result: SearchResultWithAddon) {

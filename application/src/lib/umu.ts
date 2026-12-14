@@ -103,12 +103,27 @@ const installedVersion = async (binDir: string): Promise<string | null> => {
   return null;
 };
 
-/** Downloads the latest umu-launcher zipapp into `dataDir` unless it is current. */
-export async function updateUmu(dataDir: string): Promise<UmuUpdateResult> {
+/** In-flight updates per `umu` folder, so concurrent callers share one. */
+const updating = new Map<string, Promise<UmuUpdateResult>>();
+
+/**
+ * Downloads the latest umu-launcher zipapp into `dataDir` unless it is
+ * current. It unpacks into a staging folder that replaces the old one
+ * whole, so no caller ever sees a half-extracted `umu-run`.
+ */
+export const updateUmu = (dataDir: string): Promise<UmuUpdateResult> => {
   const binDir = path.dirname(umuRunPath(dataDir));
-  const tarball = path.join(binDir, 'umu-launcher-zipapp.tar');
+  const running = updating.get(binDir);
+  if (running) return running;
+  const update = downloadUmu(binDir).finally(() => updating.delete(binDir));
+  updating.set(binDir, update);
+  return update;
+};
+
+const downloadUmu = async (binDir: string): Promise<UmuUpdateResult> => {
   let latestVersion: string | undefined;
   let currentVersion: string | undefined;
+  let staging: string | undefined;
   try {
     const response = await fetch(RELEASES_URL, {
       headers: {
@@ -142,7 +157,10 @@ export async function updateUmu(dataDir: string): Promise<UmuUpdateResult> {
     )
       return { success: true, updated: false, currentVersion, latestVersion };
 
-    fs.mkdirSync(binDir, { recursive: true });
+    const parent = path.dirname(binDir);
+    fs.mkdirSync(parent, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(parent, '.umu-'));
+    staging = dir;
     const download = await fetch(asset.browser_download_url, {
       signal: AbortSignal.timeout(60_000),
     });
@@ -150,28 +168,39 @@ export async function updateUmu(dataDir: string): Promise<UmuUpdateResult> {
       throw new Error(
         `Download failed: ${download.status} ${download.statusText}`
       );
-    fs.writeFileSync(tarball, Buffer.from(await download.arrayBuffer()));
-    await runText('tar', ['-xf', tarball, '-C', binDir]);
+    const tarball = 'umu-launcher-zipapp.tar';
+    fs.writeFileSync(
+      path.join(dir, tarball),
+      Buffer.from(await download.arrayBuffer())
+    );
+    await runText('tar', ['-xf', tarball], dir);
+    fs.rmSync(path.join(dir, tarball));
 
     // The archive usually nests everything in one top-level folder.
     const folders = fs
-      .readdirSync(binDir, { withFileTypes: true })
+      .readdirSync(dir, { withFileTypes: true })
       .filter((entry) => entry.isDirectory());
     const nested =
       folders.find((entry) =>
-        fs.existsSync(path.join(binDir, entry.name, 'umu-run'))
+        fs.existsSync(path.join(dir, entry.name, 'umu-run'))
       ) ?? (folders.length === 1 ? folders[0] : undefined);
-    if (nested) {
-      const root = path.join(binDir, nested.name);
-      for (const entry of fs.readdirSync(root)) {
-        fs.rmSync(path.join(binDir, entry), { recursive: true, force: true });
-        fs.renameSync(path.join(root, entry), path.join(binDir, entry));
-      }
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-    if (!fs.existsSync(path.join(binDir, 'umu-run')))
+    const extracted = nested ? path.join(dir, nested.name) : dir;
+    if (!fs.existsSync(path.join(extracted, 'umu-run')))
       throw new Error('UMU run binary not found after extract');
-    fs.writeFileSync(path.join(binDir, '.version'), `${latestVersion}\n`);
+    fs.writeFileSync(path.join(extracted, '.version'), `${latestVersion}\n`);
+
+    // Swap the folders: the old one moves aside first, and comes back if
+    // the new one can't take its place (another host's update won).
+    const previous = `${dir}.old`;
+    const had = fs.existsSync(binDir);
+    if (had) fs.renameSync(binDir, previous);
+    try {
+      fs.renameSync(extracted, binDir);
+    } catch (error) {
+      if (had) fs.renameSync(previous, binDir);
+      throw error;
+    }
+    fs.rmSync(previous, { recursive: true, force: true });
     return { success: true, updated: true, currentVersion, latestVersion };
   } catch (error) {
     return {
@@ -182,9 +211,9 @@ export async function updateUmu(dataDir: string): Promise<UmuUpdateResult> {
       error: formatError(error),
     };
   } finally {
-    fs.rmSync(tarball, { force: true });
+    if (staging) fs.rmSync(staging, { recursive: true, force: true });
   }
-}
+};
 
 /** The `umu-run` path, downloading it first when missing. */
 export const ensureUmu = (
@@ -195,7 +224,8 @@ export const ensureUmu = (
     if (fs.existsSync(umuRun)) return umuRun;
     logger.sync.info('[umu] umu-run missing, downloading it');
     const result = yield* Effect.promise(() => updateUmu(dataDir));
-    if (!result.success)
+    // Another host may have put it in place first.
+    if (!result.success && !fs.existsSync(umuRun))
       return yield* Effect.fail(
         platformError(
           `UMU is not installed and could not be downloaded: ${result.error}`

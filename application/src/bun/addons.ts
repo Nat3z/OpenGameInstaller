@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { type AddonConnection, AddonServer } from '@ogi-sdk/addon-server';
 import {
   AddonCalls,
@@ -15,6 +15,7 @@ import { Addon } from '@ogi-sdk/executor';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Context, Effect, Exit, Layer, Schema, Scope } from 'effect';
 import { addonAdapter, addonCalls, readyAddon } from '../lib/addon-adapter';
+import { parseAddonLink } from '../lib/addon-links';
 import { addonDeadline, whileAsking } from '../lib/addon-prompts';
 import { Database } from '../lib/database-service';
 
@@ -94,19 +95,34 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
   }
 >() {}
 
-/** Addon folders under `root`, following links (dev checkouts). */
-const installedFolders = (root: string) =>
+/**
+ * Addon folders to start: every folder under `root` (following links, e.g. a
+ * dev checkout) plus each `local:` link in settings, which live elsewhere.
+ */
+const installedFolders = (root: string, links: readonly string[]) =>
   Effect.tryPromise(async () => {
     await mkdir(root, { recursive: true, mode: 0o700 });
-    const names: string[] = [];
-    // Folders may be symlinks (e.g. a dev checkout); broken links are skipped.
+    const folders = new Map<string, string>();
     for (const entry of await readdir(root)) {
       if (entry.startsWith('.')) continue;
       const info = await stat(join(root, entry)).catch(() => null);
       if (!info) logger.sync.warn(`[addons] Skipped broken link ${entry}`);
-      else if (info.isDirectory()) names.push(entry);
+      else if (info.isDirectory()) folders.set(resolve(root, entry), entry);
     }
-    return names;
+    for (const link of links) {
+      let parsed: ReturnType<typeof parseAddonLink>;
+      try {
+        parsed = parseAddonLink(link);
+      } catch {
+        continue; // a bad link must not stop every other addon
+      }
+      if (parsed.kind !== 'local') continue;
+      const info = await stat(parsed.path).catch(() => null);
+      if (info?.isDirectory())
+        folders.set(resolve(parsed.path), parsed.addonName);
+      else logger.sync.warn(`[addons] Local addon ${parsed.path} is missing`);
+    }
+    return [...folders].map(([path, name]) => ({ path, name }));
   });
 
 /** A private addon server for this profile. Only the core API faces frontends. */
@@ -175,11 +191,15 @@ export const addonRuntime = (directory: string) =>
       // Addon processes live in their own scope so a restart can swap it.
       let processes = yield* Scope.make();
       const startAll = Effect.gen(function* () {
-        const folders = yield* installedFolders(root).pipe(Effect.orDie);
+        const links = yield* database.settings.get.pipe(
+          Effect.map((settings) => settings.addons),
+          Effect.orElseSucceed((): readonly string[] => [])
+        );
+        const folders = yield* installedFolders(root, links).pipe(Effect.orDie);
         yield* Effect.forEach(
           folders,
-          (name) =>
-            startAddon(join(root, name), name, server, address.port).pipe(
+          ({ path, name }) =>
+            startAddon(path, name, server, address.port).pipe(
               Effect.flatMap(ready),
               Effect.catchAll((error) =>
                 logger.warn(`[addons] Skipped ${name}: ${formatError(error)}`)

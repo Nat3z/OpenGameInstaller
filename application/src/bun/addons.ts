@@ -21,6 +21,9 @@ import { Database } from '../lib/database-service';
 
 const logger = createLogger(LOGGER_PREFIXES.core);
 
+/** The port older addon SDKs hardcode. */
+const LEGACY_ADDON_PORT = 7654;
+
 const Overrides = Schema.parseJson(
   Schema.Record({
     key: Schema.String,
@@ -156,19 +159,30 @@ export const addonRuntime = (directory: string) =>
         logger.sync.warn(
           'WARNING Security check is disabled. THIS IS A MAJOR SECURITY RISK.'
         );
-      const http = createServer();
-      const server = new AddonServer({
-        port: 0,
-        localOnly: true,
-        securityCheck,
-        askInput: (title, description, config, id) =>
-          prompts.ask({ _tag: 'Input', title, description, config }).pipe(
-            Effect.map((answer) =>
-              answer._tag === 'Input' ? answer.values : {}
-            ),
-            whileAsking(id)
-          ),
-      }).extend(http);
+      /** A started addon server on `port` (0 for any) and its http server. */
+      const listen = (port: number) =>
+        Effect.suspend(() => {
+          const http = createServer();
+          const server = new AddonServer({
+            port,
+            localOnly: true,
+            securityCheck,
+            askInput: (title, description, config, id) =>
+              prompts.ask({ _tag: 'Input', title, description, config }).pipe(
+                Effect.map((answer) =>
+                  answer._tag === 'Input' ? answer.values : {}
+                ),
+                whileAsking(id)
+              ),
+          }).extend(http);
+          return server.start().pipe(Effect.as({ server, http }));
+        });
+      // Addons built on ogi-addon before 3.x only ever dial the desktop's
+      // port, so take it when free; a second profile falls back to any port.
+      const { server, http } = yield* Effect.acquireRelease(
+        Effect.orElse(listen(LEGACY_ADDON_PORT), () => listen(0)),
+        ({ server }) => server.stop().pipe(Effect.ignore)
+      );
       server.on('notification', ({ id, type, message }) => {
         Effect.runSync(
           events.publish({ _tag: 'Notification', id, level: type, message })
@@ -181,9 +195,6 @@ export const addonRuntime = (directory: string) =>
           connection,
           connection.addonInfo && overrides?.[connection.addonInfo.id]
         );
-      yield* Effect.acquireRelease(server.start(), () =>
-        server.stop().pipe(Effect.ignore)
-      );
       const address = http.address();
       if (!address || typeof address === 'string')
         throw new Error('Missing addon server port');

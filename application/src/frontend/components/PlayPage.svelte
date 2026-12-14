@@ -2,6 +2,7 @@
 import type { LibraryInfo, SearchResult } from '@ogi-sdk/connect';
 import { formatError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { LaunchErrorTags } from '@ogi-sdk/protocol';
 import { Effect } from 'effect';
 import { onDestroy, onMount, tick } from 'svelte';
 import { quintOut } from 'svelte/easing';
@@ -158,16 +159,30 @@ async function launchGame() {
   );
   if (launched._tag === 'Left') {
     logger.sync.error(launched.left);
-    if (launched.left.message !== 'Launch cancelled')
+    const { tag } = launched.left;
+    if (tag !== LaunchErrorTags.Cancelled)
       createNotification({
         id: Math.random().toString(36).substring(7),
         message: formatError(launched.left) || 'Failed to launch game',
         type: 'error',
       });
+    // Started elsewhere (another client, a Steam shortcut): keep it shown as
+    // running. A game only finishing its post hooks frees the button.
+    const running: boolean =
+      tag === LaunchErrorTags.AlreadyRunning &&
+      (
+        await runFrontendEffect(
+          ogi.effect.library
+            .running()
+            .pipe(Effect.orElseSucceed((): readonly number[] => []))
+        )
+      ).includes(libraryInfo.appID);
     gamesLaunched.update((games) => {
-      delete games[libraryInfo.appID];
+      if (running) games[libraryInfo.appID] = 'launched';
+      else delete games[libraryInfo.appID];
       return games;
     });
+    if (running) return;
     await tick();
     if (playButton) {
       playButton.setAttribute('data-error', 'true');

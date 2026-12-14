@@ -92,6 +92,7 @@ const http = Layer.succeed(Engines, {
   direct: () => Effect.die('unused'),
   torrent: () => Effect.die('unused'),
   cancel: (id) => Effect.sync(() => void httpCalls.push(`cancel ${id}`)),
+  discard: () => Effect.void,
 }).pipe(
   Layer.merge(
     Layer.succeed(DownloadControl, {

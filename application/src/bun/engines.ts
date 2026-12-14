@@ -59,6 +59,18 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
     signal.addEventListener('abort', done);
   });
 
+/** Deletes the part files (never the files themselves) of `targets`. */
+const removeParts = async (
+  roots: readonly string[],
+  targets: Iterable<string>
+): Promise<void> => {
+  for (const target of targets)
+    for (const path of [partOf(target), identityOf(target)])
+      await safePath(roots, path)
+        .then((checked) => rm(checked, { force: true }))
+        .catch(() => {});
+};
+
 /** Opens `path` for writing without following a link planted in its place. */
 const openNoFollow = (path: string, flags: number) =>
   open(
@@ -167,13 +179,9 @@ class Transfer {
         await rename(target, part).catch(() => {});
         if (backup) await rename(backup, target).catch(() => {});
       }
-      // A failed transfer parks in the pipeline; its resume continues here.
-      if (this.stop === 'cancel')
-        for (const [target, part] of staged)
-          for (const path of [part, identityOf(target)])
-            await safePath(roots, path)
-              .then((checked) => rm(checked, { force: true }))
-              .catch(() => {});
+      // A failed transfer parks in the pipeline; its resume continues here
+      // and its cancel goes through `discard`.
+      if (this.stop === 'cancel') await removeParts(roots, staged.keys());
     }
   }
 
@@ -453,6 +461,13 @@ export const directEngines = (
             })
           ),
         cancel,
+        discard: (files) =>
+          Effect.tryPromise(async () =>
+            removeParts(
+              await roots(),
+              files.map((file) => file.path)
+            )
+          ).pipe(Effect.ignore),
       }).pipe(
         Context.add(DownloadControl, {
           pause: (id) => control(id, 'pause'),

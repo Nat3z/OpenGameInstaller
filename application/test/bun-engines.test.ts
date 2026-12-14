@@ -107,15 +107,17 @@ for (const name of ['range', 'changed', 'cancel']) {
 test('a failed part leaves the original files intact', async () => {
   const engines = await runtime.runPromise(Engines);
   await Bun.write(file('small').path, 'existing');
-  const { done } = await runtime.runPromise(
-    engines.direct([file('small'), file('error')])
-  );
+  const files = [file('small'), file('error')];
+  const { done } = await runtime.runPromise(engines.direct(files));
   expect((await runtime.runPromise(done))._tag).toBe('Failed');
   expect(await Bun.file(file('small').path).text()).toBe('existing');
-  // Only parts stay, for a resume (a cancel removes them).
+  // Only parts stay, for a resume.
   expect(
     (await readdir(root)).filter((name) => !name.includes('.ogi-part'))
   ).toEqual(['small']);
+  // No longer running, so a cancel discards them by their targets.
+  await runtime.runPromise(engines.discard(files));
+  expect(await readdir(root)).toEqual(['small']);
 });
 
 test('a symlinked parent cannot redirect a download outside the root', async () => {

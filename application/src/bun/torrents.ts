@@ -448,6 +448,7 @@ export const withTorrents = (
         direct: engines.direct,
         torrent: start,
         cancel,
+        discard: engines.discard,
       }).pipe(
         Context.add(DownloadControl, {
           pause: route('pause'),

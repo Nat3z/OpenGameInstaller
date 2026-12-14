@@ -116,6 +116,10 @@ const harness = (options: Options = {}) => {
             return { id: `engine-${++engineCount}`, done: engineDone() };
           }),
         cancel: (id: string) => Effect.sync(() => calls.push(`cancel:${id}`)),
+        discard: (files: readonly { path: string }[]) =>
+          Effect.sync(() =>
+            calls.push(`discard:${files.map((file) => file.path).join(',')}`)
+          ),
       }))
     ),
     Layer.succeed(Debrid, {
@@ -619,6 +623,8 @@ describe('pipeline', () => {
     expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
     expect(h.calls).toContain('cancel:engine-1');
     expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    // The installed targets stay; only the engine's partials go.
+    expect(h.calls).toContain('discard:/dl/Game/game.zip');
     expect(h.saved.size).toBe(0);
     await h.runtime.dispose();
   });

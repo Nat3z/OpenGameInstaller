@@ -61,6 +61,12 @@ export type EnginesShape = {
   ) => Effect.Effect<StartedDownload, DownloadError>;
   /** Stops an engine download for good (a user cancel, not a shutdown). */
   readonly cancel: (engineId: string) => Effect.Effect<void>;
+  /**
+   * Deletes what a direct transfer of `files` left to resume from (its part
+   * files), never the targets: a failed or restarted one is no longer
+   * running for `cancel` to clean up.
+   */
+  readonly discard: (files: readonly FileJob[]) => Effect.Effect<void>;
 };
 export type StartedDownload = {
   readonly id: string;

@@ -917,6 +917,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                 ].filter((path) => !holdsInstall(path, latest));
             if (owned.length > 0)
               yield* files.remove(owned).pipe(Effect.ignore);
+            // Its partials go even when the targets stay (a pending update).
+            if (latest.step === 'download' && !isLocalTorrent(latest))
+              yield* engines.discard(latest.files);
             yield* restoreOldFiles(latest);
             yield* forget(id);
             yield* downloads.remove(id);

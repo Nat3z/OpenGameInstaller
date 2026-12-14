@@ -612,16 +612,18 @@ export const launchGame = (
           'The game folder is gone. Update the path in settings or remove the game from your library.'
         )
       );
-    const spec = options.wrapper
-      ? yield* Effect.try({
-          try: () => wrapperProcessSpec(info, options.wrapper!, options.env),
-          catch: (cause) => platformError(formatError(cause)),
-        })
-      : gameProcessSpec(
-          info,
-          isLinux() && info.umu ? yield* ensureUmu(dataDir) : undefined,
-          options.env
-        );
+    const umuRun =
+      !options.wrapper && isLinux() && info.umu
+        ? yield* ensureUmu(dataDir)
+        : undefined;
+    // Both resolve paths and prefixes, which throw synchronously.
+    const spec = yield* Effect.try({
+      try: () =>
+        options.wrapper
+          ? wrapperProcessSpec(info, options.wrapper, options.env)
+          : gameProcessSpec(info, umuRun, options.env),
+      catch: (cause) => platformError(formatError(cause)),
+    });
     const launched = yield* Deferred.make<void>();
     yield* startGameProcess(spec, (code) =>
       Effect.runFork(

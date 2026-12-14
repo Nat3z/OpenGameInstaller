@@ -597,9 +597,20 @@ export const games = (dataDir: string) =>
               }
               // A moved game keeps its machine-specific setup (prefix, Steam
               // shortcut); a new one starts from the manifest.
-              const info = withUmuConfig(
-                existing ? relocateGame(existing, found.path) : game
+              const configured = yield* Effect.either(
+                Effect.try(() =>
+                  withUmuConfig(
+                    existing ? relocateGame(existing, found.path) : game
+                  )
+                )
               );
+              if (configured._tag === 'Left') {
+                errors.push(
+                  `${game.name}: ${formatError(configured.left.error)}`
+                );
+                continue;
+              }
+              const info = configured.right;
               const saved = yield* Effect.either(library.save(info));
               if (saved._tag === 'Left') {
                 errors.push(`${info.name}: ${saved.left.message}`);

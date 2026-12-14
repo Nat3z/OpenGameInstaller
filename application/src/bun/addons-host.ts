@@ -85,7 +85,7 @@ const readIcon = async (addonPath: string): Promise<string | null> => {
 export const addonHost = Layer.scoped(
   AddonHost,
   Effect.gen(function* () {
-    const { server, root, securityCheck, restart, whileStopped } =
+    const { server, root, securityCheck, restart, whileStopped, cleaned } =
       yield* AddonRuntime;
     const database = yield* Database;
     const settings = yield* Settings;
@@ -560,6 +560,8 @@ export const addonHost = Layer.scoped(
                       force: true,
                       maxRetries: 5,
                     });
+                    // Still linked for a reinstall; no "does not exist".
+                    cleaned.add(resolve(pathOf(link)));
                   },
                   catch: (cause) =>
                     addonError(

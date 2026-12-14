@@ -152,6 +152,11 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
     readonly whileStopped: <A, E>(
       effect: Effect.Effect<A, E>
     ) => Effect.Effect<A, E>;
+    /**
+     * Folders deleted on purpose (`clean`): while missing they are skipped
+     * without a "does not exist" toast.
+     */
+    readonly cleaned: Set<string>;
   }
 >() {}
 
@@ -185,11 +190,13 @@ export const runAddonSetup = (
  * Addon folders to start: each linked addon (its folder under `root`, or a
  * `local:` link's own path). One without `installation.log` was restored
  * from a backup (which skips `node_modules`) or never finished setup, so it
- * sets up first. Unlinked folders never run.
+ * sets up first. Unlinked folders never run; missing `cleaned` ones are
+ * skipped quietly.
  */
 export const installedFolders = (
   root: string,
-  links: readonly string[]
+  links: readonly string[],
+  cleaned: Set<string> = new Set()
 ): Effect.Effect<
   { path: string; name: string; needsSetup: boolean }[],
   never,
@@ -209,13 +216,17 @@ export const installedFolders = (
         parsed.kind === 'local' ? parsed.path : join(root, parsed.addonName)
       );
       if (!existsSync(path)) {
+        if (cleaned.has(path)) continue;
         logger.sync.error(`[addons] Addon ${path} does not exist`);
         yield* notify('error', `Addon ${path} does not exist`);
-      } else
-        folders.set(path, {
-          name: parsed.addonName,
-          needsSetup: !existsSync(join(path, 'installation.log')),
-        });
+        continue;
+      }
+      // Installed again since it was cleaned.
+      cleaned.delete(path);
+      folders.set(path, {
+        name: parsed.addonName,
+        needsSetup: !existsSync(join(path, 'installation.log')),
+      });
     }
     return [...folders].map(([path, folder]) => ({ path, ...folder }));
   });
@@ -378,6 +389,7 @@ export const addonRuntime = (directory: string) =>
 
       // Addon processes live in their own scope so a restart can swap it.
       let processes = yield* Scope.make();
+      const cleaned = new Set<string>();
       const startAll = Effect.gen(function* () {
         const links = yield* database.settings.get.pipe(
           Effect.map((settings) => settings.addons),
@@ -385,7 +397,7 @@ export const addonRuntime = (directory: string) =>
         );
         securityCheck = yield* readSecurityCheck;
         server.setSecurityCheck(securityCheck);
-        const folders = yield* installedFolders(root, links).pipe(
+        const folders = yield* installedFolders(root, links, cleaned).pipe(
           Effect.provideService(Events, events)
         );
         const crashed = (path: string, name: string) => (error: unknown) =>
@@ -470,6 +482,7 @@ export const addonRuntime = (directory: string) =>
           securityCheck: Effect.sync(() => securityCheck),
           restart,
           whileStopped,
+          cleaned,
         }),
         Context.add(AddonCalls, addonCalls(lookup)),
         Context.add(LaunchHooks, {

@@ -560,6 +560,16 @@ export const addonHost = Layer.scoped(
                     // A `local:` link is the user's own folder (a dev
                     // checkout), never ours to delete.
                     if (link.kind === 'local') return;
+                    // Only ever a folder inside `root`, whatever the link names.
+                    const inside = relative(root, resolve(pathOf(link)));
+                    if (
+                      !inside ||
+                      isAbsolute(inside) ||
+                      inside.split(/[/\\]/).includes('..')
+                    )
+                      throw new Error(
+                        'Addon folder is outside the addons folder'
+                      );
                     await rm(pathOf(link), {
                       recursive: true,
                       force: true,

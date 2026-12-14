@@ -8,8 +8,10 @@
 import { dirname, join } from 'node:path';
 import type { BunPlugin } from 'bun';
 
+// Bun names Windows targets `windows`, not Node's `win32`.
+const platform = process.platform === 'win32' ? 'windows' : process.platform;
 const target = (process.argv[2] ??
-  `bun-${process.platform}-${process.arch}`) as Bun.Build.Target;
+  `bun-${platform}-${process.arch}`) as Bun.Build.Target;
 const exe = target.includes('windows') ? 'ogi-host.exe' : 'ogi-host';
 
 const datachannel = join(

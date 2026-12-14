@@ -78,6 +78,8 @@ export function watchHostFeeds(): void {
   ogi.events.watch((event) => {
     if (event._tag === 'Update') emit(...toDocumentEvent(event.value));
   });
+  // The desktop shell's own events (startup migrations, changelog).
+  window.electronAPI.onAppEvent((event) => emit(...toDocumentEvent(event)));
   ogi.library.watch((event) => {
     if (event._tag === 'Update') onLibraryChange(event.value);
   });

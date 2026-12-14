@@ -8,8 +8,8 @@ import { __dirname as dataDirectory } from '@/electron/manager/manager.paths.js'
 import { execute as executeMigrations } from '@/electron/migrations.js';
 import type { AppServices } from '@/electron/services/index.js';
 import {
-  reinstallAddonDependencies,
   removeCachedAppUpdates,
+  resetRestoredAddons,
   restoreBackup,
 } from '@/electron/startup.js';
 import {
@@ -204,17 +204,8 @@ export function runStartupTasks(
         )
       );
 
-      // If addons need reinstallation (node_modules were skipped during backup)
-      if (backupResult.needsAddonReinstall) {
-        updateSplashStatus('Reinstalling addon dependencies...');
-        yield* reinstallAddonDependencies((addonName, current, total) => {
-          updateSplashStatus(
-            'Installing addon dependencies',
-            `${addonName} (${current}/${total})`
-          );
-          updateSplashProgress(current, total, '');
-        });
-      }
+      // node_modules were skipped during backup, so addons set up again.
+      if (backupResult.needsAddonReinstall) resetRestoredAddons();
 
       // Dedicated online system update task (installer/setup, UMU, and future system updaters)
       updateSplashStatus('Checking for system updates...');

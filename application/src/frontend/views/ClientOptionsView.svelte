@@ -3,7 +3,6 @@ import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
 import { onMount } from 'svelte';
 import { fly } from 'svelte/transition';
-import { parseAddonLink } from '@/lib/addon-links';
 import CustomDropdown from '@/frontend/components/CustomDropdown.svelte';
 import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
 import InputModal from '@/frontend/components/modal/InputModal.svelte';
@@ -22,6 +21,7 @@ import {
 } from '@/frontend/lib/core/state.svelte';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import { createNotification } from '@/frontend/store.svelte';
+import { parseAddonLink } from '@/lib/addon-links';
 import type { UpdateChannel } from '@/lib/electron-rpc';
 import { DEFAULT_SETTINGS, type Settings } from '@/lib/state';
 

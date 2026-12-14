@@ -20,6 +20,16 @@ let connection: Credentials | undefined;
 let supervisor: Fiber.RuntimeFiber<void, never> | undefined;
 let client: OGIClient | undefined;
 
+/**
+ * What Steam and desktop shortcuts run: the AppImage, else the packaged one
+ * next to the data directory, else this executable.
+ */
+export const ogiExecutable = (): string => {
+  if (process.env.APPIMAGE) return process.env.APPIMAGE;
+  const packaged = join(dataDirectory, '../../OpenGameInstaller.AppImage');
+  return existsSync(packaged) ? packaged : process.execPath;
+};
+
 /** Where the renderer and shell connect; undefined while the host starts. */
 export const hostConnection = (): Credentials | undefined => connection;
 
@@ -52,6 +62,8 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     OGI_DIRECTORY: dataDirectory,
+    // Shortcuts the host writes must launch the desktop app, not the host.
+    OGI_EXECUTABLE: ogiExecutable(),
   };
   if (app.isPackaged)
     env.OGI_MIGRATIONS = join(process.resourcesPath, 'drizzle');
@@ -93,10 +105,12 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
 const stopProcess = (proc: ChildProcess): void => {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
   proc.kill('SIGTERM');
+  // The host finishes post-launch hooks (save backups) on SIGTERM, so it
+  // gets as long as a held launch flow before it is killed.
   setTimeout(() => {
     if (proc.exitCode === null && proc.signalCode === null)
       proc.kill('SIGKILL');
-  }, 5_000).unref();
+  }, 30_000).unref();
 };
 
 /** Starts the host and keeps it running until `stopHost`. */
@@ -143,7 +157,7 @@ export const hostClient = (): OGIClient => {
   return client;
 };
 
-/** Stops supervising and terminates the host (SIGTERM, then SIGKILL). */
+/** Stops supervising and terminates the host (SIGTERM, then SIGKILL after 30s). */
 export const stopHost = async (): Promise<void> => {
   const running = child;
   if (supervisor) await Effect.runPromise(Fiber.interrupt(supervisor));

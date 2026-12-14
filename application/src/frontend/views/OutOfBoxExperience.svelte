@@ -5,7 +5,6 @@ import { Effect, Either, Schema } from 'effect';
 import { onDestroy, onMount } from 'svelte';
 import { preventDefault } from 'svelte/legacy';
 import { fade } from 'svelte/transition';
-import { communityAddonArraySchema } from '@/lib/marketplace-schema';
 import ThemePicker from '@/frontend/components/ThemePicker.svelte';
 import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
@@ -22,6 +21,7 @@ import {
   oobeLog,
 } from '@/frontend/store.svelte';
 import { installAddonsAndReconnect } from '@/frontend/utils';
+import { communityAddonArraySchema } from '@/lib/marketplace-schema';
 import type { Settings } from '@/lib/state';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);

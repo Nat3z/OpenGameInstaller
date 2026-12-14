@@ -1,15 +1,9 @@
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import '@/electron/lib/source-maps.js';
 import { formatError } from '@ogi-sdk/errors';
-import { Effect } from 'effect';
 import { app, BrowserWindow, globalShortcut, ipcMain, shell } from 'electron';
 import { join } from 'path';
 import { closeDatabase, getOpenDatabase } from '@/electron/database/index.js';
-import { shutdownDirectDownloads } from '@/electron/handlers/handler.ddl.js';
-import {
-  awaitPendingFileDeletions,
-  hasPendingFileDeletions,
-} from '@/electron/handlers/handler.library.js';
 import {
   hostClient,
   startHost,
@@ -20,13 +14,12 @@ import {
   isGamescopeSession,
   tagWindowForGamescope,
 } from '@/electron/lib/gamescope.js';
-import { releasePowerSaveBlock } from '@/electron/lib/power-save.js';
 import {
   isQuitHeld,
   setQuitHold,
   waitForQuitRelease,
 } from '@/electron/lib/quit-hold.js';
-import { RendererEventReadiness } from '@/electron/lib/renderer-event-readiness.js';
+import { flushRendererEvents } from '@/electron/lib/renderer-events.js';
 import {
   createSingleInstanceData,
   type LaunchForwardPayload,
@@ -36,37 +29,14 @@ import {
   parseLaunchRequestFromArgv,
   parseWrapperAfterSeparator,
 } from '@/electron/lib/single-instance-launch.js';
-import { Addon } from '@/electron/manager/manager.addon.js';
 import { __dirname, isDev } from '@/electron/manager/manager.paths.js';
-import { stopClient } from '@/electron/manager/manager.webtorrent.js';
 import { createElectronRouter } from '@/electron/rpc/router.js';
 import { registerElectronRpcHandlers } from '@/electron/rpc/server.js';
 import {
   disposeElectronRuntime,
-  forkElectronEffect,
   runElectronEffect,
 } from '@/electron/runtime.js';
-import {
-  getAddonServer,
-  isAddonServerListening,
-  isSecurityCheckEnabled,
-  port,
-  stopAddonServer,
-} from '@/electron/server/addon-server.js';
-import {
-  awaitManagedPostHooks,
-  stopClientServer,
-} from '@/electron/server/client-server.js';
-import {
-  forwardEventsToRenderer,
-  publishEvent,
-} from '@/electron/server/events-bridge.js';
-import { showPromptsInWindow } from '@/electron/server/prompts-bridge.js';
-import {
-  awaitEndingSessions,
-  releaseWindowHolds,
-} from '@/electron/server/unmanaged-sessions.js';
-import { IS_NIXOS, startupEnvironmentReady } from '@/electron/startup.js';
+import { startupEnvironmentReady } from '@/electron/startup.js';
 import {
   closeSplashWindow,
   runStartupTasks,
@@ -74,15 +44,11 @@ import {
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
-// import steamworks from 'steamworks.js';
-
-/** Renderer flags every launch carries, from the cli args and addon server. */
+/** Renderer flags every launch carries, from the cli args. */
 function launchParams(): URLSearchParams {
   const params = new URLSearchParams();
   if (hookArgs?.skipOOBE) params.set('skipOOBE', 'true');
   if (hookArgs?.noAddonServer) params.set('noServer', 'true');
-  // the default port leaves the developer's clientSdkUrl setting in charge
-  if (port !== 7654) params.set('addonServerPort', String(port));
   return params;
 }
 
@@ -172,8 +138,6 @@ async function launchGameById(gameId: number, wrapperCommand?: string | null) {
   }
 }
 
-export const VERSION = app.getVersion();
-
 // Embedded gamescope only shows XWayland windows it can classify, so pin
 // Chromium to X11 there; must run before app 'ready' to take effect.
 // (ozone-platform-hint was removed in Electron 40 — use ozone-platform.)
@@ -181,14 +145,6 @@ if (isGamescopeSession()) {
   app.commandLine.appendSwitch('ozone-platform', 'x11');
 }
 
-// check if NixOS using command -v nixos-rebuild
-logger.sync.info('continuing launch...');
-logger.sync.info('NIXOS: ' + IS_NIXOS);
-if (IS_NIXOS) {
-  logger.sync.info(
-    'NixOS detected, but startup logic has been moved. If you have issues, please check startup.ts'
-  );
-}
 logger.sync.info('Running in directory: ' + __dirname);
 
 // disable hardware acceleration on windows to prevent rendering glitches
@@ -213,52 +169,13 @@ ipcMain.on('is-dev', (event) => {
   event.returnValue = isDev();
 });
 ipcMain.on('get-version', (event) => {
-  event.returnValue = VERSION;
+  event.returnValue = app.getVersion();
 });
-
-export let torrentIntervals: NodeJS.Timeout[] = [];
 
 let mainWindow: BrowserWindow | null;
 
 // Flag to ensure process-wide listeners are registered only once
 let listenersRegistered = false;
-
-interface Notification {
-  message: string;
-  id: string;
-  type: 'info' | 'error' | 'success' | 'warning';
-}
-export function sendNotification(notification: Notification) {
-  publishEvent({
-    _tag: 'Notification',
-    id: notification.id,
-    level: notification.type,
-    message: notification.message,
-  });
-}
-
-let clientReadyListenerRegistered = false;
-const rendererEventReadiness = new RendererEventReadiness();
-
-const IPC_READY_TIMEOUT_MS = 15000;
-
-export async function sendIPCMessage(channel: string, ...args: any[]) {
-  // If no renderer window is available (e.g., --game-id launch path), skip IPC dispatch
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    return;
-  }
-
-  if (!rendererEventReadiness.isReady()) {
-    logger.sync.info('waiting for events');
-    await rendererEventReadiness.wait(IPC_READY_TIMEOUT_MS, () =>
-      logger.sync.warn(
-        '[sendIPCMessage] client-ready-for-events not received within timeout, proceeding'
-      )
-    );
-    if (rendererEventReadiness.isReady()) logger.sync.info('events ready');
-  }
-  mainWindow?.webContents.send(channel, ...args);
-}
 
 /**
  * Single-window flow for Steam Deck / Game Mode: one BrowserWindow shows splash first, then the main app.
@@ -279,23 +196,6 @@ function registerMainHandlers(win: BrowserWindow) {
   registerElectronRpcHandlers(createElectronRouter(win));
 }
 
-function registerClientReadyListener() {
-  if (clientReadyListenerRegistered) return;
-  clientReadyListenerRegistered = true;
-
-  forwardEventsToRenderer(sendIPCMessage);
-  // Headless prompts stay on the protocol: no forms, no native dialogs.
-  const prompts = isHeadless()
-    ? undefined
-    : showPromptsInWindow(() => mainWindow, sendIPCMessage);
-  let rendererLoads = 0;
-  ipcMain.on('client-ready-for-events', () => {
-    rendererEventReadiness.markReady();
-    // Every load after the first is a reload that dropped open forms.
-    if (rendererLoads++ > 0) prompts?.replayInputs();
-  });
-}
-
 /** The Bun host owns addons and the protocol; the window waits for it. */
 async function startAddonRuntime() {
   startHost();
@@ -306,6 +206,8 @@ async function startAddonRuntime() {
 async function onMainAppReady() {
   closeSplashWindow();
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  // Startup migrations queued their events for the app page.
+  flushRendererEvents();
 
   // Register process-wide listeners only once
   if (!listenersRegistered) {
@@ -333,15 +235,6 @@ async function onMainAppReady() {
   if (ogiDebug()) {
     mainWindow?.webContents?.openDevTools();
   }
-  if (!isSecurityCheckEnabled()) {
-    sendNotification({
-      message:
-        "Security checks are disabled and application security LOWERED. Only enable if you know what you're doing.",
-      id: Math.random().toString(36).substring(7),
-      type: 'warning',
-    });
-  }
-
   mainWindow?.webContents?.setWindowOpenHandler((details) => {
     shell.openExternal(details.url);
     return { action: 'deny' };
@@ -396,32 +289,17 @@ function createWindow(options: { gameLaunchMode?: boolean } = {}) {
     }
   });
 
-  mainWindow.webContents.on(
-    'did-start-navigation',
-    (_event, _url, isInPlace, isMainFrame) => {
-      if (!isMainFrame) return;
-      rendererEventReadiness.reset();
-      // A reload drops the page's launch flows; free the games they held.
-      if (!isInPlace) forkElectronEffect(releaseWindowHolds);
-    }
-  );
-
   if (!isDev() && !ogiDebug()) mainWindow.removeMenu();
 
   app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling');
 
   // Load splash first so there is only one window (fixes Steam Deck Game Mode black screen)
   mainWindow.loadURL(
-    'file://' +
-      join(app.getAppPath(), 'public', 'splash.html') +
-      '?secret=' +
-      getAddonServer().getSecret()
+    'file://' + join(app.getAppPath(), 'public', 'splash.html')
   );
 
   mainWindow.on('closed', function () {
     mainWindow = null;
-    // A launch flow waiting on a hook or prompt died with the window.
-    forkElectronEffect(releaseWindowHolds);
   });
 
   // renderer messages already include the prefix and level, so forward as-is
@@ -466,7 +344,6 @@ async function startAppFlow(win: BrowserWindow) {
       win.loadURL(`http://localhost:8080/?${params}`);
       logger.sync.info('Running in development');
     } else {
-      params.set('secret', getAddonServer().getSecret());
       win.loadURL(
         'file://' +
           join(app.getAppPath(), 'out', 'renderer', 'index.html') +
@@ -487,12 +364,7 @@ const isHeadless = (): boolean => process.argv.includes('--headless');
  */
 async function startHeadless(): Promise<void> {
   logger.sync.info('[headless] Starting without a window');
-  // `--no-server` (`ogi dev`) is fine here: core then listens on its own
-  // loopback port instead of the addon server's.
   hookArgs = parseLaunchHookArgs();
-  // The desktop IPC router is never served (the protocol socket replaces
-  // it), but building it registers the download engines core controls.
-  createElectronRouter(null);
   const startup = await runElectronEffect(runStartupTasks(null, false));
   if (startup.shutdownPending) {
     app.quit();
@@ -623,12 +495,10 @@ app.on('ready', async () => {
   }
 
   await startupEnvironmentReady;
-  registerClientReadyListener();
   hookArgs = parseLaunchHookArgs();
 
   if (isHeadless()) {
-    // Any startup failure (the addon server's port taken, say) quits through
-    // the normal cleanup, so addons it already started don't outlive it.
+    // A startup failure quits through the normal cleanup, stopping the host.
     await startHeadless().catch((error) => {
       logger.sync.error('[headless] Startup failed', error);
       process.exitCode = 1;
@@ -703,41 +573,18 @@ async function shutdown(): Promise<void> {
     logger.sync.info('[quit] Waiting for the launch flow to finish');
     await waitForQuitRelease(QUIT_HOLD_TIMEOUT_MS);
   }
-  await runElectronEffect(
-    Effect.gen(function* () {
-      // A game that just exited may still be backing up its saves, whether
-      // the window or a client started it.
-      yield* Effect.all(
-        [
-          awaitEndingSessions(QUIT_HOLD_TIMEOUT_MS),
-          awaitManagedPostHooks(QUIT_HOLD_TIMEOUT_MS),
-        ],
-        { concurrency: 'unbounded', discard: true }
-      );
-      yield* Effect.promise(stopHost);
-      releasePowerSaveBlock();
-      logger.sync.info('Stopping torrent client...');
-      yield* stopClient();
-      for (const instance of [...Addon.running.values()]) {
-        logger.sync.info(`Stopping addon ${instance.config.path}`);
-        yield* instance.stop().pipe(Effect.ignore);
-      }
-      for (const interval of torrentIntervals) clearInterval(interval);
-      yield* shutdownDirectDownloads();
-      stopClientServer();
-      if (isAddonServerListening) yield* stopAddonServer();
-      yield* Effect.sync(closeDatabase);
-    }).pipe(
-      Effect.catchAll((error) => logger.error('Error during cleanup:', error))
-    )
+  // The host finishes post-launch hooks and file deletions before it exits.
+  await stopHost().catch((error) =>
+    logger.sync.error('Error stopping the host:', error)
   );
+  closeDatabase();
   await disposeElectronRuntime();
 }
 
 // Every quit funnels through here: window close, app.quit(), and the
 // SIGTERM/SIGINT Electron turns into app.quit() (Steam stopping a game). The
-// window stays up so a held launch flow can run its post-launch hooks, then
-// addons are stopped so no orphan keeps Steam's game session alive.
+// window stays up so a held launch flow can finish, then the host stops its
+// addons so no orphan keeps Steam's game session alive.
 app.on('before-quit', (event) => {
   if (!gotTheLock || shutdownState === 'done') return;
   event.preventDefault();
@@ -747,17 +594,6 @@ app.on('before-quit', (event) => {
     shutdownState = 'done';
     app.quit();
   });
-});
-
-// A lazy game removal may still be deleting files; finish it before exiting so
-// no half-deleted directory is left behind with its library entry gone. Every
-// quit attempt re-checks, so a deletion started after a deferred quit is
-// still awaited by the retry.
-app.on('will-quit', (event) => {
-  if (!hasPendingFileDeletions()) return;
-  event.preventDefault();
-  logger.sync.info('Waiting for pending game file deletions before quitting');
-  void awaitPendingFileDeletions().finally(() => app.quit());
 });
 
 // `app.quit()` exits 0 whatever `process.exitCode` says. Once cleanup is done

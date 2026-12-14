@@ -1,4 +1,4 @@
-import { Database } from 'bun:sqlite';
+import { Database as Sqlite } from 'bun:sqlite';
 import {
   afterAll,
   afterEach,
@@ -13,9 +13,12 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
+import { Library, LibraryLive, LibraryStore } from '@ogi-sdk/core';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect, Layer } from 'effect';
 import { AppDatabase } from '../src/lib/database/database.js';
+import { Database } from '../src/lib/database-service.js';
+import { Settings } from '../src/lib/settings-service.js';
 import {
   type SteamLocation,
   SteamRepository,
@@ -44,9 +47,7 @@ const migrations = path.join(import.meta.dir, '../drizzle');
 
 let database: AppDatabase;
 /** The application services over the in-memory database for the current test. */
-let servicesLayer: ReturnType<
-  typeof import('../src/electron/services/index.js').AppServicesTest
->;
+let servicesLayer: Layer.Layer<Library | Database | Settings>;
 let AppServicesTest: typeof import('../src/electron/services/index.js').AppServicesTest;
 let SteamService: typeof import('../src/lib/steam-service.js').SteamService;
 let SteamServiceLive: typeof import('../src/lib/steam-service.js').SteamServiceLive;
@@ -59,8 +60,21 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  database = new AppDatabase(drizzle(new Database(':memory:')), migrations);
-  servicesLayer = AppServicesTest(database);
+  database = new AppDatabase(drizzle(new Sqlite(':memory:')), migrations);
+  // Library over the same database, as the host builds it.
+  const base = AppServicesTest(database);
+  servicesLayer = Layer.merge(
+    base,
+    LibraryLive.pipe(
+      Layer.provide(
+        Layer.effect(
+          LibraryStore,
+          Effect.map(Database, (db) => db.library)
+        )
+      ),
+      Layer.provide(base)
+    )
+  );
 });
 
 const originalFetch = globalThis.fetch;

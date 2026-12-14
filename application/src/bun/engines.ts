@@ -94,6 +94,8 @@ const openNoFollow = (path: string, flags: number) =>
 
 class Transfer {
   private request?: AbortController;
+  /** Each file's size once its server named it (0 until then). */
+  private sizes: number[] = [];
   private paused?: PromiseWithResolvers<void>;
   /** Only a cancel deletes the part files; anything else keeps them to resume. */
   private stop?: 'cancel' | 'shutdown';
@@ -128,12 +130,12 @@ class Transfer {
     const staged = new Map<string, { part: string; file: FileJob }>();
     /** Targets already swapped in, with where the original (if any) went. */
     const swapped: { target: string; part: string; backup?: string }[] = [];
-    let completedBytes = 0;
     let roots: readonly string[] = [];
     try {
       if (!files.length) throw new Error('No files to download');
       roots = await this.downloadRoots();
       const limit = await this.limit();
+      this.sizes = await this.probeSizes(files);
       for (const [index, file] of files.entries()) {
         const guard = guardOf(roots, file);
         const target = await guard(file.path);
@@ -145,13 +147,12 @@ class Transfer {
         const output = await openNoFollow(part, fsConstants.O_RDWR);
         staged.set(target, { part, file });
         try {
-          completedBytes += await this.download(
+          await this.download(
             file,
             output,
             identity,
             index,
             files.length,
-            completedBytes,
             limit
           );
         } finally {
@@ -226,7 +227,6 @@ class Transfer {
     identity: string,
     index: number,
     count: number,
-    completed: number,
     limit: number
   ): Promise<number> {
     const url = new URL(file.link);
@@ -325,7 +325,12 @@ class Transfer {
             validatorOf(response) === validator &&
             (validator || received === firstSize)
           ) {
-            await this.report({ progress: (index + 1) / count, speed: 0 });
+            this.sizes[index] = received;
+            await this.report({
+              progress: (index + 1) / count,
+              speed: 0,
+              size: this.knownSize(),
+            });
             return received;
           }
           await restart();
@@ -355,10 +360,11 @@ class Transfer {
         let since = performance.now();
         const started = since;
         const startedAt = received;
+        if (size) this.sizes[index] = size;
         const progress = (speed: number, fraction: number) =>
           this.report({
             speed,
-            size: index + 1 === count && size ? completed + size : 0,
+            size: this.knownSize(),
             progress: (index + fraction) / count,
           });
         const reader = response.body.getReader();
@@ -420,6 +426,41 @@ class Transfer {
         await this.backoff(1000 * 2 ** (failures - 1));
       }
     }
+  }
+
+  /**
+   * Each file's size from a HEAD request, so a multi-file download shows its
+   * whole total from the start. Best effort and bounded: a server that
+   * refuses HEAD (or is slow) leaves 0, filled in once that file starts.
+   */
+  private async probeSizes(files: readonly FileJob[]): Promise<number[]> {
+    if (files.length < 2) return files.map(() => 0);
+    return Promise.all(
+      files.map((file) => {
+        const headers = new Headers(file.headers);
+        headers.delete('OGI-Parallel-Limit');
+        headers.set('Accept-Encoding', 'identity');
+        return fetch(file.link, {
+          method: 'HEAD',
+          headers,
+          signal: AbortSignal.timeout(5000),
+        }).then(
+          (response) =>
+            response.ok
+              ? Number(response.headers.get('Content-Length')) || 0
+              : 0,
+          () => 0
+        );
+      })
+    );
+  }
+
+  /**
+   * The sum of the file sizes known so far: the whole total once every file
+   * started, a lower bound before.
+   */
+  private knownSize(): number {
+    return this.sizes.reduce((total, size) => total + size, 0);
   }
 
   /** Waits before a retry; a pause or cancel ends the wait early. */

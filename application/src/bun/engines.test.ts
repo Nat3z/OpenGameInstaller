@@ -9,8 +9,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DownloadsLive, Engines } from '@ogi-sdk/core';
-import { Effect, Layer } from 'effect';
+import { Downloads, DownloadsLive, Engines } from '@ogi-sdk/core';
+import { Effect, Fiber, Layer, Stream } from 'effect';
 import { directEngines, identityOf, partOf } from './engines';
 
 const body = Buffer.from('0123456789'.repeat(1000));
@@ -284,4 +284,40 @@ test('a dead link fails as not retryable', async () => {
     error: 'Download failed with HTTP 404',
     retryable: false,
   });
+});
+
+test('a multi-file download reports its whole size from the first file', async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  const link = serve(true, []);
+  const sizes = await Effect.runPromise(
+    Effect.gen(function* () {
+      const { updates } = yield* (yield* Downloads).watch;
+      const sizes: number[] = [];
+      const seen = yield* updates.pipe(
+        Stream.runForEach((change) =>
+          Effect.sync(() => {
+            if (change._tag === 'Upsert' && change.download.size)
+              sizes.push(change.download.size);
+          })
+        ),
+        Effect.fork
+      );
+      const engines = yield* Engines;
+      const started = yield* engines.direct([
+        { link, path: join(root, 'a.bin') },
+        { link, path: join(root, 'b.bin') },
+      ]);
+      expect(yield* started.done).toEqual({ _tag: 'Completed' });
+      yield* Fiber.interrupt(seen);
+      return sizes;
+    }).pipe(
+      Effect.provide(
+        directEngines(async () => [root]).pipe(
+          Layer.provideMerge(DownloadsLive)
+        )
+      ),
+      Effect.scoped
+    )
+  );
+  expect(sizes[0]).toBe(body.length * 2);
 });

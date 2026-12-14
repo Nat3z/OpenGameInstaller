@@ -51,6 +51,8 @@ let scanningFolder = $state(false);
 // Bumped per check and on close so a stale result never reopens a modal.
 let missingGamesCheck = 0;
 let foundGamesCheck = 0;
+// Bumped per focus request, so a slow lookup never replaces a newer pick.
+let focusRequest = 0;
 
 let { exitPlayPage = $bindable() } = $props();
 
@@ -204,6 +206,7 @@ $effect(() => {
   if (appID === undefined || loading) return;
   gameFocused.set(undefined);
   removeBusy = false;
+  const request = ++focusRequest;
   const listed = library.find((app) => app.appID === appID);
   if (listed) {
     selectedApp = listed;
@@ -212,6 +215,7 @@ $effect(() => {
   void getApp(appID)
     .catch(() => null)
     .then((app) => {
+      if (request !== focusRequest) return;
       selectedApp = app ?? undefined;
       // No play page opens for it, so nothing would take its launch.
       if (!app)

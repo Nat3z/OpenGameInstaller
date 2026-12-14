@@ -476,6 +476,35 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       /** Cards of `enqueueFiles` downloads still running. */
       const rawFiles = new Set<string>();
 
+      /**
+       * Deletes what a download that is over wrote, puts an update's old
+       * files back and forgets the record. A local torrent's client lets go
+       * of its folder first, so nothing deletes under it.
+       */
+      const discardWritten = (latest: DownloadRecord) =>
+        Effect.gen(function* () {
+          // While an update is pending its targets may still be the installed
+          // files. The engine owns its partials. After setup the game itself
+          // is installed and cancellation only stops redistributables.
+          const preserveFiles =
+            latest.step === 'redistributables' ||
+            (latest.update && latest.step === 'download' && !latest.staged);
+          const owned = preserveFiles
+            ? []
+            : [
+                ...latest.files.map((file) => file.path),
+                ...(latest.extracted ? [latest.extracted] : []),
+              ].filter((path) => !holdsInstall(path, latest));
+          const folder = latest.files[0]?.path;
+          if (isLocalTorrent(latest) && folder) yield* engines.release(folder);
+          if (owned.length > 0) yield* files.remove(owned).pipe(Effect.ignore);
+          // Its partials go even when the targets stay (a pending update).
+          if (latest.step === 'download' && !isLocalTorrent(latest))
+            yield* engines.discard(latest.files);
+          yield* restoreOldFiles(latest);
+          yield* forget(latest.id);
+        });
+
       // ---- after the download: where the content really is --------------------
 
       const afterDownload = (downloaded: DownloadRecord) =>
@@ -760,6 +789,18 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           if (record.step === 'download') {
             const outcome = yield* download(record);
             if (outcome._tag === 'Cancelled') return;
+            // A dead link never comes back: it fails for good (clearable),
+            // with nothing left behind. Anything else parks to resume.
+            if (outcome._tag === 'Failed' && !outcome.retryable) {
+              yield* log(record.id, `Failed: ${outcome.error}`);
+              yield* notify('error', outcome.error);
+              yield* discardWritten(records.get(record.id) ?? record);
+              return yield* downloads.report(record.id, {
+                status: 'error',
+                error: outcome.error,
+                speed: 0,
+              });
+            }
             if (outcome._tag === 'Failed')
               return yield* failure(record.id, outcome.error);
             record = yield* save(yield* afterDownload(record));
@@ -818,9 +859,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                   });
                   return yield* forget(start.id);
                 }
-                // A failed transfer keeps its partial files and parks, like
-                // one paused across a restart: resume starts the engine
-                // again, cancel deletes what it wrote.
+                // A retryable failed transfer keeps its partial files and
+                // parks, like one paused across a restart: resume starts the
+                // engine again, cancel deletes what it wrote.
                 yield* downloads.report(start.id, {
                   status: 'paused',
                   error: message,
@@ -981,40 +1022,47 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               totalParts: input.files.length,
               queuePosition,
             });
-            const run = inLane(id, transferOn(id, engines.direct(input.files)))
-              .pipe(
-                Effect.catchAll((error) =>
-                  Effect.succeed<EngineOutcome>({
-                    _tag: 'Failed',
-                    error: error.message,
-                  })
-                ),
-                // A cancel removes the card itself (`cancel` below).
-                Effect.tap((outcome) =>
-                  outcome._tag === 'Completed'
-                    ? downloads.report(id, {
-                        status: 'completed',
-                        progress: 1,
-                        speed: 0,
-                      })
-                    : outcome._tag === 'Failed'
-                      ? downloads.report(id, {
+            const run = inLane(
+              id,
+              transferOn(id, engines.direct(input.files))
+            ).pipe(
+              Effect.catchAll((error) =>
+                Effect.succeed<EngineOutcome>({
+                  _tag: 'Failed',
+                  error: error.message,
+                  retryable: false,
+                })
+              ),
+              // A cancel removes the card itself (`cancel` below).
+              Effect.tap((outcome) =>
+                outcome._tag === 'Completed'
+                  ? downloads.report(id, {
+                      status: 'completed',
+                      progress: 1,
+                      speed: 0,
+                    })
+                  : outcome._tag === 'Failed'
+                    ? downloads
+                        .report(id, {
                           status: 'error',
                           error: outcome.error,
                           speed: 0,
                         })
-                      : downloads.remove(id)
-                ),
-                Effect.onExit((exit) =>
-                  Deferred.succeed(
-                    ended,
-                    Exit.isSuccess(exit)
-                      ? exit.value
-                      : ({ _tag: 'Cancelled' } as const)
-                  )
-                ),
-                Effect.ensuring(Effect.sync(() => rawFiles.delete(id)))
-              );
+                        // Nothing resumes a raw download: its part files
+                        // go, whatever was already at the targets stays.
+                        .pipe(Effect.zipRight(engines.discard(input.files)))
+                    : downloads.remove(id)
+              ),
+              Effect.onExit((exit) =>
+                Deferred.succeed(
+                  ended,
+                  Exit.isSuccess(exit)
+                    ? exit.value
+                    : ({ _tag: 'Cancelled' } as const)
+                )
+              ),
+              Effect.ensuring(Effect.sync(() => rawFiles.delete(id)))
+            );
             yield* FiberMap.run(fibers, id, run);
             return { id, queuePosition, done: Deferred.await(ended) };
           }),
@@ -1042,26 +1090,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             yield* FiberMap.remove(fibers, id);
             if (engine) yield* engines.cancel(engine);
             // The latest record: the fiber may have staged since `record`.
-            const latest = records.get(id) ?? record;
-            // While an update is pending its targets may still be the installed
-            // files. The engine owns its partials. After setup the game itself
-            // is installed and cancellation only stops redistributables.
-            const preserveFiles =
-              latest.step === 'redistributables' ||
-              (latest.update && latest.step === 'download' && !latest.staged);
-            const owned = preserveFiles
-              ? []
-              : [
-                  ...latest.files.map((file) => file.path),
-                  ...(latest.extracted ? [latest.extracted] : []),
-                ].filter((path) => !holdsInstall(path, latest));
-            if (owned.length > 0)
-              yield* files.remove(owned).pipe(Effect.ignore);
-            // Its partials go even when the targets stay (a pending update).
-            if (latest.step === 'download' && !isLocalTorrent(latest))
-              yield* engines.discard(latest.files);
-            yield* restoreOldFiles(latest);
-            yield* forget(id);
+            yield* discardWritten(records.get(id) ?? record);
             yield* downloads.remove(id);
             yield* notify('info', `Cancelled download: ${record.request.name}`);
             return true;

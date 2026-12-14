@@ -120,6 +120,8 @@ const harness = (options: Options = {}) => {
           Effect.sync(() =>
             calls.push(`discard:${files.map((file) => file.path).join(',')}`)
           ),
+        release: (folder: string) =>
+          Effect.sync(() => calls.push(`release:${folder}`)),
       }))
     ),
     Layer.succeed(Debrid, {
@@ -590,10 +592,80 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test('a failed raw download drops its part files, not its targets', async () => {
+    const h = harness({
+      engine: { _tag: 'Failed', error: 'HTTP 500', retryable: true },
+    });
+    const raw = await h.pipeline((p) =>
+      p.enqueueFiles({
+        name: 'Patch',
+        addonSource: 'addon',
+        files: [{ link: 'https://cdn/patch.bin', path: '/dl/patch.bin' }],
+      })
+    );
+    expect((await Effect.runPromise(raw.done))._tag).toBe('Failed');
+    expect(h.calls).toContain('discard:/dl/patch.bin');
+    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    await h.runtime.dispose();
+  });
+
+  test('a dead link fails for good instead of parking', async () => {
+    const h = harness({
+      engine: { _tag: 'Failed', error: 'HTTP 404', retryable: false },
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    const card = await h.until(id, (d) => d.status === 'error');
+    expect(card.error).toBe('HTTP 404');
+    expect(h.calls).toContain('remove:/dl/Game/game.zip');
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+  });
+
+  test('queued cards show their place in the lane', async () => {
+    const h = harness({ engine: 'hold' });
+    const first = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    await h.until(first, (d) => d.status === 'downloading');
+    const second = await h.pipeline((p) =>
+      p.enqueue({ appID: 8, request: direct })
+    );
+    await h.until(second, (d) => d.queuePosition === 2);
+    const raw = await h.pipeline((p) =>
+      p.enqueueFiles({
+        name: 'Patch',
+        addonSource: 'addon',
+        files: [{ link: 'https://cdn/patch.bin', path: '/dl/patch.bin' }],
+      })
+    );
+    expect(raw.queuePosition).toBe(3);
+    expect((await h.until(first, () => true)).queuePosition).toBe(1);
+    await h.pipeline((p) => p.cancel(second));
+    await h.until(raw.id, (d) => d.queuePosition === 2);
+    await h.runtime.dispose();
+  });
+
+  test("a parked local torrent's client lets go before its folder goes", async () => {
+    const h = harness({
+      engine: { _tag: 'Failed', error: 'tracker gone', retryable: true },
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await h.until(id, (d) => d.status === 'paused');
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    const release = h.calls.indexOf('release:/dl/Game/');
+    expect(release).toBeGreaterThan(-1);
+    expect(release).toBeLessThan(h.calls.indexOf('remove:/dl/Game/'));
+    await h.runtime.dispose();
+  });
+
   test('a failed transfer parks with its files; only cancel removes them', async () => {
     for (const update of [false, true]) {
       const h = harness({
-        engine: { _tag: 'Failed', error: 'tracker gone' },
+        engine: { _tag: 'Failed', error: 'tracker gone', retryable: true },
       });
       if (update)
         h.library.set(7, {

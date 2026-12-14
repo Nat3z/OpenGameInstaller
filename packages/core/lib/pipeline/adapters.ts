@@ -15,8 +15,7 @@ import { Context, type Effect } from 'effect';
 
 /**
  * What the pipeline needs from a host. Each tag says *what*, never *how*;
- * the Electron app implements them in `application/src/electron/server/`.
- * A headless bun host would implement the same tags over its own engines.
+ * the desktop's Bun host implements them in `application/src/bun/`.
  */
 
 // ---- the request --------------------------------------------------------
@@ -41,10 +40,18 @@ export type FileJob = {
   readonly trusted?: boolean;
 };
 
-/** How an engine's download ended. Progress arrives through `Downloads`. */
+/**
+ * How an engine's download ended. Progress arrives through `Downloads`. A
+ * `retryable` failure (a dropped connection, an overloaded server) parks to
+ * resume later; any other (a 404, a dead link) can never succeed.
+ */
 export type EngineOutcome =
   | { readonly _tag: 'Completed' }
-  | { readonly _tag: 'Failed'; readonly error: string }
+  | {
+      readonly _tag: 'Failed';
+      readonly error: string;
+      readonly retryable: boolean;
+    }
   | { readonly _tag: 'Cancelled' };
 
 // ---- engines ---------------------------------------------------------------
@@ -72,6 +79,12 @@ export type EnginesShape = {
    * running for `cancel` to clean up.
    */
   readonly discard: (files: readonly FileJob[]) => Effect.Effect<void>;
+  /**
+   * Drops any local torrent still saving into `folder`, keeping its files,
+   * even with no engine running for it (after a restart). The pipeline
+   * calls it before deleting that folder.
+   */
+  readonly release: (folder: string) => Effect.Effect<void>;
 };
 export type StartedDownload = {
   readonly id: string;
@@ -219,7 +232,7 @@ export type InstallOutcome =
 
 /**
  * Adapter: what happens once the addon says how to launch the game. The
- * Electron host saves it (configuring UMU and Steam on Linux) and installs
+ * desktop host saves it (configuring UMU and Steam on Linux) and installs
  * redistributables; another host might only save it.
  */
 export type InstallerShape = {

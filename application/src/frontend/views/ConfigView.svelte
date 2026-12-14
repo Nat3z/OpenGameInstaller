@@ -341,12 +341,7 @@ async function resetMarketplaceSources() {
                         addonId={addon.id}
                         class="w-16 h-16 rounded-lg"
                       />
-                      {#if $addonUpdates.some((link) =>
-                        link
-                          .toLowerCase()
-                          .replace(/\.git$/, '')
-                          .endsWith(`/${addon.id.toLowerCase()}`)
-                      )}
+                      {#if addon.link && $addonUpdates.includes(addon.link)}
                         <div
                           class="absolute -bottom-1 -right-1 bg-yellow-500 rounded-full w-4 h-4 animate-pulse"
                         ></div>

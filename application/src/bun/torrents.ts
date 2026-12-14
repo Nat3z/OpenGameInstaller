@@ -230,6 +230,8 @@ class TorrentJob {
       while (!this.stop) {
         const snapshot = await this.client.poll();
         if (snapshot?.error) throw new Error(snapshot.error);
+        // Only consecutive misses count; a listed torrent resets the wait.
+        if (snapshot) missing = 0;
         if (!snapshot) {
           // A seed removed in the user's client is simply over.
           if (this.seeding) break;

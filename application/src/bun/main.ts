@@ -9,9 +9,11 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  AddonHostHandlers,
   AddonsHandlers,
   DownloadsHandlers,
   EventsHandlers,
+  GamesHandlers,
   Launcher,
   LaunchHandlers,
   Library,
@@ -20,6 +22,8 @@ import {
   PipelineHandlers,
   PromptsHandlers,
   type ServerSocket,
+  SettingsHandlers,
+  ToolsHandlers,
 } from '@ogi-sdk/core';
 import { Context, Effect, Layer } from 'effect';
 import { dataDirectory } from './paths';
@@ -119,6 +123,10 @@ const run = Effect.gen(function* () {
       LaunchHandlers,
       EventsHandlers,
       PromptsHandlers,
+      AddonHostHandlers,
+      GamesHandlers,
+      SettingsHandlers,
+      ToolsHandlers,
     ],
   }).pipe(Effect.provide(services));
   const listener = listen(server.serve);

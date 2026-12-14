@@ -12,6 +12,7 @@ import { debridFromSettings, torrentMode } from '../lib/debrid';
 import { addonRuntime } from './addons';
 import { directEngines } from './engines';
 import { nativeLaunch } from './library';
+import { protocolServices } from './services';
 import { nativeSetup } from './setup';
 import { Settings, storage } from './storage';
 import { withTorrents } from './torrents';
@@ -81,7 +82,7 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
       );
     })
   ).pipe(Layer.provideMerge(LibraryLive.pipe(Layer.provideMerge(base))));
-  return Layer.merge(PipelineLive, nativeLaunch).pipe(
+  return Layer.mergeAll(PipelineLive, nativeLaunch, protocolServices).pipe(
     Layer.provideMerge(adapters)
   );
 };

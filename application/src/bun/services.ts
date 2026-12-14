@@ -1,13 +1,13 @@
-import {
-  AddonHost,
-  AppSettings,
-  Games,
-  notImplemented,
-  Tools,
-} from '@ogi-sdk/core';
+import { AppSettings, Events, Tools } from '@ogi-sdk/core';
 import type { Settings as SettingsValue } from '@ogi-sdk/protocol';
 import { Effect, Layer, PubSub, Stream } from 'effect';
+import { Settings } from '../lib/settings-service';
 import type { Settings as SettingsRow } from '../lib/state.js';
+import { writeSteamGridDbKey } from '../lib/steam-grid-db';
+import { listSteamCompatibilityTools } from '../lib/steam-installation';
+import { installTools } from '../lib/tools';
+import { addonHost } from './addons-host';
+import { games } from './games';
 import { Database } from './storage';
 
 /** Settings and app state, straight from the shared ogi.sqlite. */
@@ -37,56 +37,32 @@ const appSettings = Layer.effect(
   })
 );
 
-// Not ported to the Bun host yet; each method answers `NotImplemented`.
-const missing = <K extends string>(group: string, methods: ReadonlyArray<K>) =>
-  Object.fromEntries(
-    methods.map((name) => [name, () => notImplemented(`${group}.${name}`)])
-  ) as Record<K, () => ReturnType<typeof notImplemented>>;
-
-const games = Layer.succeed(
-  Games,
-  missing('library', [
-    'add',
-    'configure',
-    'remove',
-    'removals',
-    'clearRemovals',
-    'missing',
-    'scan',
-    'import',
-    'dlls',
-    'installRedistributables',
-    'addToSteam',
-    'migrateToUmu',
-  ])
-);
-
-const tools = Layer.succeed(
-  Tools,
-  missing('tools', ['install', 'setSteamGridDBKey', 'compatibilityTools'])
-);
-
-const addonHost = Layer.succeed(
-  AddonHost,
-  missing('addons', [
-    'librarySearch',
-    'checkForUpdates',
-    'icon',
-    'config',
-    'configure',
-    'tasks',
-    'install',
-    'update',
-    'clean',
-    'remove',
-    'restart',
-  ])
-);
+/** Host tooling: first-run installs, the SteamGridDB key, Proton builds. */
+const tools = (dataDir: string) =>
+  Layer.effect(
+    Tools,
+    Effect.gen(function* () {
+      const events = yield* Events;
+      const context = yield* Effect.context<Settings>();
+      return {
+        install: () =>
+          installTools(dataDir, (line) =>
+            Effect.runSync(events.publish({ _tag: 'OobeLog', line }))
+          ),
+        setSteamGridDBKey: ({ key }) =>
+          writeSteamGridDbKey(key).pipe(
+            Effect.as(true),
+            Effect.catchAll(() => Effect.succeed(false)),
+            Effect.provide(context)
+          ),
+        compatibilityTools: () =>
+          Effect.sync(() =>
+            process.platform === 'linux' ? listSteamCompatibilityTools() : []
+          ),
+      };
+    })
+  );
 
 /** Protocol services beyond the pipeline, for `hostServices`. */
-export const protocolServices = Layer.mergeAll(
-  appSettings,
-  games,
-  tools,
-  addonHost
-);
+export const protocolServices = (dataDir: string) =>
+  Layer.mergeAll(appSettings, games(dataDir), tools(dataDir), addonHost);

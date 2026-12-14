@@ -13,7 +13,7 @@ import {
 import { AddonError, formatError, LibraryError } from '@ogi-sdk/errors';
 import { Addon } from '@ogi-sdk/executor';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Context, Effect, Layer, Schema } from 'effect';
+import { Context, Effect, Exit, Layer, Schema, Scope } from 'effect';
 import { addonAdapter, addonCalls, readyAddon } from '../lib/addon-adapter';
 import { addonDeadline, whileAsking } from '../lib/addon-prompts';
 import { Database } from '../lib/database-service';
@@ -70,6 +70,32 @@ const startAddon = (
     );
   });
 
+/** The running addons, for the host's addon management (`addons-host.ts`). */
+export class AddonRuntime extends Context.Tag('AddonRuntime')<
+  AddonRuntime,
+  {
+    readonly server: AddonServer;
+    readonly root: string;
+    /** Stops every addon process, then starts the installed ones again. */
+    readonly restart: Effect.Effect<void>;
+  }
+>() {}
+
+/** Addon folders under `root`, following links (dev checkouts). */
+const installedFolders = (root: string) =>
+  Effect.tryPromise(async () => {
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const names: string[] = [];
+    // Folders may be symlinks (e.g. a dev checkout); broken links are skipped.
+    for (const entry of await readdir(root)) {
+      if (entry.startsWith('.')) continue;
+      const info = await stat(join(root, entry)).catch(() => null);
+      if (!info) logger.sync.warn(`[addons] Skipped broken link ${entry}`);
+      else if (info.isDirectory()) names.push(entry);
+    }
+    return names;
+  });
+
 /** A private addon server for this profile. Only the core API faces frontends. */
 export const addonRuntime = (directory: string) =>
   Layer.scopedContext(
@@ -78,18 +104,6 @@ export const addonRuntime = (directory: string) =>
       const prompts = yield* Prompts;
       const events = yield* Events;
       const root = join(directory, 'addons');
-      // Addon folders may be symlinks (e.g. a dev checkout); broken links are skipped.
-      const folders = yield* Effect.tryPromise(async () => {
-        await mkdir(root, { recursive: true, mode: 0o700 });
-        const names: string[] = [];
-        for (const entry of await readdir(root)) {
-          if (entry.startsWith('.')) continue;
-          const info = await stat(join(root, entry)).catch(() => null);
-          if (!info) logger.sync.warn(`[addons] Skipped broken link ${entry}`);
-          else if (info.isDirectory()) names.push(entry);
-        }
-        return names;
-      });
 
       const config = Bun.file(join(directory, 'addon-config.json'));
       const overrides = (yield* Effect.promise(() => config.exists()))
@@ -129,13 +143,17 @@ export const addonRuntime = (directory: string) =>
           connection,
           connection.addonInfo && overrides?.[connection.addonInfo.id]
         );
-      if (folders.length) {
-        yield* Effect.acquireRelease(server.start(), () =>
-          server.stop().pipe(Effect.ignore)
-        );
-        const address = http.address();
-        if (!address || typeof address === 'string')
-          throw new Error('Missing addon server port');
+      yield* Effect.acquireRelease(server.start(), () =>
+        server.stop().pipe(Effect.ignore)
+      );
+      const address = http.address();
+      if (!address || typeof address === 'string')
+        throw new Error('Missing addon server port');
+
+      // Addon processes live in their own scope so a restart can swap it.
+      let processes = yield* Scope.make();
+      const startAll = Effect.gen(function* () {
+        const folders = yield* installedFolders(root).pipe(Effect.orDie);
         yield* Effect.forEach(
           folders,
           (name) =>
@@ -143,11 +161,26 @@ export const addonRuntime = (directory: string) =>
               Effect.flatMap(ready),
               Effect.catchAll((error) =>
                 logger.warn(`[addons] Skipped ${name}: ${formatError(error)}`)
-              )
+              ),
+              Scope.extend(processes)
             ),
           { concurrency: 'unbounded', discard: true }
         );
-      }
+        yield* events.publish({ _tag: 'AddonsStarted' });
+        yield* events.publish({ _tag: 'AddonManifestsReady' });
+      });
+      const lane = yield* Effect.makeSemaphore(1);
+      const restart = lane.withPermits(1)(
+        Effect.gen(function* () {
+          yield* Scope.close(processes, Exit.void);
+          processes = yield* Scope.make();
+          yield* startAll;
+        })
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.suspend(() => Scope.close(processes, Exit.void))
+      );
+      yield* lane.withPermits(1)(startAll);
 
       const lookup = (id: string) =>
         Effect.suspend(() => {
@@ -162,6 +195,7 @@ export const addonRuntime = (directory: string) =>
         Addons,
         addonAdapter(() => server, database)
       ).pipe(
+        Context.add(AddonRuntime, { server, root, restart }),
         Context.add(AddonCalls, addonCalls(lookup)),
         Context.add(LaunchHooks, {
           run: (libraryInfo, launchType) =>

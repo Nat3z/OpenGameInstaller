@@ -1,0 +1,535 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from 'node:path';
+import type { AddonConnection } from '@ogi-sdk/addon-server';
+import type { ConfigurationFile } from '@ogi-sdk/connect';
+import { AddonHost, Events } from '@ogi-sdk/core';
+import { AddonError, formatError } from '@ogi-sdk/errors';
+import { Addon } from '@ogi-sdk/executor';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect, Layer } from 'effect';
+import {
+  normalizeAddonLink,
+  type ParsedAddonLink,
+  parseAddonLink,
+  replaceAddonLink,
+} from '../lib/addon-links';
+import { addonDeadline, REPLY_TIMEOUT } from '../lib/addon-prompts';
+import { AddonMarketplace } from '../lib/marketplace';
+import { notify } from '../lib/umu';
+import { AddonRuntime } from './addons';
+import { Database } from './storage';
+
+const logger = createLogger(LOGGER_PREFIXES.core);
+
+const addonError = (message: string, addonName?: string) =>
+  new AddonError({ message, addonName });
+
+const isGitRepository = (path: string): boolean => {
+  const git = join(path, '.git');
+  if (!existsSync(git)) return false;
+  if (statSync(git).isDirectory())
+    return existsSync(join(git, 'HEAD')) && existsSync(join(git, 'config'));
+  // A worktree or submodule: `.git` is a file pointing at the real one.
+  const match = readFileSync(git, 'utf8')
+    .trim()
+    .match(/^gitdir:\s*(.+)$/i);
+  if (!match) return false;
+  const gitDir = isAbsolute(match[1]!)
+    ? match[1]!
+    : resolve(dirname(git), match[1]!);
+  return existsSync(join(gitDir, 'HEAD'));
+};
+
+const ICON_MAX_BYTES = 512 * 1024;
+const ICON_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.bmp': 'image/bmp',
+};
+
+/** An addon's icon as a data URL; null if missing, too big or outside it. */
+const readIcon = async (addonPath: string): Promise<string | null> => {
+  const { icon } = JSON.parse(
+    await readFile(join(addonPath, 'addon.json'), 'utf8')
+  ) as { icon?: string };
+  const mime = icon ? ICON_TYPES[extname(icon).toLowerCase()] : undefined;
+  if (!icon || !mime) return null;
+  // Real paths, so `"icon": "../../x"` or a symlink can't escape the addon.
+  const [root, file] = await Promise.all([
+    realpath(addonPath),
+    realpath(join(addonPath, icon)),
+  ]);
+  const inside = relative(root, file);
+  if (inside.startsWith('..') || isAbsolute(inside)) return null;
+  if ((await stat(file)).size > ICON_MAX_BYTES) return null;
+  return `data:${mime};base64,${(await readFile(file)).toString('base64')}`;
+};
+
+/**
+ * Installing, updating and configuring addons for the `addons` group. Addons
+ * live in `<profile>/addons`, one git checkout each; settings list their links.
+ */
+export const addonHost = Layer.scoped(
+  AddonHost,
+  Effect.gen(function* () {
+    const { server, root, restart } = yield* AddonRuntime;
+    const database = yield* Database;
+    const events = yield* Events;
+    const context = yield* Effect.context<Events>();
+    const toast = (
+      level: 'info' | 'success' | 'warning' | 'error',
+      message: string
+    ) => notify(level, message).pipe(Effect.provide(context));
+
+    const marketplaces = new Map<string, AddonMarketplace>();
+    const marketplace = (url: string, refresh = false) =>
+      Effect.gen(function* () {
+        const cached = marketplaces.get(url);
+        if (cached && !refresh) return cached;
+        const loaded = cached ?? new AddonMarketplace(url);
+        if (yield* loaded.fetch()) marketplaces.set(url, loaded);
+        return loaded;
+      });
+
+    const pathOf = (link: ParsedAddonLink) =>
+      link.kind === 'local' ? link.path : join(root, link.addonName);
+    const connection = (
+      addonId: string
+    ): Effect.Effect<AddonConnection, AddonError> =>
+      Effect.suspend(() => {
+        const found = server.getClient(addonId);
+        return found
+          ? Effect.succeed(found)
+          : Effect.fail(addonError(`Addon ${addonId} is not running`));
+      });
+    /** One addon event with a deadline, failing on the addon's own error. */
+    const ask = <A>(
+      addonId: string,
+      send: (
+        c: AddonConnection
+      ) => Effect.Effect<{ args?: unknown; statusError?: string }, unknown>
+    ) =>
+      connection(addonId).pipe(
+        Effect.flatMap((c) =>
+          send(c).pipe(
+            Effect.mapError((cause) => addonError(formatError(cause), addonId)),
+            Effect.raceFirst(
+              addonDeadline(addonId, REPLY_TIMEOUT.search, () =>
+                addonError(`${addonId} did not answer`, addonId)
+              )
+            )
+          )
+        ),
+        Effect.flatMap((reply) =>
+          reply.statusError
+            ? Effect.fail(addonError(reply.statusError, addonId))
+            : Effect.succeed(reply.args as A)
+        )
+      );
+    const settingsLinks = database.settings.get.pipe(
+      Effect.map(({ addons }) => addons),
+      Effect.mapError((cause) => addonError(cause.message))
+    );
+    const saveLinks = (addons: string[]) =>
+      database.settings.update({ addons }).pipe(
+        Effect.asVoid,
+        Effect.mapError((cause) => addonError(cause.message))
+      );
+
+    /** Runs the addon's setup scripts and records them in `installation.log`. */
+    const runSetup = (path: string, name: string) =>
+      Effect.gen(function* () {
+        yield* toast('info', `Setting up ${name}`);
+        const { scripts } = yield* Addon.Setup.loadAddonConfig(path);
+        const log = yield* new Addon.Setup({
+          path,
+          name,
+          scripts,
+        }).collectSetupLog();
+        yield* Effect.tryPromise(() =>
+          writeFile(
+            join(path, 'installation.log'),
+            log.replace(new RegExp('\\x1b\\[[0-9;]*m', 'g'), '')
+          )
+        );
+      }).pipe(
+        Effect.mapError((cause) =>
+          addonError(
+            `Error running setup scripts for ${name}: ${formatError(cause)}`,
+            name
+          )
+        )
+      );
+
+    /** The commit a marketplace link pins, or `latest`. */
+    const pinnedCommit = (
+      link: Extract<ParsedAddonLink, { kind: 'marketplace' }>,
+      git: InstanceType<typeof Addon.Git>,
+      refresh: boolean
+    ) =>
+      Effect.gen(function* () {
+        if (link.explicitRef)
+          return yield* git.resolveRemoteRef('origin', link.explicitRef);
+        const listed = (yield* marketplace(
+          link.marketplaceUrl,
+          refresh
+        )).getAddon(link.gitUrl);
+        if (!listed)
+          return yield* addonError(
+            `Could not find ${link.addonName} in marketplace.`,
+            link.addonName
+          );
+        return listed.pinnedCommit ?? 'latest';
+      });
+
+    /** Clones (or re-checks-out) one addon and runs its setup. */
+    const installOne = (link: ParsedAddonLink) =>
+      Effect.gen(function* () {
+        const path = pathOf(link);
+        const git = new Addon.Git({ path });
+        const installed = existsSync(join(path, 'installation.log'));
+        if (link.kind !== 'local' && !existsSync(join(path, 'addon.json'))) {
+          if (!/^(https?:\/\/|git@|ssh:\/\/)\S+$/.test(link.gitUrl))
+            return yield* addonError(
+              `Invalid git URL format for addon ${link.addonName}`,
+              link.addonName
+            );
+          yield* git.clone(link.gitUrl);
+          // A failed install must not leave an unpinned checkout behind.
+          yield* Effect.addFinalizer((exit) =>
+            exit._tag === 'Failure'
+              ? Effect.promise(() => rm(path, { recursive: true, force: true }))
+              : Effect.void
+          );
+          if (link.kind === 'marketplace') {
+            const commit = yield* pinnedCommit(link, git, false);
+            if (commit !== 'latest') yield* git.checkoutCommit(commit);
+          }
+        } else if (
+          installed &&
+          link.kind === 'marketplace' &&
+          isGitRepository(path)
+        ) {
+          const commit = yield* pinnedCommit(link, git, false);
+          const current = yield* git.getCurrentHash();
+          if (commit === 'latest' || commit === current) return false;
+          yield* git.fetch();
+          yield* git.checkoutCommit(commit);
+          // Back to the old commit if the new one fails to set up.
+          yield* Effect.addFinalizer((exit) =>
+            exit._tag === 'Failure'
+              ? git.checkoutCommit(current).pipe(Effect.ignore)
+              : Effect.void
+          );
+        } else if (installed) return false;
+        yield* runSetup(path, link.addonName);
+        return true;
+      }).pipe(Effect.scoped);
+
+    /** Pulls one addon to its pinned commit (or latest) and sets it up again. */
+    const updateOne = (link: ParsedAddonLink) =>
+      Effect.gen(function* () {
+        const path = pathOf(link);
+        if (link.kind === 'local' || !isGitRepository(path)) return;
+        const git = new Addon.Git({ path });
+        const fetched = yield* git.fetch();
+        const current = yield* git.getCurrentHash();
+        const log = join(path, 'installation.log');
+        const previousLog = existsSync(log) ? readFileSync(log) : undefined;
+        const commit =
+          link.kind === 'marketplace'
+            ? yield* pinnedCommit(link, git, true)
+            : 'latest';
+        const upToDate =
+          commit === 'latest' ? fetched.alreadyUpToDate : current === commit;
+        if (upToDate && previousLog) {
+          yield* events.publish({
+            _tag: 'AddonUpdated',
+            addon: link.normalized,
+          });
+          return;
+        }
+        if (commit === 'latest') yield* git.pull();
+        else yield* git.checkoutCommit(commit);
+        yield* Effect.addFinalizer((exit) =>
+          exit._tag === 'Failure'
+            ? Effect.all([
+                git.checkoutCommit(current).pipe(Effect.ignore),
+                Effect.promise(() =>
+                  previousLog
+                    ? writeFile(log, previousLog)
+                    : rm(log, { force: true })
+                ),
+              ])
+            : Effect.void
+        );
+        yield* Effect.promise(() => rm(log, { force: true }));
+        yield* runSetup(path, link.addonName);
+        yield* toast('info', `Addon ${link.addonName} updated successfully.`);
+        yield* events.publish({ _tag: 'AddonUpdated', addon: link.normalized });
+      }).pipe(Effect.scoped);
+
+    /** Addons whose checkout is behind their pin (or the remote, for `latest`). */
+    const outdated = Effect.gen(function* () {
+      const links = (yield* settingsLinks)
+        .map(normalizeAddonLink)
+        .map(parseAddonLink);
+      return yield* Effect.filter(
+        links,
+        (link) =>
+          Effect.gen(function* () {
+            if (link.kind === 'local' || !isGitRepository(pathOf(link)))
+              return false;
+            const git = new Addon.Git({ path: pathOf(link) });
+            const commit =
+              link.kind === 'marketplace'
+                ? yield* pinnedCommit(link, git, false)
+                : 'latest';
+            return commit === 'latest'
+              ? !(yield* git.fetch()).alreadyUpToDate
+              : (yield* git.getCurrentHash()) !== commit;
+          }).pipe(
+            Effect.catchAll((error) =>
+              logger
+                .warn(
+                  `[addons] Could not check ${link.addonName} for updates`,
+                  error
+                )
+                .pipe(Effect.as(false))
+            )
+          ),
+        // Sequential, so duplicate paths can't race through FETCH_HEAD.
+        { concurrency: 1 }
+      );
+    });
+
+    const update = Effect.gen(function* () {
+      const links = (yield* settingsLinks)
+        .map(normalizeAddonLink)
+        .map(parseAddonLink);
+      const failed = (yield* Effect.forEach(
+        links,
+        (link) => Effect.either(updateOne(link)),
+        { concurrency: 1 }
+      )).flatMap((result, index) => {
+        if (result._tag === 'Right') return [];
+        logger.sync.error(
+          `[addons] Updating ${links[index]!.addonName} failed`,
+          result.left
+        );
+        return [links[index]!.addonName];
+      });
+      yield* restart;
+      if (failed.length === 0)
+        yield* toast('info', 'Successfully updated addons.');
+      else if (failed.length === links.length)
+        yield* toast('error', 'All addons failed to update.');
+      else
+        yield* toast(
+          'warning',
+          `Updated addons with ${failed.length} failure${failed.length === 1 ? '' : 's'}.`
+        );
+    });
+
+    // Like the desktop's startup check: tell clients what is behind, then
+    // update those addons in the background. Offline just skips it.
+    yield* Effect.forkScoped(
+      outdated.pipe(
+        Effect.tap((addons) =>
+          Effect.forEach(
+            addons,
+            (link) =>
+              events.publish({
+                _tag: 'AddonUpdateAvailable',
+                addon: link.normalized,
+              }),
+            { discard: true }
+          )
+        ),
+        Effect.flatMap((addons) => (addons.length ? update : Effect.void)),
+        Effect.catchAll((error) =>
+          logger.warn('[addons] Startup update check failed', error)
+        )
+      )
+    );
+
+    return {
+      librarySearch: ({ addonId, query }) =>
+        ask<unknown[]>(addonId, (c) => c.events.librarySearch(query)).pipe(
+          Effect.map((results) => results ?? [])
+        ),
+
+      checkForUpdates: ({ addonId, appID, storefront, currentVersion }) =>
+        ask<{ available: boolean; version?: string }>(addonId, (c) =>
+          c.events.checkForUpdates({ appID, storefront, currentVersion })
+        ).pipe(
+          Effect.map((reply) => ({
+            available: reply?.available === true,
+            version: reply?.version ?? currentVersion,
+          }))
+        ),
+
+      icon: ({ addonId }) =>
+        Effect.suspend(() => {
+          const path = server.getClient(addonId)?.filePath;
+          return path
+            ? Effect.promise(() => readIcon(path).catch(() => null))
+            : Effect.succeed(null);
+        }),
+
+      config: ({ addonId }) =>
+        database.addonConfig
+          .get(addonId)
+          .pipe(Effect.mapError((cause) => addonError(cause.message))),
+
+      configure: ({ addonId, values }) =>
+        Effect.gen(function* () {
+          const reply = yield* ask<{
+            success?: boolean;
+            errors?: Record<string, string>;
+          }>(addonId, (c) =>
+            c.events.configUpdate(values as unknown as ConfigurationFile)
+          );
+          if (reply?.success === false)
+            return { ok: false, errors: reply.errors ?? {} };
+          yield* database.addonConfig
+            .set(addonId, { ...values })
+            .pipe(Effect.mapError((cause) => addonError(cause.message)));
+          server.rememberConfig(
+            addonId,
+            values as unknown as ConfigurationFile
+          );
+          return { ok: true, errors: {} };
+        }),
+
+      tasks: () =>
+        Effect.sync(() =>
+          Object.values(server.getDeferredTasksManager().getTasks()).map(
+            (task) => ({
+              id: task.id,
+              addonOwner: task.addonOwner,
+              finished: task.finished,
+              progress: task.progress,
+              logs: [...task.logs],
+              failed: task.failed,
+              resolved: false,
+            })
+          )
+        ),
+
+      install: ({ links }) =>
+        Effect.gen(function* () {
+          let addons = yield* settingsLinks;
+          for (const raw of links.map((link) => link.trim()).filter(Boolean)) {
+            const link = yield* Effect.try({
+              try: () => parseAddonLink(raw),
+              catch: (cause) =>
+                addonError(`Invalid addon link ${raw}: ${String(cause)}`),
+            });
+            const result = yield* Effect.either(installOne(link));
+            if (result._tag === 'Left') {
+              logger.sync.error(
+                `[addons] Installing ${link.addonName} failed`,
+                result.left
+              );
+              yield* toast(
+                'error',
+                `An error occurred when installing ${link.addonName}`
+              );
+              continue;
+            }
+            yield* toast(
+              result.right ? 'success' : 'info',
+              result.right
+                ? `Addon ${link.addonName} installed successfully.`
+                : `Addon ${link.addonName} already installed and setup.`
+            );
+            addons = replaceAddonLink(addons, link.normalized);
+          }
+          yield* saveLinks(addons);
+          yield* restart;
+          return addons;
+        }),
+
+      update: () => update,
+
+      clean: ({ links }) =>
+        Effect.gen(function* () {
+          yield* Effect.forEach(
+            links,
+            (raw) =>
+              Effect.tryPromise({
+                try: () =>
+                  rm(pathOf(parseAddonLink(raw)), {
+                    recursive: true,
+                    force: true,
+                    maxRetries: 5,
+                  }),
+                catch: (cause) =>
+                  addonError(`Failed to clean addon ${raw}: ${String(cause)}`),
+              }),
+            { discard: true }
+          );
+          yield* restart;
+          yield* toast('info', 'Successfully cleaned addons.');
+        }),
+
+      remove: ({ addonId }) =>
+        Effect.gen(function* () {
+          const path = server.getClient(addonId)?.filePath;
+          const links = yield* settingsLinks;
+          const link = links.find((raw) => {
+            const parsed = parseAddonLink(raw);
+            return (
+              parsed.kind !== 'local' &&
+              path !== undefined &&
+              resolve(pathOf(parsed)) === resolve(path)
+            );
+          });
+          if (!path || !link)
+            return yield* addonError(
+              'Only addons installed by OpenGameInstaller can be removed',
+              addonId
+            );
+          const config = yield* database.addonConfig
+            .get(addonId)
+            .pipe(Effect.orElseSucceed(() => null));
+          yield* saveLinks(links.filter((entry) => entry !== link));
+          yield* database.addonConfig.delete(addonId).pipe(Effect.ignore);
+          yield* restart;
+          const removed = yield* Effect.either(
+            Effect.tryPromise(() => rm(path, { recursive: true, force: true }))
+          );
+          if (removed._tag === 'Right') return;
+          // The folder is still there, so keep it linked and configured.
+          yield* saveLinks(links);
+          if (config)
+            yield* database.addonConfig
+              .set(addonId, config)
+              .pipe(Effect.ignore);
+          yield* restart;
+          return yield* addonError('Failed to remove addon', addonId);
+        }),
+
+      restart: () =>
+        restart.pipe(
+          Effect.zipRight(
+            toast('success', 'Addon server restarted successfully.')
+          )
+        ),
+    };
+  })
+);

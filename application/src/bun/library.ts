@@ -1,4 +1,10 @@
-import { Events, GameRunner, LaunchLive, Library } from '@ogi-sdk/core';
+import {
+  Events,
+  GameRunner,
+  LaunchLive,
+  type LaunchOptions,
+  Library,
+} from '@ogi-sdk/core';
 import { LibraryError } from '@ogi-sdk/errors';
 import { Effect, Layer } from 'effect';
 import { launchGame } from '../lib/umu';
@@ -10,9 +16,14 @@ const nativeRunner = (dataDir: string) =>
     Effect.gen(function* () {
       const context = yield* Effect.context<Library | Events>();
       return {
-        start: (appID: number) =>
+        start: (appID: number, options?: LaunchOptions) =>
           Effect.flatMap(Library, (library) => library.require(appID)).pipe(
-            Effect.flatMap((game) => launchGame(game, dataDir)),
+            Effect.flatMap((game) =>
+              launchGame(game, dataDir, {
+                wrapper: options?.wrapper,
+                env: options?.env && { ...options.env },
+              })
+            ),
             Effect.mapError(
               (error) =>
                 new LibraryError({

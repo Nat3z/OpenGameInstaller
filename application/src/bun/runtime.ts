@@ -85,6 +85,6 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
   return Layer.mergeAll(
     PipelineLive,
     nativeLaunch(directory),
-    protocolServices
+    protocolServices(directory)
   ).pipe(Layer.provideMerge(adapters));
 };

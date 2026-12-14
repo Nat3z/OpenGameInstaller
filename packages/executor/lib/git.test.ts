@@ -60,6 +60,28 @@ describe('Git refs', () => {
     expect((await Effect.runPromise(git.fetch())).alreadyUpToDate).toBe(false);
   });
 
+  test('a checkout ahead of its upstream is up to date', async () => {
+    const { clonePath } = await createRepository();
+    runGit(clonePath, ['config', 'user.name', 'OpenGameInstaller Tests']);
+    runGit(clonePath, ['config', 'user.email', 'tests@opengameinstaller.dev']);
+    await Bun.write(join(clonePath, 'addon.json'), '{"local":true}');
+    runGit(clonePath, ['commit', '-am', 'local change']);
+    const { status } = await Effect.runPromise(
+      new Git({ path: clonePath }).fetch()
+    );
+    expect(status).toBe('up-to-date');
+  });
+
+  test('a detached checkout reports no upstream', async () => {
+    const { clonePath } = await createRepository();
+    runGit(clonePath, ['switch', '--detach', 'HEAD']);
+    const fetched = await Effect.runPromise(
+      new Git({ path: clonePath }).fetch()
+    );
+    expect(fetched.status).toBe('no-upstream');
+    expect(fetched.alreadyUpToDate).toBe(false);
+  });
+
   test('ignores Steam loader injection when parsing Git output', async () => {
     const { clonePath } = await createRepository();
     const expectedHash = runGit(clonePath, ['rev-parse', 'HEAD']);

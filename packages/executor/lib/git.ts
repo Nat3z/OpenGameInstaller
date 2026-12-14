@@ -76,6 +76,9 @@ const runGitProcess = (
     });
   });
 
+/** Where a fetched checkout stands against its upstream. */
+export type FetchStatus = 'up-to-date' | 'behind' | 'no-upstream';
+
 /** Effect-based git operations for an addon checkout. */
 export class Git {
   constructor(private readonly addon: { readonly path: string }) {}
@@ -105,21 +108,32 @@ export class Git {
   }
 
   /**
-   * Fetches, then compares HEAD with its upstream (`git fetch` never says
-   * "Already up to date"; only a merge does). A checkout with no upstream
-   * (detached, or a local branch) has nothing to pull, so it is up to date.
+   * Fetches, then reports whether HEAD's upstream has commits HEAD lacks
+   * (`git fetch` never says "Already up to date"; only a merge does). A
+   * checkout ahead of its upstream has nothing to pull, so it is up to date.
+   * One with no upstream (detached, or a local branch) is `no-upstream`.
    */
-  public fetch(
-    extraArgs: string[] = []
-  ): Effect.Effect<{ readonly alreadyUpToDate: boolean }, AddonError> {
+  public fetch(extraArgs: string[] = []): Effect.Effect<
+    {
+      readonly status: FetchStatus;
+      /** `status === 'up-to-date'`. */
+      readonly alreadyUpToDate: boolean;
+    },
+    AddonError
+  > {
     return Effect.gen(this, function* () {
       yield* this.execGit(['fetch', ...extraArgs], 'fetch');
-      const upstream = yield* this.execGit(
-        ['rev-parse', '--verify', '--quiet', '@{upstream}'],
-        'resolve upstream'
+      const behind = yield* this.execGit(
+        ['rev-list', '--count', 'HEAD..@{upstream}'],
+        'count upstream commits'
       ).pipe(Effect.orElseSucceed(() => undefined));
-      if (!upstream) return { alreadyUpToDate: true };
-      return { alreadyUpToDate: upstream === (yield* this.getCurrentHash()) };
+      const status: FetchStatus =
+        behind === undefined
+          ? 'no-upstream'
+          : Number(behind) > 0
+            ? 'behind'
+            : 'up-to-date';
+      return { status, alreadyUpToDate: status === 'up-to-date' };
     });
   }
 

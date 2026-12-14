@@ -158,7 +158,22 @@ export class EffectOGIClient implements EffectClient {
   ): Effect.Effect<EffectOGIClient, ProtocolError> {
     return Effect.async<EffectOGIClient, ProtocolError>((resume) => {
       const WebSocketImpl = options.webSocket ?? globalThis.WebSocket;
-      const socket = new WebSocketImpl(options.url);
+      // A malformed URL throws here; failing (not dying) lets a live client
+      // retry with fresh credentials.
+      let socket: WebSocket;
+      try {
+        socket = new WebSocketImpl(options.url);
+      } catch (cause) {
+        resume(
+          Effect.fail(
+            new ProtocolError({
+              tag: ProtocolErrorTags.Disconnected,
+              message: `Could not open ${options.url}: ${cause instanceof Error ? cause.message : String(cause)}`,
+            })
+          )
+        );
+        return;
+      }
       let client: EffectOGIClient | undefined;
 
       socket.addEventListener('open', () => {

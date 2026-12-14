@@ -166,7 +166,19 @@ function wrap<G extends Group>(
                   ProtocolError
                 >
               ).pipe(
-                Stream.runForEach((event) => Effect.sync(() => onEvent(event))),
+                Stream.runForEach((event) =>
+                  Effect.sync(() => {
+                    try {
+                      onEvent(event);
+                    } catch (cause) {
+                      // A throwing view must not end the watch for later events.
+                      logger.sync.warn(
+                        `[ogi-client] ${group.name}.${name} listener failed`,
+                        cause
+                      );
+                    }
+                  })
+                ),
                 Effect.catchAll((error) =>
                   onError
                     ? Effect.sync(() => onError(error))

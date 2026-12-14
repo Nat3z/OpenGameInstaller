@@ -200,6 +200,17 @@ test('downloads subscribe sends the initial empty list, additions and removals',
   expect(lists.values).toEqual([[], ['1'], []]);
 });
 
+test('a throwing listener does not stop later events', async () => {
+  const lists = collect<ReadonlyArray<string>>();
+  const stop = live().downloads.subscribe((downloads) => {
+    lists.push(downloads.map((d) => d.id));
+    if (lists.values.length === 1) throw new Error('view broke');
+  });
+  await lists.nth(3);
+  stop();
+  expect(lists.values).toEqual([[], ['1'], []]);
+});
+
 test('a call cut off by a drop fails and is never re-sent', async () => {
   const ogi = live();
   await ogi.library.list();

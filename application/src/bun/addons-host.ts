@@ -417,13 +417,13 @@ export const addonHost = Layer.scoped(
     );
 
     /**
-     * No game runs or runs hooks, no addon task runs and no download still
+     * No game is launching, runs or runs hooks, no addon task runs and no download still
      * needs an addon: updating stops every addon, which would cut those off.
      */
     const unused = Effect.gen(function* () {
       if (Option.isNone(yield* Effect.timeoutOption(launcher.idle, 0)))
         return false;
-      if ((yield* library.running).length > 0) return false;
+      if (yield* library.busy) return false;
       const tasks = Object.values(server.getDeferredTasksManager().getTasks());
       if (tasks.some((task) => !task.finished)) return false;
       const { snapshot } = yield* Effect.scoped(downloads.watch);

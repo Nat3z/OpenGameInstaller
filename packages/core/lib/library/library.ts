@@ -82,6 +82,11 @@ export type LibraryShape = {
   readonly isRunning: (appID: number) => Effect.Effect<boolean>;
   /** Every game with a session running right now. */
   readonly running: Effect.Effect<number[]>;
+  /**
+   * Whether any game is owned (a launch still in its pre hooks, a session,
+   * its post hooks) or running right now.
+   */
+  readonly busy: Effect.Effect<boolean>;
   /** Live changes only, from now on. Needs no database read. */
   readonly changes: Effect.Effect<
     Stream.Stream<LibraryChange>,
@@ -215,6 +220,7 @@ export const LibraryLive: Layer.Layer<Library, never, LibraryStore> =
           }),
         isRunning: (appID) => Effect.sync(() => running.has(appID)),
         running: Effect.sync(() => [...running]),
+        busy: Effect.sync(() => owner.size > 0 || running.size > 0),
         changes: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromQueue)),
         watch: Effect.gen(function* () {
           const subscription = yield* PubSub.subscribe(changes);

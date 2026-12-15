@@ -287,6 +287,13 @@ export class Git {
     );
   }
 
+  /** Moves HEAD to `ref`, keeping local edits (refuses if they'd be lost). */
+  public resetKeep(ref: string): Effect.Effect<void, AddonError> {
+    return this.execGit(['reset', '--keep', ref], `reset --keep ${ref}`).pipe(
+      Effect.asVoid
+    );
+  }
+
   public resetHard(ref: string): Effect.Effect<void, AddonError> {
     return this.execGit(['reset', '--hard', ref], `reset --hard ${ref}`).pipe(
       Effect.asVoid

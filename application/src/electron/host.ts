@@ -7,7 +7,11 @@ import { Data, Duration, Effect, Fiber, Schedule } from 'effect';
 import { app } from 'electron';
 import { parseGameIdArg } from '@/electron/lib/single-instance-launch.js';
 import { __dirname as dataDirectory } from '@/electron/manager/manager.paths.js';
-import { type HostExitCode, isFatalHostExit } from '@/lib/host-exit.js';
+import {
+  HOST_EXIT,
+  type HostExitCode,
+  isFatalHostExit,
+} from '@/lib/host-exit.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
@@ -15,7 +19,8 @@ const logger = createLogger(LOGGER_PREFIXES.electron);
  * Supervises the Bun host, which owns addons, downloads and the library.
  * Electron is only its desktop shell: it starts the host on the same data
  * directory, restarts it when it crashes and stops it on quit. A host that
- * exits with a fatal code (see `host-exit.ts`) is not restarted.
+ * exits with a fatal code (see `host-exit.ts`) or cannot be spawned is not
+ * restarted; one that stopped cleanly on its own (code 0) quits the app.
  */
 
 /** The host ended in a way a restart would only repeat. */
@@ -27,6 +32,8 @@ let child: ChildProcess | undefined;
 let connection: Credentials | undefined;
 let supervisor: Fiber.RuntimeFiber<void, never> | undefined;
 let client: OGIClient | undefined;
+/** Set once `stopHost` runs: nothing restarts the host after that. */
+let stopping = false;
 
 /**
  * What Steam and desktop shortcuts run: the AppImage, else the packaged one
@@ -108,9 +115,16 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
     connection = undefined;
     if (child === proc) child = undefined;
   };
-  proc.once('error', (error) => {
+  proc.once('error', (error: NodeJS.ErrnoException) => {
     done();
-    resume(Effect.fail(error));
+    // A missing or non-executable host would only fail the same way again.
+    resume(
+      Effect.fail(
+        error.code === 'ENOENT' || error.code === 'EACCES'
+          ? new HostFatal({ code: HOST_EXIT.unlaunchable })
+          : error
+      )
+    );
   });
   proc.once('exit', (code) => {
     done();
@@ -137,12 +151,14 @@ const stopProcess = (proc: ChildProcess): void => {
  * folder); it is not retried.
  */
 export const startHost = (onFatal: (error: HostFatal) => void): void => {
-  if (supervisor) return;
+  if (supervisor || stopping) return;
   const loop = runOnce.pipe(
     Effect.flatMap((code) =>
       isFatalHostExit(code)
         ? Effect.fail(new HostFatal({ code }))
-        : Effect.fail(new Error(`Host exited with code ${code ?? 'signal'}`))
+        : code === 0
+          ? Effect.void
+          : Effect.fail(new Error(`Host exited with code ${code ?? 'signal'}`))
     ),
     Effect.tapError((error) =>
       error instanceof HostFatal
@@ -154,8 +170,14 @@ export const startHost = (onFatal: (error: HostFatal) => void): void => {
       schedule: Schedule.exponential('500 millis').pipe(
         Schedule.union(Schedule.spaced('10 seconds'))
       ),
-      while: (error) => !(error instanceof HostFatal),
+      while: (error) => !(error instanceof HostFatal) && !stopping,
     }),
+    // Stopped on its own (a signal, its profile replaced): so does the app.
+    Effect.zipRight(
+      Effect.sync(() => {
+        if (!stopping) app.quit();
+      })
+    ),
     Effect.catchAll((error) =>
       error instanceof HostFatal
         ? Effect.sync(() => onFatal(error))
@@ -192,6 +214,7 @@ export const hostClient = (): OGIClient => {
 
 /** Stops supervising and the host (stdin closed, then SIGKILL after 30s). */
 export const stopHost = async (): Promise<void> => {
+  stopping = true;
   const running = child;
   if (supervisor) await Effect.runPromise(Fiber.interrupt(supervisor));
   supervisor = undefined;

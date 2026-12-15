@@ -41,26 +41,28 @@ let marketplaceSourceUrl: string = $state('');
 let pollingInterval: ReturnType<typeof setInterval> | null = null;
 let view = writable<'my-addons' | 'community-addons'>('my-addons');
 
-onMount(() => {
-  // Initial fetch
+let querying: boolean = false;
+const refreshAddons = (): void => {
+  querying = true;
   runFrontendEffect(queryConnectedAddons())
     .then((data) => {
       addons = data;
     })
     .catch((error) =>
       logger.sync.error('Failed to query connected addons:', error)
-    );
-  // Start polling every 3 seconds
-  // Calls wait for a connection, so polling while the host is down queues them.
+    )
+    .finally(() => {
+      querying = false;
+    });
+};
+
+onMount(() => {
+  refreshAddons();
+  // Polled every 3 seconds. Calls wait for a connection, so polling while the
+  // host is down (or while a slow list is still out) would only queue them.
   pollingInterval = setInterval(() => {
-    if ($connection !== 'connected') return;
-    runFrontendEffect(queryConnectedAddons())
-      .then((data) => {
-        addons = data;
-      })
-      .catch((error) =>
-        logger.sync.error('Failed to query connected addons:', error)
-      );
+    if ($connection !== 'connected' || querying) return;
+    refreshAddons();
   }, 3000);
 });
 

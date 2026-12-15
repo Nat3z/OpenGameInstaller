@@ -33,7 +33,7 @@ test('a shell-launched host stops gracefully once its stdin closes', async () =>
   expect(existsSync(credentials)).toBe(false);
 }, 30_000);
 
-test('SIGTERM stops a shell-launched host; a second one exits as locked', async () => {
+test('a shell-launched host outlives SIGTERM and stops on stdin; a second one exits as locked', async () => {
   directory = mkdtempSync(join(tmpdir(), 'ogi-host-'));
   const spawn = () =>
     Bun.spawn(['bun', join(import.meta.dir, 'main.ts')], {
@@ -46,8 +46,12 @@ test('SIGTERM stops a shell-launched host; a second one exits as locked', async 
   const credentials = join(directory, 'client.json');
   for (let i = 0; i < 300 && !existsSync(credentials); i++) await Bun.sleep(50);
   expect(await spawn().exited).toBe(HOST_EXIT.profileLocked);
-  // stdin stays open: the signal alone must end it.
+  // Steam stopping a game signals the whole tree: the shell, which holds
+  // its quit for the game's hooks, stops the host through stdin instead.
   host.kill('SIGTERM');
+  await Bun.sleep(500);
+  expect(host.exitCode).toBeNull();
+  host.stdin.end();
   expect(await host.exited).toBe(0);
 }, 30_000);
 

@@ -650,7 +650,8 @@ async function shutdown(): Promise<void> {
     logger.sync.info('[quit] Waiting for the launch flow to finish');
     await waitForQuitRelease(QUIT_HOLD_TIMEOUT_MS);
   }
-  // The host finishes post-launch hooks and file deletions before it exits.
+  // The host waits for running games, their post-launch hooks and file
+  // deletions before it exits.
   await stopHost().catch((error) =>
     logger.sync.error('Error stopping the host:', error)
   );

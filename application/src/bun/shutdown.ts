@@ -2,8 +2,9 @@ import { Effect, type Option } from 'effect';
 
 /**
  * The desktop shell kills the host 30s after asking it to stop. What the
- * host waits on while stopping (post-launch hooks, then game deletions)
- * shares one budget, so the addons, stopped after, are never orphaned.
+ * host waits on while stopping (running games and their post-launch hooks,
+ * then game deletions) shares one budget, so the addons, stopped after, are
+ * never orphaned.
  */
 const BUDGET_MS = 25_000;
 let deadline: number | undefined;

@@ -153,29 +153,35 @@ const run = Effect.gen(function* () {
       console.error('Profile directory was removed or replaced; stopping.');
       stop();
     }, 2000);
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
     // Launched by the desktop shell: its stdin pipe closes when the shell
     // asks for a stop or dies, so an orphan never keeps the profile locked.
     // (Signals can't do this on Windows, where SIGTERM is TerminateProcess.)
+    // Signals are the shell's to handle: Steam stopping a game signals the
+    // whole tree, and the shell holds its quit for the game's hooks first.
     if (process.env.OGI_SHELL_PIPE === '1') {
+      process.on('SIGINT', () => {});
+      process.on('SIGTERM', () => {});
       process.stdin.once('end', stop);
       process.stdin.once('close', stop);
       process.stdin.resume();
+    } else {
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
     }
   });
-  // Post-launch hooks back up saves; they get what the shell's kill leaves
-  // (game deletions share it, see `shutdown.ts`).
+  // Running games end and their post-launch hooks back up saves before the
+  // addons stop; they get what the shell's kill leaves (game deletions share
+  // it, see `shutdown.ts`).
   yield* beginShutdown;
   const idle = yield* withinShutdown(Context.get(services, Launcher).idle);
   if (Option.isNone(idle))
     console.error(
-      'Post-launch hooks were still running after 25s; stopping anyway, so a save backup may be incomplete.'
+      'A game or its post-launch hooks were still running after 25s; stopping anyway, so a save backup may be incomplete.'
     );
 });
 
 const exit = await Effect.runPromiseExit(Effect.scoped(run));
-// A paused stdin read (OGI_SHELL_PIPE) would keep a signalled host alive.
+// A paused stdin read (OGI_SHELL_PIPE) would keep a stopped host alive.
 process.stdin.destroy();
 if (Exit.isFailure(exit)) {
   const failure = Cause.failureOption(exit.cause).pipe(

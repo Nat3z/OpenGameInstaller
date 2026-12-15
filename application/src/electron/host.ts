@@ -136,8 +136,9 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
 const stopProcess = (proc: ChildProcess): void => {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
   // Closing stdin asks for a graceful stop on every platform (SIGTERM is
-  // TerminateProcess on Windows). The host finishes post-launch hooks (save
-  // backups) first, so it gets as long as a held launch flow before a kill.
+  // TerminateProcess on Windows). The host lets running games end and
+  // finishes their post-launch hooks (save backups) first, so it gets as
+  // long as a held launch flow before a kill.
   proc.stdin?.end();
   setTimeout(() => {
     if (proc.exitCode === null && proc.signalCode === null)

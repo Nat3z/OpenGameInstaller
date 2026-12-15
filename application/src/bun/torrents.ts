@@ -51,7 +51,10 @@ type Client = {
    * with the installed game, so the pipeline decides what it owns.
    */
   readonly remove: () => Promise<void>;
-  /** Stops it writing, for a host shutdown; a restart resumes it. */
+  /**
+   * Stops it writing, for a host shutdown. Resuming the download starts the
+   * same torrent again (qBittorrent: the stopped one it still lists).
+   */
   readonly halt: () => Promise<void>;
 };
 
@@ -126,7 +129,9 @@ async function qbittorrent(
   const claim = existing ? claimOf(existing, folder) : 'ours';
   if (claim === 'foreign')
     throw new Error('This torrent is already in qBittorrent');
-  if (!existing) {
+  // Ours or adopted: a shutdown (`halt`) may have left it stopped.
+  if (existing) await client.startTorrent(hash);
+  else {
     const options = { savepath: folder, tags: TAG };
     await (typeof source === 'string'
       ? client.addMagnet(source, options)

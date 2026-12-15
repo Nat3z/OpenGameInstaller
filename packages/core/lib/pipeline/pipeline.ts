@@ -458,26 +458,24 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
         id: string,
         start: Effect.Effect<StartedDownload, DownloadError>
       ) =>
-        Effect.gen(function* () {
-          // Starting and aliasing can't be interrupted apart: a cancel during
-          // the handshake would otherwise leave an engine nobody can find.
-          // It lands right after, and the engine is stopped with the fiber.
-          const started = yield* Effect.uninterruptible(
-            Effect.gen(function* () {
-              const engine = yield* start;
-              // From here the engine's progress shows on this card.
-              yield* downloads.alias(engine.id, id);
-              return engine;
-            })
-          );
-          return yield* started.done.pipe(
-            Effect.onInterrupt(() =>
-              Effect.suspend(() =>
-                closing ? Effect.void : engines.cancel(started.id)
+        // Starting, aliasing and arming the cancel can't be interrupted
+        // apart: a cancel during the handshake would otherwise leave an
+        // engine nobody can find. It lands once the wait begins, which
+        // stops the engine.
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const started = yield* start;
+            // From here the engine's progress shows on this card.
+            yield* downloads.alias(started.id, id);
+            return yield* restore(started.done).pipe(
+              Effect.onInterrupt(() =>
+                Effect.suspend(() =>
+                  closing ? Effect.void : engines.cancel(started.id)
+                )
               )
-            )
-          );
-        });
+            );
+          })
+        );
 
       /** Cards of `enqueueFiles` downloads still running. */
       const rawFiles = new Set<string>();

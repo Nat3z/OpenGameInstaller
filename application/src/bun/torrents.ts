@@ -44,6 +44,8 @@ type Snapshot = {
 type Client = {
   /** Undefined until the client lists the torrent. */
   readonly poll: () => Promise<Snapshot | undefined>;
+  /** Each file's path inside the save folder. */
+  readonly files: () => Promise<readonly string[]>;
   readonly pause: () => Promise<void>;
   readonly resume: () => Promise<void>;
   /**
@@ -59,6 +61,14 @@ type Client = {
 };
 
 const finite = (value: number): number => (Number.isFinite(value) ? value : 0);
+/** The names at the top of the save folder that `files` live under. */
+const topEntries = (files: readonly string[]): string[] => [
+  ...new Set(
+    files
+      .map((file) => file.split(/[/\\]/)[0]!)
+      .filter((name) => name && name !== '.' && name !== '..')
+  ),
+];
 /** Windows paths ignore case; qBittorrent may report either separator. */
 const samePath = (a: string, b: string): boolean => {
   const normal = (path: string) => {
@@ -159,6 +169,8 @@ async function qbittorrent(
               : undefined,
       };
     },
+    files: async () =>
+      (await client.torrentFiles(hash)).map((file) => file.name),
     pause: async () => {
       await client.stopTorrent(hash);
     },
@@ -227,6 +239,7 @@ async function webtorrent(
       ratio: finite(torrent.ratio),
       error,
     }),
+    files: async () => torrent.files.map((file) => file.path),
     pause: async () => {
       paused = true;
       for (const file of torrent.files) file.deselect();
@@ -306,7 +319,11 @@ class TorrentJob {
           });
           if (!this.seeding) {
             this.seeding = true;
-            this.downloaded.resolve({ _tag: 'Completed' });
+            // Unknown (the client could not list them): an update goes in place.
+            const entries = await this.client
+              .files()
+              .then(topEntries, () => undefined);
+            this.downloaded.resolve({ _tag: 'Completed', entries });
           }
         } else {
           // The client's own state wins: a torrent stopped or started there

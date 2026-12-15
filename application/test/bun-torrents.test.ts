@@ -69,6 +69,10 @@ const serveQbit = () =>
               ratio: 0,
             }))
           );
+        case '/torrents/files':
+          return Response.json([
+            { name: 'Game.v1.0-GROUP/game.bin', size: 100, progress: 1 },
+          ]);
         case '/torrents/add':
           torrents.push({
             hash,
@@ -165,7 +169,11 @@ test('qBittorrent download is tagged, controlled and completes', async () => {
 
   const torrent = torrents[0];
   if (torrent) torrent.progress = 1;
-  expect(await runtime.runPromise(done)).toEqual({ _tag: 'Completed' });
+  // Its own folder, so an update's staging leaves it where it is.
+  expect(await runtime.runPromise(done)).toEqual({
+    _tag: 'Completed',
+    entries: ['Game.v1.0-GROUP'],
+  });
   // Finished torrents keep seeding in the user's client, still under control.
   expect(torrents).toHaveLength(1);
   expect((await runtime.runPromise(downloads.get(id)))?.status).toBe('seeding');
@@ -310,7 +318,10 @@ test('WebTorrent downloads from a local peer and cancel cleans up', async () => 
     const first = await runtime.runPromise(
       engines.torrent('magnet', link, join(root, 'game'))
     );
-    expect(await runtime.runPromise(first.done)).toEqual({ _tag: 'Completed' });
+    expect(await runtime.runPromise(first.done)).toEqual({
+      _tag: 'Completed',
+      entries: ['game.bin'],
+    });
     expect(
       (await Bun.file(join(root, 'game', 'game.bin')).arrayBuffer()).byteLength
     ).toBe(256 * 1024);

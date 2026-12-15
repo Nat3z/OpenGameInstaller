@@ -75,6 +75,8 @@ const harness = (options: Options = {}) => {
   const library = new Map<number, LibraryInfo>();
   const sleep: boolean[] = [];
   const stagedAtMove: string[][] = [];
+  /** What each staging was told to keep. */
+  const kept: string[][] = [];
   const release = Effect.runSync(Deferred.make<EngineOutcome>());
   let setupFails = options.setupFails;
   let redistFails = options.redistFails;
@@ -138,9 +140,10 @@ const harness = (options: Options = {}) => {
         }),
     }),
     Layer.succeed(SetupFiles, {
-      stageOldFiles: (folder) =>
+      stageOldFiles: (folder, keep) =>
         Effect.sync(() => {
           calls.push(`stage:${folder}`);
+          kept.push([...keep]);
           // What a crash right now would leave on disk.
           stagedAtMove.push(
             [...saved.values()].map((record) => record.staged ?? '')
@@ -289,6 +292,7 @@ const harness = (options: Options = {}) => {
     until,
     pipeline,
     stagedAtMove,
+    kept,
   };
 };
 
@@ -441,6 +445,44 @@ describe('pipeline', () => {
     // The backup goes only once the update is applied.
     expect(h.calls.slice(-2)).toEqual(['update', 'discard:/dl/Game']);
     await h.runtime.dispose();
+  });
+
+  test('a local torrent update keeps its own folder out of old_files', async () => {
+    const installed: LibraryInfo = {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    };
+    // The torrent names its folder, not the game.
+    const h = harness({
+      engine: { _tag: 'Completed', entries: ['Game.v1.0-GROUP'] },
+    });
+    h.library.set(7, installed);
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet, update: { version: '1.0' } })
+    );
+    await h.until(id, (d) => d.status === 'seeding');
+    expect(h.kept[0]).toContain('Game.v1.0-GROUP');
+    // Set up from inside the torrent's folder, never from `old_files`.
+    expect(h.calls).toContain('setup:/dl/Game/Game.v1.0-GROUP/Game/');
+    expect(h.calls.slice(-2)).toEqual(['update', 'discard:/dl/Game']);
+    await h.runtime.dispose();
+
+    // Not knowing what it wrote, it updates in place.
+    const blind = harness();
+    blind.library.set(7, installed);
+    const again = await blind.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet, update: { version: '1.0' } })
+    );
+    await blind.until(again, (d) => d.status === 'seeding');
+    expect(blind.calls.some((call) => call.startsWith('stage:'))).toBe(false);
+    await blind.runtime.dispose();
   });
 
   test('a mismatched update keeps its backup; dismissing restores it', async () => {

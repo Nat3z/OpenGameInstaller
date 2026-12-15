@@ -43,10 +43,11 @@ export type FileJob = {
 /**
  * How an engine's download ended. Progress arrives through `Downloads`. A
  * `retryable` failure (a dropped connection, an overloaded server) parks to
- * resume later; any other (a 404, a dead link) can never succeed.
+ * resume later; any other (a 404, a dead link) can never succeed. A local
+ * torrent names the `entries` it wrote at the top of its folder.
  */
 export type EngineOutcome =
-  | { readonly _tag: 'Completed' }
+  | { readonly _tag: 'Completed'; readonly entries?: readonly string[] }
   | {
       readonly _tag: 'Failed';
       readonly error: string;
@@ -279,6 +280,11 @@ export type DownloadRecord = {
   readonly staged?: string;
   /** The folder a non-RAR archive was extracted into; removed on cancel. */
   readonly extracted?: string;
+  /**
+   * What a finished local torrent wrote at the top of its folder: an
+   * update's staging keeps it, and setup starts from it.
+   */
+  readonly contents?: readonly string[];
   readonly error?: string;
   readonly retryCount: number;
   readonly updatedAt: number;

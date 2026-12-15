@@ -547,8 +547,12 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                 return { ...record, step: `extract-${kind}` as const };
           }
           // Torrents land in a wrapper folder; hand the addon the real root.
+          // An update's folder also holds `old_files`, so the descent starts
+          // from what the torrent wrote.
+          const folder = folderOf(record.path);
+          const [only, ...more] = record.contents ?? [];
           const path = isLocalTorrent(record)
-            ? `${yield* files.contentRoot(folderOf(record.path)).pipe(Effect.orElseSucceed(() => folderOf(record.path)))}/`
+            ? `${yield* files.contentRoot(only && !more.length ? `${folder}/${only}` : folder).pipe(Effect.orElseSucceed(() => folder))}/`
             : record.path;
           return { ...record, path, step: 'setup' as const };
         });
@@ -630,16 +634,23 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       };
 
       /**
+       * Where an update's old files go, or undefined when it keeps them. A
+       * local torrent writes into the installed game's folder under a name
+       * of its own, so one whose `contents` are unknown updates in place:
+       * staging could move the new download aside.
+       */
+      const stagingFolder = (record: DownloadRecord) =>
+        !record.update ||
+        record.request.clearOldFilesBeforeUpdate === false ||
+        (isLocalTorrent(record) && !record.contents)
+          ? undefined
+          : folderOf(record.path);
+
+      /**
        * Moves an update's existing files aside (unless the addon asked for an
        * in-place update). A dirty stage is reverted immediately: retrying on a
        * half-moved folder would be worse than no backup.
        */
-      /** Where an update's old files go, or undefined when it keeps them. */
-      const stagingFolder = (record: DownloadRecord) =>
-        !record.update || record.request.clearOldFilesBeforeUpdate === false
-          ? undefined
-          : folderOf(record.path);
-
       const stageOldFiles = (record: DownloadRecord) =>
         Effect.gen(function* () {
           const folder = stagingFolder(record);
@@ -649,7 +660,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             ...record.files.map((file) => nameOf(file.path)),
             nameOf(record.path),
             ...(isLocalTorrent(record)
-              ? [`${nameOf(record.path)}.torrent`]
+              ? [`${nameOf(record.path)}.torrent`, ...(record.contents ?? [])]
               : []),
           ];
           const result = yield* files
@@ -818,7 +829,13 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             }
             if (outcome._tag === 'Failed')
               return yield* failure(record.id, outcome.error);
-            record = yield* save(yield* afterDownload(record));
+            record = yield* save(
+              yield* afterDownload(
+                outcome.entries?.length
+                  ? { ...record, contents: outcome.entries }
+                  : record
+              )
+            );
           }
           const archive = archiveOf(record.step);
           if (archive) {

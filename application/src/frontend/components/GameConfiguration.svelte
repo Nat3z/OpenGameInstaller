@@ -12,6 +12,7 @@ import {
   isNumberOption,
   isStringOption,
 } from 'ogi-addon/config';
+import { untrack } from 'svelte';
 import WineDllOverridesModal from '@/frontend/components/built/WineDllOverridesModal.svelte';
 import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
 import CheckboxModal from '@/frontend/components/modal/CheckboxModal.svelte';
@@ -120,26 +121,29 @@ let screenRendering: ConfigurationFile = new ConfigurationBuilder()
 
 let formData: { [key: string]: any } = $state({});
 
-// Initialize form data with default values
-$effect(() => {
-  Object.keys(screenRendering).forEach((key) => {
-    const option = screenRendering[key];
-    if (isBooleanOption(option)) {
-      formData[key] = option.defaultValue ?? false;
-    } else if (isNumberOption(option)) {
-      formData[key] = option.defaultValue ?? option.min;
-    } else if (isStringOption(option)) {
-      if ((option.allowedValues?.length ?? 0) > 0) {
-        formData[key] = option.defaultValue ?? option.allowedValues![0];
-      } else {
-        formData[key] = option.defaultValue ?? '';
+// Initialized once: LibraryView replaces `gameInfo` after each save (Add to
+// Steam, say), which must not wipe unsaved edits.
+$effect(() =>
+  untrack(() => {
+    Object.keys(screenRendering).forEach((key) => {
+      const option = screenRendering[key];
+      if (isBooleanOption(option)) {
+        formData[key] = option.defaultValue ?? false;
+      } else if (isNumberOption(option)) {
+        formData[key] = option.defaultValue ?? option.min;
+      } else if (isStringOption(option)) {
+        if ((option.allowedValues?.length ?? 0) > 0) {
+          formData[key] = option.defaultValue ?? option.allowedValues![0];
+        } else {
+          formData[key] = option.defaultValue ?? '';
+        }
       }
-    }
-  });
+    });
 
-  formData.dllOverrides = [...(gameInfo.umu?.dllOverrides ?? [])];
-  formData.protonVersion = gameInfo.umu?.protonVersion ?? UMU_PROTON_DEFAULT;
-});
+    formData.dllOverrides = [...(gameInfo.umu?.dllOverrides ?? [])];
+    formData.protonVersion = gameInfo.umu?.protonVersion ?? UMU_PROTON_DEFAULT;
+  })
+);
 
 function handleInputChange(id: string, value: string | number | boolean) {
   formData[id] = value;

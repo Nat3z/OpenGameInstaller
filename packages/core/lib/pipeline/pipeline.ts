@@ -453,10 +453,15 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             : engines.direct(record.files, record.part)
         );
 
-      /** Starts an engine for card `id` and waits for it to end. */
+      /**
+       * Starts an engine for card `id` and waits for it to end. A shutdown
+       * leaves a `resumable` engine to its own finalizer (it keeps its part
+       * files for the next start); any other interrupt cancels it.
+       */
       const transferOn = (
         id: string,
-        start: Effect.Effect<StartedDownload, DownloadError>
+        start: Effect.Effect<StartedDownload, DownloadError>,
+        resumable = true
       ) =>
         // Starting, aliasing and arming the cancel can't be interrupted
         // apart: a cancel during the handshake would otherwise leave an
@@ -470,7 +475,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             return yield* restore(started.done).pipe(
               Effect.onInterrupt(() =>
                 Effect.suspend(() =>
-                  closing ? Effect.void : engines.cancel(started.id)
+                  closing && resumable
+                    ? Effect.void
+                    : engines.cancel(started.id)
                 )
               )
             );
@@ -1053,9 +1060,11 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               queuePosition,
               isAddonDownload: true,
             });
+            // Nothing resumes a raw download, so a shutdown cancels it too
+            // (its part files go).
             const run = inLane(
               id,
-              transferOn(id, engines.direct(input.files))
+              transferOn(id, engines.direct(input.files), false)
             ).pipe(
               Effect.catchAll((error) =>
                 Effect.succeed<EngineOutcome>({

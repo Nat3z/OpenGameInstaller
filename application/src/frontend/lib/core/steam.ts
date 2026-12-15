@@ -1,3 +1,4 @@
+import { formatError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
 import { ogi } from '@/frontend/lib/core/ogi';
@@ -43,7 +44,7 @@ export function addToSteam({
         logger.sync.error(error);
         createNotification({
           id: Math.random().toString(36).substring(7),
-          message: 'Failed to add game to Steam',
+          message: formatError(error) || 'Failed to add game to Steam',
           type: 'error',
         });
       })

@@ -311,7 +311,8 @@ test('only a trusted file may land outside the download roots', async () => {
           Effect.scoped
         )
       );
-    expect((await run())._tag).toBe('Failed');
+    // It would fail the same way on every resume, so it never parks.
+    expect(await run()).toMatchObject({ _tag: 'Failed', retryable: false });
     expect(await run(true)).toEqual({ _tag: 'Completed' });
     expect(readFileSync(path).equals(body)).toBe(true);
     expect(readdirSync(elsewhere)).toEqual(['patch.bin']);

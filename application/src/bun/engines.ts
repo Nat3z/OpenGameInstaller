@@ -24,8 +24,17 @@ import { type DownloadRoots, safePath } from './paths';
 
 /** Network trouble worth another attempt, as opposed to a bad response. */
 class Transient extends Error {}
-/** A link that can never work (a 404, a dead host scheme): no resume helps. */
-class Dead extends Error {}
+
+/**
+ * Whether a failed transfer may work if resumed later: network trouble, an
+ * abort, or the disk (full, a file locked). Anything else (a 404, a path
+ * outside the roots, a bad response) fails the same way every time.
+ */
+const retryable = (cause: unknown): boolean =>
+  cause instanceof Transient ||
+  (cause instanceof Error &&
+    (cause.name === 'AbortError' ||
+      typeof (cause as NodeJS.ErrnoException).code === 'string'));
 
 const RETRIES = 5;
 /** Statuses a server sends when it is briefly overloaded or restarting. */
@@ -196,7 +205,7 @@ class Transfer {
         : {
             _tag: 'Failed',
             error: formatError(cause),
-            retryable: !(cause instanceof Dead),
+            retryable: retryable(cause),
           };
     } finally {
       for (const { target, part, backup } of swapped.reverse()) {
@@ -236,7 +245,7 @@ class Transfer {
   ): Promise<number> {
     const url = new URL(file.link);
     if (url.protocol !== 'http:' && url.protocol !== 'https:')
-      throw new Dead('Only HTTP and HTTPS downloads are supported');
+      throw new Error('Only HTTP and HTTPS downloads are supported');
     const headers = new Headers(file.headers);
     headers.delete('OGI-Parallel-Limit');
     headers.set('Accept-Encoding', 'identity');
@@ -369,14 +378,14 @@ class Transfer {
           throw new Transient(`Download failed with HTTP ${response.status}`);
         } else {
           await response.body?.cancel();
-          throw new Dead(`Download failed with HTTP ${response.status}`);
+          throw new Error(`Download failed with HTTP ${response.status}`);
         }
         // Saved before any byte lands, so a crash never leaves an
         // unidentified part that looks resumable.
         const sent = validatorOf(response) ?? (received ? validator : null);
         if (sent !== validator || !received) {
           validator = sent;
-          await identify(validator ?? '');
+          await identify(size);
         }
         if (!response.body) throw new Error('Missing download body');
         firstSize ||= size;

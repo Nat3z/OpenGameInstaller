@@ -309,6 +309,28 @@ describe('native extraction', () => {
     ]);
   });
 
+  test("keeps a patch's links to files only the installed game has", async () => {
+    const folder = join(root, 'Game');
+    const inner = join(folder, 'src', 'Inner');
+    mkdirSync(join(inner, 'bin'));
+    symlinkSync('../lib/libfoo.so', join(inner, 'bin', 'libfoo.so'));
+    // Through the user's own link out of the game: still an escape.
+    symlinkSync('../mods/keep', join(inner, 'bin', 'mod'));
+    Bun.spawnSync(['tar', '-cf', join(folder, 'patch.tar'), 'Inner'], {
+      cwd: join(folder, 'src'),
+    });
+    const installed = join(folder, 'game', 'Inner');
+    mkdirSync(join(installed, 'lib'), { recursive: true });
+    writeFileSync(join(installed, 'lib', 'libfoo.so'), '');
+    symlinkSync(outside, join(installed, 'mods'));
+    await run(
+      Effect.flatMap(files, (f) =>
+        f.extract('dl', join(folder, 'patch.tar'), join(folder, 'game'))
+      )
+    );
+    expect(readdirSync(join(installed, 'bin'))).toEqual(['libfoo.so']);
+  });
+
   test('merges into a folder already there, leaving its own links alone', async () => {
     const folder = join(root, 'Game');
     const inner = join(folder, 'src', 'Inner');

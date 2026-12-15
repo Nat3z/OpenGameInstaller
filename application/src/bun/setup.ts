@@ -5,6 +5,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readlink,
   realpath,
   rename,
   rm,
@@ -183,30 +184,92 @@ const exists = (path: string): Promise<boolean> =>
     (error: unknown) => (isMissing(error) ? false : Promise.reject(error))
   );
 
+/** How many links resolving one may pass through, like the OS's own limit. */
+const MAX_LINK_HOPS = 40;
+
 /**
- * Removes symlinks the archive pointed outside `root`, or at nothing:
- * everything after setup trusts that the game folder only refers to itself.
- * Each is resolved for real, so a chain through other links (`a -> .`,
- * `b -> a/a/../..`) can't sneak out. Links between its own folders
- * (`bin/lib.so -> ../lib/lib.so`) stay.
+ * Removes symlinks the archive (extracted into `staging`, to be merged into
+ * `output`) pointed outside the game, or at nothing: everything after setup
+ * trusts that the game folder only refers to itself. Each is judged where it
+ * will sit once merged, so a patch's `bin/lib.so -> ../lib/lib.so` whose
+ * target only the installed game has stays. Targets are followed through
+ * other links, the archive's or the game's, so a chain (`a -> .`,
+ * `b -> a/a/../..`) can't sneak out, and never past the game folder.
  */
-const dropEscapingLinks = async (root: string): Promise<string[]> => {
-  const base = await realpath(root);
+const dropEscapingLinks = async (
+  staging: string,
+  output: string
+): Promise<string[]> => {
+  const bases = [output, await realpath(output)];
+  /** What is at merged path `path`: the archive's entry, else the game's. */
+  const entryAt = async (path: string) => {
+    for (const at of [join(staging, relative(output, path)), path]) {
+      const found = await lstat(at).catch(() => null);
+      if (found) return { at, link: found.isSymbolicLink() };
+    }
+    return null;
+  };
+  /**
+   * Where `target` leads from folder `from`, or null outside the game (or
+   * past `hops`, shared by the whole resolution so no chain blows up).
+   */
+  const follow = async (
+    from: string,
+    target: string,
+    hops: { left: number }
+  ): Promise<string | null> => {
+    let current = from;
+    let parts = target.split(/[/\\]/);
+    if (isAbsolute(target)) {
+      const base = bases.find((folder) => {
+        const child = relative(folder, target);
+        return !child.startsWith('..') && !isAbsolute(child);
+      });
+      if (base === undefined) return null;
+      current = output;
+      parts = relative(base, target).split(sep);
+    }
+    for (const part of parts) {
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (current === output) return null;
+        current = dirname(current);
+        continue;
+      }
+      current = join(current, part);
+      const found = await entryAt(current);
+      if (!found) return null;
+      if (!found.link) continue;
+      if (--hops.left < 0) return null;
+      const next = await follow(
+        dirname(current),
+        await readlink(found.at),
+        hops
+      );
+      if (next === null) return null;
+      current = next;
+    }
+    return current;
+  };
   const dropped: string[] = [];
   const walk = async (folder: string): Promise<void> => {
     for (const entry of await readdir(folder, { withFileTypes: true })) {
       const path = join(folder, entry.name);
       if (entry.isDirectory()) await walk(path);
       if (!entry.isSymbolicLink()) continue;
-      const target = await realpath(path).catch(() => null);
-      const child = target === null ? '..' : relative(base, target);
-      if (child === '..' || child.startsWith(`..${sep}`) || isAbsolute(child)) {
+      const merged = join(output, relative(staging, path));
+      const target = await readlink(path).catch(() => null);
+      if (
+        target === null ||
+        (await follow(dirname(merged), target, { left: MAX_LINK_HOPS })) ===
+          null
+      ) {
         await rm(path, { force: true });
         dropped.push(path);
       }
     }
   };
-  await walk(root);
+  await walk(staging);
   return dropped;
 };
 
@@ -368,7 +431,7 @@ export const nativeSetup = (
             try {
               if (command) await extractNative(command, staging, signal);
               else await extraction(source, staging, onProgress, signal);
-              const dropped = await dropEscapingLinks(staging);
+              const dropped = await dropEscapingLinks(staging, output);
               // Re-check: the extraction must not have swapped in a link.
               await safePath(await roots(), output);
               await mergeInto(staging, output, signal);

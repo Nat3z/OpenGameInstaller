@@ -143,6 +143,11 @@ export const LibraryGroup = group('library', {
   get: call({ params: AppID, result: Schema.NullOr(LibraryEntry) }),
   /** Games with a session running now, so a reconnecting client can catch up. */
   running: call({ params: Schema.Void, result: Schema.Array(Schema.Number) }),
+  /**
+   * Games whose session is not over: launching, running or in post hooks.
+   * One that left it ended its session (`GameSessionEnded`).
+   */
+  sessions: call({ params: Schema.Void, result: Schema.Array(Schema.Number) }),
   /** Snapshot of `list`, then every change. */
   watch: stream({
     params: Schema.Void,

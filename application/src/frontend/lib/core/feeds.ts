@@ -51,10 +51,19 @@ const toDocumentEvent = (event: AppEvent): [string, unknown?] => {
   }
 };
 
+/** Games seen running whose `game:session-ended` has not come yet. */
+const openSessions = new Set<number>();
+
+const onAppEvent = (event: AppEvent): void => {
+  if (event._tag === 'GameSessionEnded') openSessions.delete(event.appID);
+  emit(...toDocumentEvent(event));
+};
+
 const onLibraryChange = (change: LibraryChange): void => {
-  if (change._tag === 'Launched')
+  if (change._tag === 'Launched') {
+    openSessions.add(change.appID);
     emit('game:launch', { id: change.appID, managed: change.managed });
-  else if (change._tag === 'Exited')
+  } else if (change._tag === 'Exited')
     emit('game:exit', { id: change.appID, managed: change.managed });
 };
 
@@ -65,15 +74,15 @@ let syncedHost: string | undefined;
  * A (re)connect's snapshot: the host may have restarted, or games exited
  * while the feed was down, so `gamesLaunched` follows what really runs. A
  * game gone since gets the exit its lost events would have brought, so a
- * hidden shortcut window comes back. Its session is only known to be over
- * when the host restarted: a new host never learns the old one's sessions,
- * so no one runs their post hooks (a clean stop finished them first). On the
- * same host `GameSessionEnded` comes once they finish. A launch still being
- * set up on this host is left to its own events.
+ * hidden shortcut window comes back. A session seen open is over when the
+ * host restarted (a new host never learns the old one's sessions, and a
+ * clean stop finished their post hooks first) or when this host no longer
+ * has it (its `GameSessionEnded` was lost); one still in its hooks gets the
+ * event live. A launch still being set up is left to its own events.
  */
 const syncRunning = (): void => {
-  ogi.library.running().then(
-    (running) => {
+  Promise.all([ogi.library.running(), ogi.library.sessions()]).then(
+    ([running, sessions]) => {
       const host = hostToken();
       const restarted = syncedHost !== undefined && syncedHost !== host;
       syncedHost = host;
@@ -88,10 +97,14 @@ const syncRunning = (): void => {
         for (const id of live) games[id] = 'launched';
         return games;
       });
-      for (const id of exited) {
-        emit('game:exit', { id });
-        if (restarted) emit('game:session-ended', { id });
-      }
+      for (const id of exited) emit('game:exit', { id });
+      const open = new Set(sessions);
+      for (const id of [...openSessions])
+        if (restarted || !open.has(id)) {
+          openSessions.delete(id);
+          emit('game:session-ended', { id });
+        }
+      for (const id of running) openSessions.add(id);
     },
     () => {}
   );
@@ -143,7 +156,7 @@ export function watchHostFeeds(): void {
   keepWatching(
     ogi.events.watch,
     (event) => {
-      if (event._tag === 'Update') emit(...toDocumentEvent(event.value));
+      if (event._tag === 'Update') onAppEvent(event.value);
     },
     stopped('Host events')
   );

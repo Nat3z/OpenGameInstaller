@@ -28,7 +28,6 @@ let priorityModals = $state({
   addonAsk1: false,
   addonAsk2: false,
 });
-let showEventsPerSec = $state(false);
 let showNotificationSideView = $state(false);
 let showInsertAppModal = $state(false);
 
@@ -90,15 +89,10 @@ const optionConfig: {
   description: 'This is a test options modal',
 };
 
-let eventsPerSec = $state(0);
 onMount(() => {
   document.addEventListener(
     'dbg:debug-modal-trigger',
     () => (showDebugModal = true)
-  );
-  document.addEventListener(
-    'dbg:events-proc-toggle',
-    () => (showEventsPerSec = !showEventsPerSec)
   );
   document.addEventListener('dbg:options-modal-trigger', () => {
     document.dispatchEvent(
@@ -112,11 +106,6 @@ onMount(() => {
     priorityModals.urgent = true; // High priority modal
     priorityModals.addonAsk1 = true; // Low priority modal
     priorityModals.addonAsk2 = true; // Low priority modal
-  });
-  document.addEventListener('dbg:events-proc', (e: Event) => {
-    if (e instanceof CustomEvent && e.detail) {
-      eventsPerSec = e.detail.eventsPerSec;
-    }
   });
   document.addEventListener(
     'dbg:notification-side-view-toggle',
@@ -352,16 +341,11 @@ onMount(() => {
   </Modal>
 {/if}
 
-{#if showEventsPerSec || showNotificationSideView}
+{#if showNotificationSideView}
   <div
     class="fixed bottom-2 left-2 bg-black/25 text-white p-2 rounded-md pointer-events-none z-10000 flex flex-col gap-0"
   >
-    {#if showEventsPerSec}
-      <p class="text-white">Events/sec: {Math.round(eventsPerSec)}</p>
-    {/if}
-    {#if showNotificationSideView}
-      <p class="text-white">Notifications: {$notificationHistory.length}</p>
-    {/if}
+    <p class="text-white">Notifications: {$notificationHistory.length}</p>
   </div>
 {/if}
 

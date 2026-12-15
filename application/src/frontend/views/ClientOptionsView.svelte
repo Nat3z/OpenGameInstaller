@@ -273,16 +273,6 @@ let options: OptionsCategory[] = [
         value: false,
         type: 'boolean',
       },
-      showEventsPerSec: {
-        displayName: 'Show Events Per Sec',
-        description: 'Show the number of events processed per second',
-        defaultValue: '',
-        value: '',
-        type: 'action',
-        action: () => {
-          document.dispatchEvent(new Event('dbg:events-proc-toggle'));
-        },
-      },
       showNotificationSideView: {
         displayName: 'Show Notification Side View',
         description: 'Show the notification side view',

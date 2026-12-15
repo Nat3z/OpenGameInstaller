@@ -287,17 +287,20 @@ describe('Launcher', () => {
     ]);
   });
 
-  test('idle waits for running post hooks', async () => {
+  test('idle waits for a running game, then its post hooks', async () => {
     const postGate = Effect.runSync(Deferred.make<void>());
     const { layer } = setup({ postGate });
     await Effect.runPromise(
       Effect.gen(function* () {
         const launcher = yield* Launcher;
         yield* launcher.launch(1);
-        yield* exitGame(1);
-        // A quit waiting here must not go ahead while the backup runs.
+        yield* Effect.sleep('10 millis');
+        // A quit waiting here must not go ahead while the game runs (Steam
+        // stopping it) or while its backup runs.
         const idle = yield* Effect.fork(launcher.idle);
         yield* Effect.sleep('10 millis');
+        expect(idle.unsafePoll()).toBeNull();
+        yield* exitGame(1);
         expect(idle.unsafePoll()).toBeNull();
         yield* Deferred.succeed(postGate, undefined);
         yield* Fiber.join(idle);

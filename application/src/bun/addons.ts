@@ -156,6 +156,15 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
       effect: Effect.Effect<A, E>
     ) => Effect.Effect<A, E>;
     /**
+     * `whileStopped`, but only if `ready` still holds once the lane is free
+     * (none when it doesn't): an update queued behind startup must not cut
+     * off what began in the meantime.
+     */
+    readonly whileStoppedIf: <A, E>(
+      ready: Effect.Effect<boolean>,
+      effect: Effect.Effect<A, E>
+    ) => Effect.Effect<Option.Option<A>, E>;
+    /**
      * Folders deleted on purpose (`clean`): while missing they are skipped
      * without a "does not exist" toast.
      */
@@ -467,13 +476,22 @@ export const addonRuntime = (directory: string) =>
       });
       const stopAll = Effect.suspend(() => Scope.close(processes, Exit.void));
       const lane = yield* Effect.makeSemaphore(1);
+      const stopped = <A, E>(effect: Effect.Effect<A, E>) =>
+        Effect.gen(function* () {
+          yield* stopAll;
+          processes = yield* Scope.make();
+          return yield* effect;
+        }).pipe(Effect.ensuring(startAll));
       const whileStopped = <A, E>(effect: Effect.Effect<A, E>) =>
+        lane.withPermits(1)(stopped(effect));
+      const whileStoppedIf = <A, E>(
+        ready: Effect.Effect<boolean>,
+        effect: Effect.Effect<A, E>
+      ) =>
         lane.withPermits(1)(
-          Effect.gen(function* () {
-            yield* stopAll;
-            processes = yield* Scope.make();
-            return yield* effect;
-          }).pipe(Effect.ensuring(startAll))
+          Effect.flatMap(ready, (ok) =>
+            ok ? Effect.asSome(stopped(effect)) : Effect.succeedNone
+          )
         );
       const restart = whileStopped(Effect.void);
       yield* Effect.addFinalizer(() => stopAll);
@@ -524,6 +542,7 @@ export const addonRuntime = (directory: string) =>
           started: startup,
           restart,
           whileStopped,
+          whileStoppedIf,
           cleaned,
         }),
         Context.add(AddonCalls, addonCalls(lookup)),

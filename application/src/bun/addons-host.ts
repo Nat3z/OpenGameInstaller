@@ -14,7 +14,7 @@ import { AddonHost, Downloads, Events, Launcher, Library } from '@ogi-sdk/core';
 import { AddonError, formatError } from '@ogi-sdk/errors';
 import { Addon } from '@ogi-sdk/executor';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Effect, Layer, Schedule } from 'effect';
+import { Effect, Layer, Option, Schedule } from 'effect';
 import {
   normalizeAddonLink,
   type ParsedAddonLink,
@@ -103,6 +103,7 @@ export const addonHost = Layer.scoped(
       started,
       restart,
       whileStopped,
+      whileStoppedIf,
       cleaned,
     } = yield* AddonRuntime;
     const database = yield* Database;
@@ -355,33 +356,41 @@ export const addonHost = Layer.scoped(
 
     // git and setup scripts rewrite the checkout, so addons are stopped (and
     // restarted after) for it. The lane also queues it behind the startup
-    // update.
-    const update = Effect.gen(function* () {
-      const links = (yield* settingsLinks)
-        .map(normalizeAddonLink)
-        .map(parseAddonLink);
-      const failed = (yield* whileStopped(
-        Effect.forEach(links, (link) => Effect.either(updateOne(link)), {
-          concurrency: 1,
-        })
-      )).flatMap((result, index) => {
-        if (result._tag === 'Right') return [];
-        logger.sync.error(
-          `[addons] Updating ${links[index]!.addonName} failed`,
-          result.left
+    // update. With `onlyIf`, it is skipped (false) when that no longer holds
+    // once the lane is free.
+    const update = (onlyIf?: Effect.Effect<boolean>) =>
+      Effect.gen(function* () {
+        const links = (yield* settingsLinks)
+          .map(normalizeAddonLink)
+          .map(parseAddonLink);
+        const each = Effect.forEach(
+          links,
+          (link) => Effect.either(updateOne(link)),
+          { concurrency: 1 }
         );
-        return [links[index]!.addonName];
+        const results = onlyIf
+          ? yield* whileStoppedIf(onlyIf, each)
+          : Option.some(yield* whileStopped(each));
+        if (Option.isNone(results)) return false;
+        const failed = results.value.flatMap((result, index) => {
+          if (result._tag === 'Right') return [];
+          logger.sync.error(
+            `[addons] Updating ${links[index]!.addonName} failed`,
+            result.left
+          );
+          return [links[index]!.addonName];
+        });
+        if (failed.length === 0)
+          yield* toast('info', 'Successfully updated addons.');
+        else if (failed.length === links.length)
+          yield* toast('error', 'All addons failed to update.');
+        else
+          yield* toast(
+            'warning',
+            `Updated addons with ${failed.length} failure${failed.length === 1 ? '' : 's'}.`
+          );
+        return true;
       });
-      if (failed.length === 0)
-        yield* toast('info', 'Successfully updated addons.');
-      else if (failed.length === links.length)
-        yield* toast('error', 'All addons failed to update.');
-      else
-        yield* toast(
-          'warning',
-          `Updated addons with ${failed.length} failure${failed.length === 1 ? '' : 's'}.`
-        );
-    });
 
     // Events have no replay, so `pendingUpdates` keeps what is still behind
     // for clients that connect later. Subscribed before the check publishes.
@@ -397,20 +406,21 @@ export const addonHost = Layer.scoped(
     );
 
     /**
-     * Settles once no game runs or runs hooks and no download still needs
-     * an addon: updating stops every addon, which would cut those off.
+     * No game runs or runs hooks and no download still needs an addon:
+     * updating stops every addon, which would cut those off.
      */
-    const quiet = Effect.gen(function* () {
-      yield* launcher.idle;
+    const unused = Effect.gen(function* () {
+      if (Option.isNone(yield* Effect.timeoutOption(launcher.idle, 0)))
+        return false;
       if ((yield* library.running).length > 0) return false;
       const { snapshot } = yield* Effect.scoped(downloads.watch);
       return !snapshot.some((download) => ADDON_BUSY.has(download.status));
-    }).pipe(
+    });
+    const quiet = Effect.zipRight(launcher.idle, unused).pipe(
       Effect.repeat({
         while: (idle) => !idle,
         schedule: Schedule.spaced('10 seconds'),
-      }),
-      Effect.asVoid
+      })
     );
 
     // Like the desktop's startup check: tell clients what is behind, then
@@ -429,8 +439,15 @@ export const addonHost = Layer.scoped(
             { discard: true }
           )
         ),
+        // Checked again once the lane is free: startup may still hold it,
+        // and a launch or download that began meanwhile defers the update.
         Effect.flatMap((addons) =>
-          addons.length ? Effect.zipRight(quiet, update) : Effect.void
+          addons.length
+            ? Effect.zipRight(
+                quiet,
+                update(Effect.orElseSucceed(unused, () => false))
+              ).pipe(Effect.repeat({ until: (done) => done }))
+            : Effect.void
         ),
         Effect.catchAll((error) =>
           logger.warn('[addons] Startup update check failed', error)
@@ -572,7 +589,7 @@ export const addonHost = Layer.scoped(
           })
         ),
 
-      update: () => update,
+      update: () => Effect.asVoid(update()),
 
       pendingUpdates: () => Effect.sync(() => [...pending]),
 

@@ -38,7 +38,10 @@ const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 export const partOf = (target: string): string =>
   join(dirname(target), `.${basename(target)}.ogi-part`);
 
-/** The part's ETag or Last-Modified, so a restart only resumes the same file. */
+/**
+ * The part's ETag or Last-Modified, so a restart only resumes the same file,
+ * then (on a second line) its size once whole, so a restart skips it.
+ */
 export const identityOf = (target: string): string => `${partOf(target)}.id`;
 
 /** A strong ETag, else Last-Modified: what If-Range may carry. */
@@ -220,7 +223,8 @@ class Transfer {
    * sends the whole file, which replaces the part; one that sends only part
    * of the rest gets asked for the remainder. Dropped connections and
    * overloaded servers are retried with backoff. A `limit` (bytes per
-   * second) paces the reads.
+   * second) paces the reads. A part an earlier run finished is not asked
+   * for again: its link may have expired since.
    */
   private async download(
     file: FileJob,
@@ -238,10 +242,34 @@ class Transfer {
     headers.set('Accept-Encoding', 'identity');
 
     let received = (await output.stat()).size;
-    let validator: string | null = await readFile(identity, 'utf8').then(
-      (saved) => saved.trim() || null,
-      () => null
+    const [saved, whole] = await readFile(identity, 'utf8').then(
+      (text) => text.split('\n'),
+      (): string[] => []
     );
+    let validator: string | null = saved?.trim() || null;
+    const identify = async (text: string) => {
+      const file = await openNoFollow(
+        identity,
+        fsConstants.O_WRONLY | fsConstants.O_TRUNC
+      );
+      await file.writeFile(text).finally(() => file.close());
+    };
+    /** Marks the part whole and reports it done. */
+    const finish = async () => {
+      await identify(`${validator ?? ''}\n${received}`);
+      this.sizes[index] = received;
+      await this.report({
+        progress: (index + 1) / count,
+        speed: 0,
+        size: this.knownSize(),
+      });
+      return received;
+    };
+    if (whole && Number(whole) === received) {
+      while (this.paused) await this.paused.promise;
+      if (this.stop) throw new Error('Cancelled');
+      return finish();
+    }
     /** The file's total size as this call first saw it (0: not yet known). */
     let firstSize = 0;
     const restart = async () => {
@@ -332,15 +360,8 @@ class Transfer {
             Number(total[1]) === received &&
             validatorOf(response) === validator &&
             (validator || received === firstSize)
-          ) {
-            this.sizes[index] = received;
-            await this.report({
-              progress: (index + 1) / count,
-              speed: 0,
-              size: this.knownSize(),
-            });
-            return received;
-          }
+          )
+            return await finish();
           await restart();
           continue;
         } else if (RETRY_STATUS.has(response.status)) {
@@ -355,11 +376,7 @@ class Transfer {
         const sent = validatorOf(response) ?? (received ? validator : null);
         if (sent !== validator || !received) {
           validator = sent;
-          const saved = await openNoFollow(
-            identity,
-            fsConstants.O_WRONLY | fsConstants.O_TRUNC
-          );
-          await saved.writeFile(validator ?? '').finally(() => saved.close());
+          await identify(validator ?? '');
         }
         if (!response.body) throw new Error('Missing download body');
         firstSize ||= size;
@@ -423,8 +440,7 @@ class Transfer {
           throw new Transient('Incomplete HTTP download');
         // A partial range: ask for what is left.
         if (size && received < size) continue;
-        await progress(0, 1);
-        return received;
+        return await finish();
       } catch (error) {
         // A pause or cancel aborted it; the loop waits or stops.
         if (request.signal.aborted && !(error instanceof Transient)) continue;

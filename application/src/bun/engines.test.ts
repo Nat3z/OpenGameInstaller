@@ -370,3 +370,15 @@ test('a multi-file download reports its whole size from the first file', async (
   );
   expect(sizes[0]).toBe(body.length * 2);
 });
+
+test('a part an earlier run finished is never fetched again', async () => {
+  const target = leftover(`\n${body.length}`, body);
+  server = Bun.serve({
+    port: 0,
+    fetch: () => new Response('expired', { status: 403 }),
+  });
+  expect(
+    await download(`http://127.0.0.1:${server.port}/game.bin`, target)
+  ).toEqual({ _tag: 'Completed' });
+  finished(target);
+});

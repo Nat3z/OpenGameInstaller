@@ -437,8 +437,16 @@ export const games = (dataDir: string) =>
             yield* library.save(next);
           }).pipe(Effect.mapError(asLibraryError(config.appID))),
 
+        // Holds the game for the whole removal, so no launch (in its hooks,
+        // not yet spawned, or in its post hooks) uses files about to go.
         remove: ({ appID, onlyIfMissing }) =>
           Effect.gen(function* () {
+            const token = yield* Effect.acquireRelease(
+              library.reserve(appID),
+              (token) =>
+                token === null ? Effect.void : library.unreserve(appID, token)
+            );
+            if (token === null) return yield* fail('Game is in use', appID);
             const game = yield* library.get(appID);
             if (!game) return { _tag: 'Removed' as const };
             // The folder may be back (a drive reconnected) since the client
@@ -530,7 +538,7 @@ export const games = (dataDir: string) =>
                 Effect.sync(() => removal.rollback()).pipe(Effect.ignore)
               )
             );
-          }).pipe(run, Effect.mapError(asLibraryError(appID))),
+          }).pipe(Effect.scoped, run, Effect.mapError(asLibraryError(appID))),
 
         removals: () =>
           Effect.gen(function* () {

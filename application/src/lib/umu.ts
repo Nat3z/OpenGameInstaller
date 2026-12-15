@@ -435,13 +435,15 @@ export type GameProcessSpec = {
 };
 
 /**
- * A native game's executable: a path (one with a separator) from its
- * folder, a bare command (`java`, `dosbox`) as is, for the system to find.
+ * A native game's executable, from its folder when it is a path or a file
+ * there (`run.sh`); otherwise a bare command (`java`) for the system to find.
  */
-const executableOf = (info: LibraryInfo): string =>
-  /[/\\]/.test(info.launchExecutable)
-    ? path.resolve(info.cwd, info.launchExecutable)
+const executableOf = (info: LibraryInfo): string => {
+  const local: string = path.resolve(info.cwd, info.launchExecutable);
+  return /[/\\]/.test(info.launchExecutable) || fs.existsSync(local)
+    ? local
     : info.launchExecutable;
+};
 
 /**
  * How to start a game: through `umuRun` when it has a UMU config, otherwise

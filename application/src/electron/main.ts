@@ -454,9 +454,10 @@ async function handleRemoteLaunchRequest(
     const wrapper = payload.wrapperCommand?.trim() || undefined;
     // The window shows the game as launching until the host reports it.
     publishShellEvent({ _tag: 'GameLaunchRequested', appID: payload.gameId });
-    // Steam runs a wrapped game in front; the window steps aside until it
-    // exits. Watched before launching so a quick exit is never missed.
-    const shown = wrapper ? hideUntilExit(payload.gameId) : undefined;
+    // Steam runs a wrapped game in front; the window steps aside once it
+    // has started (pre hooks may prompt here first) until it exits. Watched
+    // before launching so a quick start or exit is never missed.
+    const shown = wrapper ? stepAsideWhileRunning(payload.gameId) : undefined;
     await library
       .launch({ appID: payload.gameId, wrapper, env: payload.launchEnv })
       .catch((error: unknown) => {
@@ -471,26 +472,46 @@ async function handleRemoteLaunchRequest(
   }
 }
 
-/** Hides the window until `appID` exits; the result brings it back early. */
-function hideUntilExit(appID: number): () => void {
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+/**
+ * Hides the window once `appID` has started and brings it back when it
+ * exits; the result brings it back early. A prompt (a post hook's form, an
+ * addon asking for input) shows it meanwhile.
+ */
+function stepAsideWhileRunning(appID: number): () => void {
   let done = false;
   const show = () => {
     if (done) return;
     done = true;
-    stop();
+    stopLibrary();
+    stopPrompts();
     focusMainWindow();
   };
   // A later snapshot is a reconnect: the host may have lost the session.
   let snapshots = 0;
-  const library = hostClient().library;
-  const stop = library.watch((event) => {
+  const { library, prompts } = hostClient();
+  const stopLibrary = library.watch((event) => {
     if (event._tag === 'Update') {
-      if (event.value._tag === 'Exited' && event.value.appID === appID) show();
+      const change = event.value;
+      if (change._tag === 'Exited' && change.appID === appID) show();
+      else if (
+        change._tag === 'Launched' &&
+        change.appID === appID &&
+        !done &&
+        mainWindow &&
+        !mainWindow.isDestroyed()
+      )
+        mainWindow.hide();
     } else if (++snapshots > 1)
       library.running().then((running) => {
         if (!running.includes(appID)) show();
       }, show);
+  });
+  const stopPrompts = prompts.watch((event) => {
+    const opened =
+      event._tag === 'Snapshot'
+        ? event.value.length > 0
+        : event.value._tag === 'Opened';
+    if (opened && !done) focusMainWindow();
   });
   return show;
 }

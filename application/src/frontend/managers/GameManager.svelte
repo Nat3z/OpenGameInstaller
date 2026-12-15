@@ -73,6 +73,13 @@ document.addEventListener('game:exit', (event: Event) => {
     runDetached(electronRpc.app.showWindow(), 'Failed to show the window');
 });
 
+// A shortcut window hidden while its game runs comes back for any prompt.
+for (const prompt of ['input-asked', 'confirm-asked'])
+  document.addEventListener(prompt, () => {
+    if (shortcutLaunchGameId !== null)
+      runDetached(electronRpc.app.showWindow(), 'Failed to show the window');
+  });
+
 // A Steam shortcut's window is done once its session's post hooks are.
 document.addEventListener('game:session-ended', (event: Event) => {
   const appID = (event as CustomEvent).detail.id as number;

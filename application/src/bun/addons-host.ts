@@ -96,8 +96,15 @@ const readIcon = async (addonPath: string): Promise<string | null> => {
 export const addonHost = Layer.scoped(
   AddonHost,
   Effect.gen(function* () {
-    const { server, root, securityCheck, restart, whileStopped, cleaned } =
-      yield* AddonRuntime;
+    const {
+      server,
+      root,
+      securityCheck,
+      started,
+      restart,
+      whileStopped,
+      cleaned,
+    } = yield* AddonRuntime;
     const database = yield* Database;
     const settings = yield* Settings;
     const events = yield* Events;
@@ -122,15 +129,18 @@ export const addonHost = Layer.scoped(
 
     const pathOf = (link: ParsedAddonLink) =>
       link.kind === 'local' ? link.path : join(root, link.addonName);
+    /** The addon's connection; during startup it may still be on its way. */
     const connection = (
       addonId: string
-    ): Effect.Effect<AddonConnection, AddonError> =>
-      Effect.suspend(() => {
+    ): Effect.Effect<AddonConnection, AddonError> => {
+      const found = Effect.suspend(() => {
         const found = server.getClient(addonId);
         return found
           ? Effect.succeed(found)
           : Effect.fail(addonError(`Addon ${addonId} is not running`));
       });
+      return Effect.orElse(found, () => Effect.zipRight(started, found));
+    };
     /** One addon event with a deadline, failing on the addon's own error. */
     const ask = <A>(
       addonId: string,

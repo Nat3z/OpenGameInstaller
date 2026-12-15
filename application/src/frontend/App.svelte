@@ -205,6 +205,11 @@ onMount(async () => {
   );
 });
 
+// Addons still being set up when the window opened join the list here.
+document.addEventListener('all-addons-started', () => {
+  void initializeSearch();
+});
+
 // Initialize when DOM is ready
 document.addEventListener('DOMContentLoaded', () => {
   window.gamepadNavigator = new GamepadNavigator();

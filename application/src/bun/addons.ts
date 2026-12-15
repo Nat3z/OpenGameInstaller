@@ -29,6 +29,7 @@ import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import type { Download } from '@ogi-sdk/protocol';
 import {
   Context,
+  Deferred,
   Effect,
   Exit,
   Fiber,
@@ -146,6 +147,8 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
     readonly root: string;
     /** False when settings disabled the addon secret check at the last start. */
     readonly securityCheck: Effect.Effect<boolean>;
+    /** Settles once the first start of every installed addon is over. */
+    readonly started: Effect.Effect<void>;
     /** Stops every addon process, then starts the installed ones again. */
     readonly restart: Effect.Effect<void>;
     /** Runs `effect` with every addon stopped, then starts them again. */
@@ -163,10 +166,11 @@ export class AddonRuntime extends Context.Tag('AddonRuntime')<
 /** Runs an addon's setup scripts and records them in `installation.log`. */
 export const runAddonSetup = (
   path: string,
-  name: string
+  name: string,
+  notice: string = `Setting up ${name}`
 ): Effect.Effect<void, AddonError, Events> =>
   Effect.gen(function* () {
-    yield* notify('info', `Setting up ${name}`);
+    yield* notify('info', notice);
     const { scripts } = yield* Addon.Setup.loadAddonConfig(path);
     const log = yield* new Addon.Setup({
       path,
@@ -413,13 +417,24 @@ export const addonRuntime = (directory: string) =>
             );
             yield* toast('error', `Error running addon ${name}`);
           });
+        // Setups run one at a time (each is a `bun install`), so their
+        // progress reaches a window that connected after the first began.
+        const setups = folders.filter((folder) => folder.needsSetup).length;
+        const setupLane = yield* Effect.makeSemaphore(1);
+        let setUp = 0;
         yield* Effect.forEach(
           folders,
           ({ path, name, needsSetup }) =>
             Effect.gen(function* () {
               if (needsSetup)
-                yield* runAddonSetup(path, name).pipe(
-                  Effect.provideService(Events, events)
+                yield* setupLane.withPermits(1)(
+                  Effect.suspend(() =>
+                    runAddonSetup(
+                      path,
+                      name,
+                      `Installing addon dependencies (${++setUp}/${setups}): ${name}`
+                    )
+                  ).pipe(Effect.provideService(Events, events))
                 );
               const connected = yield* startAddon(
                 path,
@@ -446,6 +461,7 @@ export const addonRuntime = (directory: string) =>
             ),
           { concurrency: 'unbounded', discard: true }
         );
+        if (setups > 0) yield* toast('info', 'Addon dependencies installed');
         yield* events.publish({ _tag: 'AddonsStarted' });
         yield* events.publish({ _tag: 'AddonManifestsReady' });
       });
@@ -461,38 +477,69 @@ export const addonRuntime = (directory: string) =>
         );
       const restart = whileStopped(Effect.void);
       yield* Effect.addFinalizer(() => stopAll);
-      yield* lane.withPermits(1)(startAll);
+      // In the background: a restored addon's setup (`bun install`) can take
+      // minutes, and the host must publish its endpoint long before. The lane
+      // queues updates and restarts behind it.
+      const started = yield* Deferred.make<void>();
+      yield* Effect.forkScoped(
+        lane
+          .withPermits(1)(startAll)
+          .pipe(Effect.ensuring(Deferred.succeed(started, undefined)))
+      );
+      const startup = Deferred.await(started);
+      /** Runs `effect` at once for a connected addon, else after startup. */
+      const once = <A, E>(id: string, effect: Effect.Effect<A, E>) =>
+        Effect.suspend(() =>
+          server.getClient(id) ? effect : Effect.zipRight(startup, effect)
+        );
 
       const lookup = (id: string) =>
-        Effect.suspend(() => {
-          const connection = server.getClient(id);
-          if (!connection)
-            return Effect.fail(
-              new AddonError({ message: `Addon ${id} is not running` })
-            );
-          return ready(connection).pipe(Effect.as(connection));
-        });
-      return Context.make(
-        Addons,
-        addonAdapter(() => server, database, root)
-      ).pipe(
+        once(
+          id,
+          Effect.suspend(() => {
+            const connection = server.getClient(id);
+            if (!connection)
+              return Effect.fail(
+                new AddonError({ message: `Addon ${id} is not running` })
+              );
+            return ready(connection).pipe(Effect.as(connection));
+          })
+        );
+      const adapter = addonAdapter(() => server, database, root);
+      return Context.make(Addons, {
+        ...adapter,
+        // A window opening during startup still sees the addons that start
+        // in time; one being set up shows up with `AddonsStarted`.
+        list: startup.pipe(
+          Effect.timeoutOption('15 seconds'),
+          Effect.zipRight(adapter.list)
+        ),
+        describe: (id) => once(id, adapter.describe(id)),
+        call: (id, event, args) => once(id, adapter.call(id, event, args)),
+      }).pipe(
         Context.add(AddonRuntime, {
           server,
           root,
           securityCheck: Effect.sync(() => securityCheck),
+          started: startup,
           restart,
           whileStopped,
           cleaned,
         }),
         Context.add(AddonCalls, addonCalls(lookup)),
         Context.add(LaunchHooks, {
+          // Every addon's hooks (a save restore, say), so not before they
+          // have all started.
           run: (libraryInfo, launchType) =>
-            Effect.suspend(() =>
-              runLaunchHooks(
-                server.getConnections(),
-                libraryInfo,
-                launchType,
-                ready
+            Effect.zipRight(
+              startup,
+              Effect.suspend(() =>
+                runLaunchHooks(
+                  server.getConnections(),
+                  libraryInfo,
+                  launchType,
+                  ready
+                )
               )
             ),
         })

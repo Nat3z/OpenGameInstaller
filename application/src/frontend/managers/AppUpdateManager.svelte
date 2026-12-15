@@ -16,9 +16,9 @@ const logger = createLogger(LOGGER_PREFIXES.frontend);
 
 let updateCheckRunId = 0;
 
-// The host starts its addons before it accepts clients, so its ready event
-// is gone by the time this window connects: each connection checks, and the
-// event covers addon restarts after that.
+// The host may have started its addons before this window connected, so
+// each connection checks; the event covers a startup still in progress
+// (addons being set up) and restarts after that.
 ogi.connection.subscribe((status) => {
   if (status === 'connected') void onAddonManifestsReady();
 });

@@ -1,8 +1,16 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Effect } from 'effect';
 import { HOST_EXIT } from '../lib/host-exit';
+import { Database, storage } from './storage';
 
 let directory: string;
 afterEach(() => rmSync(directory, { recursive: true, force: true }));
@@ -40,5 +48,40 @@ test('SIGTERM stops a shell-launched host; a second one exits as locked', async 
   expect(await spawn().exited).toBe(HOST_EXIT.profileLocked);
   // stdin stays open: the signal alone must end it.
   host.kill('SIGTERM');
+  expect(await host.exited).toBe(0);
+}, 30_000);
+
+test('the host publishes its endpoint before addon setup finishes', async () => {
+  directory = mkdtempSync(join(tmpdir(), 'ogi-host-'));
+  // A restored addon (no installation.log) whose setup never ends on its own.
+  const addon = join(directory, 'slow-addon');
+  mkdirSync(addon);
+  writeFileSync(
+    join(addon, 'addon.json'),
+    JSON.stringify({
+      author: 'me',
+      scripts: { setup: 'touch setup-started && sleep 60', run: 'true' },
+    })
+  );
+  await Effect.runPromise(
+    Effect.flatMap(Database, (db) =>
+      db.settings.update({ addons: [`local@${addon}`] })
+    ).pipe(Effect.provide(storage(directory)), Effect.scoped)
+  );
+  const host = Bun.spawn(['bun', join(import.meta.dir, 'main.ts')], {
+    env: { ...process.env, OGI_DIRECTORY: directory, OGI_SHELL_PIPE: '1' },
+    stdin: 'pipe',
+    stdout: 'ignore',
+    stderr: 'ignore',
+  });
+  const credentials = join(directory, 'client.json');
+  for (let i = 0; i < 300 && !existsSync(credentials); i++) await Bun.sleep(50);
+  expect(existsSync(credentials)).toBe(true);
+  for (let i = 0; i < 100 && !existsSync(join(addon, 'setup-started')); i++)
+    await Bun.sleep(50);
+  expect(existsSync(join(addon, 'setup-started'))).toBe(true);
+  expect(existsSync(join(addon, 'installation.log'))).toBe(false);
+  // Stopping mid-setup still ends the host cleanly.
+  host.stdin.end();
   expect(await host.exited).toBe(0);
 }, 30_000);

@@ -97,7 +97,8 @@ const run = Effect.gen(function* () {
   const token = randomBytes(32).toString('hex');
   const file = join(directory, 'client.json');
   // Reserve the profile before touching storage or starting addons. Publish
-  // the endpoint only after all startup and recovery work has been scheduled.
+  // the endpoint once startup and recovery work is scheduled; addons start
+  // (and restored ones set up) in the background.
   yield* lockProfile(directory).pipe(
     Effect.mapError(fatal(HOST_EXIT.profileLocked))
   );

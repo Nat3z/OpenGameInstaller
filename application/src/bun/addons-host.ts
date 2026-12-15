@@ -486,14 +486,15 @@ export const addonHost = Layer.scoped(
 
       configure: ({ addonId, values }) =>
         Effect.gen(function* () {
+          // A rejecting addon names its field errors `error`.
           const reply = yield* ask<{
             success?: boolean;
-            errors?: Record<string, string>;
+            error?: Record<string, string>;
           }>(addonId, (c) =>
             c.events.configUpdate(values as unknown as ConfigurationFile)
           );
           if (reply?.success === false)
-            return { ok: false, errors: reply.errors ?? {} };
+            return { ok: false, errors: reply.error ?? {} };
           yield* database.addonConfig
             .set(addonId, { ...values })
             .pipe(Effect.mapError((cause) => addonError(cause.message)));

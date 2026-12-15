@@ -44,7 +44,7 @@ type AnyMethod = (...args: unknown[]) => unknown;
  *   never re-sent, since the server may already have acted on it.
  * - Streams resubscribe on the next connection and start over with a fresh
  *   `Snapshot`. Any other failure (the server ending the stream with an
- *   error, a bad frame) reaches the consumer.
+ *   error, a bad snapshot frame) reaches the consumer.
  */
 export const reconnect = (
   options: ReconnectOptions

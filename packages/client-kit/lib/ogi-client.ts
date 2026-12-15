@@ -289,14 +289,31 @@ export class EffectOGIClient implements EffectClient {
           method,
           params: yield* encodeParams(def.params, params),
         });
+        // An update this client can't decode (a newer host's event or enum
+        // value) is skipped, not the end of the stream.
         return Mailbox.toStream(mailbox).pipe(
           Stream.mapEffect(
-            (event): Effect.Effect<WatchEvent<any>, ProtocolError> =>
-              decodePayload(
+            (
+              event
+            ): Effect.Effect<Option.Option<WatchEvent<any>>, ProtocolError> => {
+              const decoded = decodePayload(
                 event._tag === 'Snapshot' ? def.snapshot : def.update,
                 event.value
-              ).pipe(Effect.map((value) => ({ _tag: event._tag, value })))
-          )
+              ).pipe(
+                Effect.map((value) => Option.some({ _tag: event._tag, value }))
+              );
+              return event._tag === 'Snapshot'
+                ? decoded
+                : decoded.pipe(
+                    Effect.catchAll((error) =>
+                      logger
+                        .warn(`[ogi-client] skipped a ${method} update`, error)
+                        .pipe(Effect.as(Option.none()))
+                    )
+                  );
+            }
+          ),
+          Stream.filterMap((event) => event)
         );
       })
     );

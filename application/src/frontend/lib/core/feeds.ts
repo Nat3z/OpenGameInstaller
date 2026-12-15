@@ -61,18 +61,29 @@ const onLibraryChange = (change: LibraryChange): void => {
 /**
  * A (re)connect's snapshot: the host may have restarted, or games exited
  * while the feed was down, so `gamesLaunched` follows what really runs. A
- * launch still being set up on this host is left to its own events.
+ * game gone since gets the exit (and session end) its lost events would
+ * have brought, so a hidden shortcut window comes back or closes. A launch
+ * still being set up on this host is left to its own events.
  */
 const syncRunning = (): void => {
   ogi.library.running().then(
-    (running) =>
+    (running) => {
+      const live = new Set(running.map(String));
+      const exited: number[] = [];
       gamesLaunched.update((games) => {
-        const live = new Set(running.map(String));
         for (const id of Object.keys(games))
-          if (games[id] === 'launched' && !live.has(id)) delete games[id];
+          if (games[id] === 'launched' && !live.has(id)) {
+            delete games[id];
+            exited.push(Number(id));
+          }
         for (const id of live) games[id] = 'launched';
         return games;
-      }),
+      });
+      for (const id of exited) {
+        emit('game:exit', { id });
+        emit('game:session-ended', { id });
+      }
+    },
     () => {}
   );
 };

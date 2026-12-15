@@ -47,3 +47,10 @@ test('native games run their own executable', () => {
   expect(spec.env.GAMEID).toBeUndefined();
   expect(spec.cwd).toBe('/games/game');
 });
+
+test('native launches resolve paths but keep bare commands', () => {
+  const command = (launchExecutable: string) =>
+    gameProcessSpec(game({ launchExecutable })).command;
+  expect(command('bin/game')).toBe('/games/game/bin/game');
+  expect(command('java')).toBe('java');
+});

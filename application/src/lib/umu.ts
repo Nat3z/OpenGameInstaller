@@ -435,6 +435,15 @@ export type GameProcessSpec = {
 };
 
 /**
+ * A native game's executable: a path (one with a separator) from its
+ * folder, a bare command (`java`, `dosbox`) as is, for the system to find.
+ */
+const executableOf = (info: LibraryInfo): string =>
+  /[/\\]/.test(info.launchExecutable)
+    ? path.resolve(info.cwd, info.launchExecutable)
+    : info.launchExecutable;
+
+/**
  * How to start a game: through `umuRun` when it has a UMU config, otherwise
  * its own executable. `extraEnv` sits under the game's own launch env.
  */
@@ -444,10 +453,9 @@ export const gameProcessSpec = (
   extraEnv?: Record<string, string>
 ): GameProcessSpec => {
   const launchEnv = getEffectiveLaunchEnv(info);
-  const executable = path.resolve(info.cwd, info.launchExecutable);
   if (!info.umu || !umuRun) {
     const { command, args, tokens } = resolveLaunchCommand(
-      executable,
+      executableOf(info),
       info.launchArguments
     );
     return {
@@ -469,7 +477,8 @@ export const gameProcessSpec = (
   const { command, args, tokens } = resolveLaunchCommand(
     umuRun,
     info.launchArguments,
-    [executable]
+    // umu-run gets a Windows executable, always one in the game's folder.
+    [path.resolve(info.cwd, info.launchExecutable)]
   );
   return {
     ...resolveSpawnInvocation(command, args, tokens),
@@ -544,7 +553,7 @@ export const wrapperProcessSpec = (
   const verbIndex = tokens.indexOf(verb);
   const fixed = [
     ...(verbIndex === -1 ? tokens : tokens.slice(0, verbIndex + 1)),
-    info.launchExecutable,
+    executableOf(info),
   ].map(String);
   const afterCommand = parseLaunchArgumentsAfterCommand(info.launchArguments);
   // Without `%command%`, keep tokens like `WINEPREFIX=/path --fullscreen`.

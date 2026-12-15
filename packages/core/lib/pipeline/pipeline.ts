@@ -489,8 +489,8 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
 
       /**
        * Deletes what a download that is over wrote, puts an update's old
-       * files back and forgets the record. A local torrent's client lets go
-       * of its folder first, so nothing deletes under it.
+       * files back and forgets the record (see `settle`). A local torrent's
+       * client lets go of its folder first, so nothing deletes under it.
        */
       const discardWritten = (latest: DownloadRecord) =>
         Effect.gen(function* () {
@@ -512,8 +512,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           // Its partials go even when the targets stay (a pending update).
           if (latest.step === 'download' && !isLocalTorrent(latest))
             yield* engines.discard(latest.files);
-          yield* restoreOldFiles(latest);
-          yield* forget(latest.id);
+          yield* settle(latest);
         });
 
       // ---- after the download: where the content really is --------------------
@@ -579,6 +578,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           const output = beside
             ? folderOf(archive)
             : archive.replace(ARCHIVE_SUFFIX, '');
+          // Saved first: a cancel mid-extraction removes the half-written
+          // folder, which would otherwise block an update's restore.
+          if (!beside) yield* save({ ...record, extracted: output });
           // Extraction fails transiently while antivirus scans the archive.
           const extracted = yield* files
             .extract(record.id, archive, output)
@@ -692,11 +694,29 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
         return folder === target || folder.startsWith(`${target}/`);
       };
 
-      /** Puts staged old files back (an update that did not finish). */
+      /**
+       * Puts staged old files back (an update that did not finish); false
+       * when some would not move back.
+       */
       const restoreOldFiles = (record: DownloadRecord) =>
         record.staged
-          ? files.revertOldFiles(record.staged).pipe(Effect.ignore)
-          : Effect.void;
+          ? files
+              .revertOldFiles(record.staged)
+              .pipe(Effect.orElseSucceed(() => false))
+          : Effect.succeed(true);
+
+      /**
+       * Forgets a record that is over once its backup is back. One whose
+       * backup would not move back stays as a failed setup instead, so the
+       * old install is never lost track of and dismissing it tries again.
+       */
+      const settle = (record: DownloadRecord) =>
+        Effect.gen(function* () {
+          if (yield* restoreOldFiles(record)) return yield* forget(record.id);
+          const message = `${record.request.name}'s old files could not be put back; they are still in old_files`;
+          yield* notify('error', message);
+          yield* save({ ...record, error: message }).pipe(Effect.ignore);
+        });
 
       const setup = (record: DownloadRecord) =>
         Effect.gen(function* () {
@@ -823,8 +843,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               if (isLocalTorrent(latest)) yield* discardWritten(latest);
               else {
                 yield* engines.discard(latest.files);
-                yield* restoreOldFiles(latest);
-                yield* forget(latest.id);
+                yield* settle(latest);
               }
               return yield* downloads.report(record.id, {
                 status: 'error',
@@ -1029,8 +1048,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               return yield* failure(id, 'Only a failed setup can be dismissed');
             yield* FiberMap.remove(fibers, id);
             const record = records.get(id);
-            if (record) yield* restoreOldFiles(record);
-            yield* forget(id);
+            yield* record ? settle(record) : forget(id);
             yield* downloads.remove(id);
           }),
 

@@ -58,8 +58,14 @@ type Options = {
   setupVersion?: string;
   /** Redistributables fail once, then succeed. */
   redistFails?: boolean;
-  /** Setup (or redistributables) waits on this, to act mid-step. */
-  hold?: { setup?: Deferred.Deferred<void>; redist?: Deferred.Deferred<void> };
+  /** Extraction, setup or redistributables wait on this, to act mid-step. */
+  hold?: {
+    extract?: Deferred.Deferred<void>;
+    setup?: Deferred.Deferred<void>;
+    redist?: Deferred.Deferred<void>;
+  };
+  /** Old files will not move back (a half-written folder in the way). */
+  revertFails?: boolean;
   /** Saving a record at this step fails (a full disk, say). */
   saveFailsAt?: DownloadRecord['step'];
   records?: DownloadRecord[];
@@ -153,7 +159,7 @@ const harness = (options: Options = {}) => {
       revertOldFiles: (folder) =>
         Effect.sync(() => {
           calls.push(`revert:${folder}`);
-          return true;
+          return !options.revertFails;
         }),
       discardOldFiles: (folder) =>
         Effect.sync(() => void calls.push(`discard:${folder}`)),
@@ -170,10 +176,14 @@ const harness = (options: Options = {}) => {
         );
       },
       extract: (_, archive, output) =>
-        Effect.sync(() => {
-          calls.push(`extract:${archive}`);
-          return output;
-        }),
+        Effect.sync(() => calls.push(`extract:${archive}`)).pipe(
+          Effect.andThen(
+            options.hold?.extract
+              ? Deferred.await(options.hold.extract)
+              : Effect.void
+          ),
+          Effect.as(output)
+        ),
       remove: (paths) =>
         Effect.sync(() => calls.push(`remove:${paths.join(',')}`)),
     }),
@@ -483,6 +493,46 @@ describe('pipeline', () => {
     await blind.until(again, (d) => d.status === 'seeding');
     expect(blind.calls.some((call) => call.startsWith('stage:'))).toBe(false);
     await blind.runtime.dispose();
+  });
+
+  test('cancelling mid-extraction removes the half-written folder before restoring', async () => {
+    const installed: LibraryInfo = {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    };
+    const cancelMidExtract = async (options: Options) => {
+      const h = harness({
+        torrents: 'torbox',
+        hold: { extract: Effect.runSync(Deferred.make<void>()) },
+        ...options,
+      });
+      h.library.set(7, installed);
+      const id = await h.pipeline((p) =>
+        p.enqueue({ appID: 7, request: magnet, update: { version: '1.0' } })
+      );
+      await h.until(id, (d) => d.status === 'extracting');
+      expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+      return { h, id };
+    };
+
+    const { h, id } = await cancelMidExtract({});
+    const removed = h.calls.findIndex((call) => call.startsWith('remove:'));
+    expect(h.calls[removed]).toContain('/dl/Game/game');
+    expect(h.calls.indexOf('revert:/dl/Game')).toBeGreaterThan(removed);
+    expect(h.saved.has(id)).toBe(false);
+    await h.runtime.dispose();
+
+    // A backup that won't move back keeps its record, so it isn't lost.
+    const stuck = await cancelMidExtract({ revertFails: true });
+    expect(stuck.h.saved.get(stuck.id)?.error).toContain('old_files');
+    await stuck.h.runtime.dispose();
   });
 
   test('a mismatched update keeps its backup; dismissing restores it', async () => {

@@ -1,6 +1,6 @@
 import { formatError, UpdateError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Effect, Schedule } from 'effect';
+import { Deferred, Effect, Schedule } from 'effect';
 import { app, BrowserWindow, dialog } from 'electron';
 import { join } from 'path';
 import { getDatabase, profileLocked } from '@/electron/database/index.js';
@@ -111,12 +111,25 @@ export type StartupTasksResult = {
 };
 
 /**
+ * The tasks run once per shell. A later window (the macOS dock reopening
+ * one, a hook-only launch's second hook) gets the first run's result: by
+ * then this shell's own host holds the profile, so nothing may restore,
+ * migrate or update under it.
+ */
+let started = false;
+const firstRun: Deferred.Deferred<StartupTasksResult> = Effect.runSync(
+  Deferred.make<StartupTasksResult>()
+);
+
+/**
  * Runs all pre-launch startup tasks with splash screen feedback.
  * This includes restoring backups, running migrations, checking for updates, etc.
  *
  * When mainWindow is passed (single-window / Steam Deck Game Mode flow), splash
  * status is sent to that window only; no separate splash window is created.
  * This keeps one window so Steam focuses the same window throughout.
+ *
+ * Runs once per shell process (see `firstRun`).
  *
  * @param mainWindow - Optional. When provided, use this window for splash UI instead of creating a separate splash window.
  */
@@ -125,6 +138,8 @@ export function runStartupTasks(
   /** False for `--headless`: progress goes to the log, not a splash window. */
   showSplash = true
 ): Effect.Effect<StartupTasksResult, never, AppServices> {
+  if (started) return Deferred.await(firstRun);
+  started = true;
   let shutdownPending = false;
 
   return Effect.scoped(
@@ -261,7 +276,8 @@ export function runStartupTasks(
   ).pipe(
     Effect.catchTag('UpdateError', (error) =>
       reportFatalStartupError(error, showSplash)
-    )
+    ),
+    Effect.onExit((exit) => Deferred.done(firstRun, exit))
   );
 }
 

@@ -146,7 +146,9 @@ async function qbittorrent(
   const client = qbitClient(settings);
   const find = async () => (await client.listTorrents({ hashes: hash }))[0];
 
-  const existing = await find();
+  const existing = await find().catch((cause: unknown) => {
+    throw new Transient(`qBittorrent is unreachable: ${formatError(cause)}`);
+  });
   const claim = existing ? claimOf(existing, folder) : 'ours';
   if (claim === 'foreign')
     throw new Error('This torrent is already in qBittorrent');
@@ -480,7 +482,7 @@ export const withTorrents = (
               return previous.done;
             });
 
-          const client = yield* attempt(async () => {
+          const open = async (): Promise<Client> => {
             switch (current.torrentClient) {
               case 'qbittorrent':
                 return qbittorrent(current, hash, source, target);
@@ -523,7 +525,24 @@ export const withTorrents = (
                   `${current.torrentClient} is not a local torrent client`
                 );
             }
-          });
+          };
+          // An unreachable client (qBittorrent's WebUI down) parks the
+          // download to resume later; anything else fails its start.
+          const opened = yield* Effect.either(
+            Effect.tryPromise({ try: () => open(), catch: (cause) => cause })
+          );
+          if (opened._tag === 'Left') {
+            if (!retryable(opened.left)) return yield* startFailed(opened.left);
+            return {
+              id: randomUUID(),
+              done: Effect.succeed<EngineOutcome>({
+                _tag: 'Failed',
+                error: `Failed to start torrent: ${formatError(opened.left)}`,
+                retryable: true,
+              }),
+            };
+          }
+          const client = opened.right;
 
           const id = randomUUID();
           const job = new TorrentJob(client, (patch) =>

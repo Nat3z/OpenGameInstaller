@@ -66,9 +66,10 @@ let syncedHost: string | undefined;
  * while the feed was down, so `gamesLaunched` follows what really runs. A
  * game gone since gets the exit its lost events would have brought, so a
  * hidden shortcut window comes back. Its session is only known to be over
- * when the host restarted (a quit waits for post hooks); otherwise
- * `GameSessionEnded` still comes once they finish. A launch still being set
- * up on this host is left to its own events.
+ * when the host restarted: a new host never learns the old one's sessions,
+ * so no one runs their post hooks (a clean stop finished them first). On the
+ * same host `GameSessionEnded` comes once they finish. A launch still being
+ * set up on this host is left to its own events.
  */
 const syncRunning = (): void => {
   ogi.library.running().then(

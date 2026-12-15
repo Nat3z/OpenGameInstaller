@@ -1053,6 +1053,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               coverImage: input.coverImage,
               totalParts: input.files.length,
               queuePosition,
+              isAddonDownload: true,
             });
             const run = inLane(
               id,

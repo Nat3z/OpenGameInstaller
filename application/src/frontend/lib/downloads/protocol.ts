@@ -61,6 +61,7 @@ const toCard = (download: Download): DownloadStatusAndInfo =>
     capsuleImage: download.capsuleImage ?? '',
     coverImage: download.coverImage ?? '',
     isUpdate: download.isUpdate,
+    isAddonDownload: download.isAddonDownload,
     downloadPath: download.path ?? '',
     files: [],
     storefront: '',

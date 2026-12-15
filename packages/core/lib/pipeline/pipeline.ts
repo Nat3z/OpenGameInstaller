@@ -794,7 +794,16 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             if (outcome._tag === 'Failed' && !outcome.retryable) {
               yield* log(record.id, `Failed: ${outcome.error}`);
               yield* notify('error', outcome.error);
-              yield* discardWritten(records.get(record.id) ?? record);
+              const latest = records.get(record.id) ?? record;
+              // A local torrent writes into its folder as it goes. The HTTP
+              // engine (debrid links too) only swaps its targets in once all
+              // of them arrived, so files already there are not its own.
+              if (isLocalTorrent(latest)) yield* discardWritten(latest);
+              else {
+                yield* engines.discard(latest.files);
+                yield* restoreOldFiles(latest);
+                yield* forget(latest.id);
+              }
               return yield* downloads.report(record.id, {
                 status: 'error',
                 error: outcome.error,

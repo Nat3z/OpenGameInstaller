@@ -609,7 +609,7 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
-  test('a dead link fails for good instead of parking', async () => {
+  test('a dead link fails for good, dropping only its part files', async () => {
     const h = harness({
       engine: { _tag: 'Failed', error: 'HTTP 404', retryable: false },
     });
@@ -618,7 +618,24 @@ describe('pipeline', () => {
     );
     const card = await h.until(id, (d) => d.status === 'error');
     expect(card.error).toBe('HTTP 404');
-    expect(h.calls).toContain('remove:/dl/Game/game.zip');
+    // A file already at the target was never the engine's to delete.
+    expect(h.calls).toContain('discard:/dl/Game/game.zip');
+    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+  });
+
+  test('a local torrent failing for good removes what it wrote', async () => {
+    const h = harness({
+      engine: { _tag: 'Failed', error: 'bad torrent', retryable: false },
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await h.until(id, (d) => d.status === 'error');
+    const release = h.calls.indexOf('release:/dl/Game/');
+    expect(release).toBeGreaterThan(-1);
+    expect(release).toBeLessThan(h.calls.indexOf('remove:/dl/Game/'));
     expect(h.saved.size).toBe(0);
     await h.runtime.dispose();
   });

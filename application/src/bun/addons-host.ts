@@ -205,19 +205,30 @@ export const addonHost = Layer.scoped(
       });
 
     /**
-     * Puts a checkout back where it was: onto its branch at `hash` (a pull
-     * moved it), or detached at `hash`. Never detaches a branch checkout, so
-     * its upstream still answers the next update check.
+     * Puts a checkout back where it was, only if it moved: onto its branch at
+     * `hash` (a pull moved it), or detached at `hash`. Never detaches a branch
+     * checkout, so its upstream still answers the next update check, and
+     * keeps the addon's local edits (`reset --keep`).
      */
     const rollBack = (
       git: InstanceType<typeof Addon.Git>,
       branch: string | undefined,
       hash: string
     ) =>
-      (branch
-        ? git.switchBranch(branch).pipe(Effect.zipRight(git.resetHard(hash)))
-        : git.checkoutCommit(hash)
-      ).pipe(Effect.ignore);
+      Effect.gen(function* () {
+        const on = yield* git.getCurrentBranch();
+        if (!branch) {
+          if (on || (yield* git.getCurrentHash()) !== hash)
+            yield* git.checkoutCommit(hash);
+          return;
+        }
+        if (on !== branch) yield* git.switchBranch(branch);
+        if ((yield* git.getCurrentHash()) !== hash) yield* git.resetKeep(hash);
+      }).pipe(
+        Effect.catchAll((error) =>
+          logger.warn(`[addons] Could not roll back to ${hash}`, error)
+        )
+      );
 
     /** Clones (or re-checks-out) one addon and runs its setup. */
     const installOne = (link: ParsedAddonLink) =>
@@ -406,13 +417,15 @@ export const addonHost = Layer.scoped(
     );
 
     /**
-     * No game runs or runs hooks and no download still needs an addon:
-     * updating stops every addon, which would cut those off.
+     * No game runs or runs hooks, no addon task runs and no download still
+     * needs an addon: updating stops every addon, which would cut those off.
      */
     const unused = Effect.gen(function* () {
       if (Option.isNone(yield* Effect.timeoutOption(launcher.idle, 0)))
         return false;
       if ((yield* library.running).length > 0) return false;
+      const tasks = Object.values(server.getDeferredTasksManager().getTasks());
+      if (tasks.some((task) => !task.finished)) return false;
       const { snapshot } = yield* Effect.scoped(downloads.watch);
       return !snapshot.some((download) => ADDON_BUSY.has(download.status));
     });
@@ -636,46 +649,50 @@ export const addonHost = Layer.scoped(
           yield* toast('info', 'Successfully cleaned addons.');
         }),
 
+      // The settings read-modify-write and the delete share the lane (like
+      // `install`), stopped: a running addon would outlive its folder, and
+      // one started before the delete would come back.
       remove: ({ addonId }) =>
         Effect.gen(function* () {
           const path = server.getClient(addonId)?.filePath;
-          const links = yield* settingsLinks;
-          const link = links.find((raw) => {
-            const parsed = parseAddonLink(raw);
-            return (
-              parsed.kind !== 'local' &&
-              path !== undefined &&
-              resolve(pathOf(parsed)) === resolve(path)
-            );
-          });
-          if (!path || !link)
-            return yield* addonError(
-              'Only addons installed by OpenGameInstaller can be removed',
-              addonId
-            );
-          const config = yield* database.addonConfig
-            .get(addonId)
-            .pipe(Effect.orElseSucceed(() => null));
-          yield* saveLinks(links.filter((entry) => entry !== link));
-          yield* database.addonConfig.delete(addonId).pipe(Effect.ignore);
-          // Deleted while stopped: a running addon would outlive its folder,
-          // and one started before the delete would come back.
-          const removed = yield* Effect.either(
-            whileStopped(
-              Effect.tryPromise(() =>
-                rm(path, { recursive: true, force: true, maxRetries: 5 })
-              )
-            )
+          const removed = yield* whileStopped(
+            Effect.gen(function* () {
+              const links = yield* settingsLinks;
+              const link = links.find((raw) => {
+                const parsed = parseAddonLink(raw);
+                return (
+                  parsed.kind !== 'local' &&
+                  path !== undefined &&
+                  resolve(pathOf(parsed)) === resolve(path)
+                );
+              });
+              if (!path || !link)
+                return yield* addonError(
+                  'Only addons installed by OpenGameInstaller can be removed',
+                  addonId
+                );
+              const config = yield* database.addonConfig
+                .get(addonId)
+                .pipe(Effect.orElseSucceed(() => null));
+              yield* saveLinks(links.filter((entry) => entry !== link));
+              yield* database.addonConfig.delete(addonId).pipe(Effect.ignore);
+              const deleted = yield* Effect.either(
+                Effect.tryPromise(() =>
+                  rm(path, { recursive: true, force: true, maxRetries: 5 })
+                )
+              );
+              if (deleted._tag === 'Right') return true;
+              // The folder is still there, so keep it linked and configured.
+              yield* saveLinks(links);
+              if (config)
+                yield* database.addonConfig
+                  .set(addonId, config)
+                  .pipe(Effect.ignore);
+              return false;
+            })
           );
-          if (removed._tag === 'Right') return;
-          // The folder is still there, so keep it linked and configured.
-          yield* saveLinks(links);
-          if (config)
-            yield* database.addonConfig
-              .set(addonId, config)
-              .pipe(Effect.ignore);
-          yield* restart;
-          return yield* addonError('Failed to remove addon', addonId);
+          if (!removed)
+            return yield* addonError('Failed to remove addon', addonId);
         }),
 
       restart: () =>

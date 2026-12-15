@@ -14,6 +14,7 @@ import WebTorrent from 'webtorrent';
 import { Settings } from '../lib/settings-service';
 import type { Settings as SettingsRow } from '../lib/state';
 import { getTorrentInfoHash } from '../lib/torrent-hash';
+import { RETRY_STATUS, retryable, Transient } from './engines';
 import { type DownloadRoots, safePath } from './paths';
 
 /** WebTorrent client options; tests turn peer discovery off to stay offline. */
@@ -37,7 +38,8 @@ type Snapshot = {
   readonly speed: number;
   readonly size: number;
   readonly ratio: number;
-  readonly error?: string;
+  /** Retried only when `retryable` (see `engines.ts`) says so. */
+  readonly error?: Error;
 };
 
 /** One torrent inside a local client. */
@@ -82,10 +84,19 @@ async function fetchTorrent(link: string): Promise<Uint8Array<ArrayBuffer>> {
   const url = new URL(link);
   if (url.protocol !== 'http:' && url.protocol !== 'https:')
     throw new Error('Torrent files must be HTTP or HTTPS links');
-  const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-  if (!response.ok)
-    throw new Error(`Torrent file request failed with HTTP ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
+  const transient = (cause: unknown) => {
+    throw new Transient(formatError(cause));
+  };
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(30_000),
+  }).catch(transient);
+  if (!response.ok) {
+    const message = `Torrent file request failed with HTTP ${response.status}`;
+    throw RETRY_STATUS.has(response.status)
+      ? new Transient(message)
+      : new Error(message);
+  }
+  return new Uint8Array(await response.arrayBuffer().catch(transient));
 }
 
 /**
@@ -161,11 +172,12 @@ async function qbittorrent(
         speed: torrent.dlspeed,
         size: torrent.size,
         ratio: finite(torrent.ratio),
+        // Its own disk trouble, most likely: worth a resume.
         error:
           torrent.state === TorrentState.Error
-            ? 'qBittorrent reported an error'
+            ? new Transient('qBittorrent reported an error')
             : torrent.state === TorrentState.MissingFiles
-              ? 'qBittorrent is missing the torrent files'
+              ? new Transient('qBittorrent is missing the torrent files')
               : undefined,
       };
     },
@@ -212,18 +224,18 @@ async function webtorrent(
     typeof source === 'string' ? source : Buffer.from(source),
     { path: folder }
   );
-  let error: string | undefined;
+  let error: Error | undefined;
   let paused = false;
   torrent.on('error', (cause) => {
-    error = formatError(cause);
+    error = cause instanceof Error ? cause : new Error(cause);
   });
   // Every file has to land under the download root; one that doesn't stops
   // the torrent before it writes anything.
   torrent.on('metadata', () => {
     Promise.all(
       torrent.files.map((file) => safePath(roots, join(folder, file.path)))
-    ).catch((cause) => {
-      error = formatError(cause);
+    ).catch((cause: Error) => {
+      error = cause;
       destroy(torrent).catch(() => {});
     });
   });
@@ -299,15 +311,18 @@ class TorrentJob {
     let outcome: EngineOutcome = { _tag: 'Cancelled' };
     try {
       while (!this.stop) {
-        const snapshot = await this.client.poll();
-        if (snapshot?.error) throw new Error(snapshot.error);
+        // An unreachable client (qBittorrent restarting) is worth a resume.
+        const snapshot = await this.client.poll().catch((cause) => {
+          throw new Transient(formatError(cause));
+        });
+        if (snapshot?.error) throw snapshot.error;
         // Only consecutive misses count; a listed torrent resets the wait.
         if (snapshot) missing = 0;
         if (!snapshot) {
           // A seed removed in the user's client is simply over.
           if (this.seeding) break;
           if (++missing >= LOOKUP_POLLS)
-            throw new Error('The torrent client never listed the torrent');
+            throw new Transient('The torrent client never listed the torrent');
         } else if (snapshot.done) {
           // The client keeps seeding; the card reports it until setup runs.
           await this.report({
@@ -348,7 +363,7 @@ class TorrentJob {
         outcome = {
           _tag: 'Failed',
           error: formatError(cause),
-          retryable: true,
+          retryable: retryable(cause),
         };
     }
     if (this.stop === 'shutdown') {
@@ -391,7 +406,7 @@ export const withTorrents = (
         string,
         { hash: string; folder: string; job: TorrentJob; done: Promise<void> }
       >();
-      type Local = { client: WebTorrent.Instance; error?: string };
+      type Local = { client: WebTorrent.Instance; error?: Error };
       let local: Local | undefined;
 
       // Registered after `http` is built, so this runs before its finalizers.
@@ -420,8 +435,28 @@ export const withTorrents = (
           );
           const allowed = yield* attempt(roots);
           const target = yield* attempt(() => safePath(allowed, folder));
-          const source =
-            kind === 'magnet' ? link : yield* attempt(() => fetchTorrent(link));
+          // A .torrent that can't be fetched ends the download like a
+          // failed transfer, so a dead link (a 404) fails for good instead
+          // of parking.
+          const fetched =
+            kind === 'magnet'
+              ? undefined
+              : yield* Effect.either(
+                  Effect.tryPromise({
+                    try: () => fetchTorrent(link),
+                    catch: (cause) => cause,
+                  })
+                );
+          if (fetched?._tag === 'Left')
+            return {
+              id: randomUUID(),
+              done: Effect.succeed<EngineOutcome>({
+                _tag: 'Failed',
+                error: `Failed to start torrent: ${formatError(fetched.left)}`,
+                retryable: retryable(fetched.left),
+              }),
+            };
+          const source = fetched?.right ?? link;
           const hash = yield* getTorrentInfoHash(source).pipe(
             Effect.mapError(startFailed)
           );
@@ -451,7 +486,8 @@ export const withTorrents = (
                   // Client errors (e.g. a port) fail every torrent it holds
                   // and destroy the client, so the next start makes a new one.
                   state.client.on('error', (cause: Error | string) => {
-                    state.error = formatError(cause);
+                    state.error =
+                      cause instanceof Error ? cause : new Error(cause);
                     if (local === state) local = undefined;
                   });
                   local = state;

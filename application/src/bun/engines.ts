@@ -23,14 +23,14 @@ import { Context, Effect, Layer } from 'effect';
 import { type DownloadRoots, safePath } from './paths';
 
 /** Network trouble worth another attempt, as opposed to a bad response. */
-class Transient extends Error {}
+export class Transient extends Error {}
 
 /**
  * Whether a failed transfer may work if resumed later: network trouble, an
  * abort, or the disk (full, a file locked). Anything else (a 404, a path
  * outside the roots, a bad response) fails the same way every time.
  */
-const retryable = (cause: unknown): boolean =>
+export const retryable = (cause: unknown): boolean =>
   cause instanceof Transient ||
   (cause instanceof Error &&
     (cause.name === 'AbortError' ||
@@ -38,7 +38,9 @@ const retryable = (cause: unknown): boolean =>
 
 const RETRIES = 5;
 /** Statuses a server sends when it is briefly overloaded or restarting. */
-const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+export const RETRY_STATUS: ReadonlySet<number> = new Set([
+  408, 429, 500, 502, 503, 504,
+]);
 
 /**
  * Where a file downloads before it replaces its target. Named after the

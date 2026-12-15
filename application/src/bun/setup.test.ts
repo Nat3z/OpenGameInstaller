@@ -309,6 +309,35 @@ describe('native extraction', () => {
     ]);
   });
 
+  test('merges into a folder already there, leaving its own links alone', async () => {
+    const folder = join(root, 'Game');
+    const inner = join(folder, 'src', 'Inner');
+    mkdirSync(join(inner, 'saves'));
+    writeFileSync(join(inner, 'saves', 'default.cfg'), 'new');
+    Bun.spawnSync(['tar', '-cf', join(folder, 'game.tar'), 'Inner'], {
+      cwd: join(folder, 'src'),
+    });
+    // An in-place update: the install already has saves, a mod and a link
+    // out of the game the user made.
+    const installed = join(folder, 'game', 'Inner');
+    mkdirSync(join(installed, 'saves'), { recursive: true });
+    writeFileSync(join(installed, 'saves', 'slot1.sav'), 'progress');
+    writeFileSync(join(installed, 'saves', 'default.cfg'), 'old');
+    symlinkSync(join(outside, 'keep'), join(installed, 'mods'));
+    await run(
+      Effect.flatMap(files, (f) =>
+        f.extract('dl', join(folder, 'game.tar'), join(folder, 'game'))
+      )
+    );
+    expect(readdirSync(join(installed, 'saves')).sort()).toEqual([
+      'default.cfg',
+      'slot1.sav',
+    ]);
+    expect(Bun.file(join(installed, 'saves', 'default.cfg')).size).toBe(3);
+    expect(existsSync(join(installed, 'mods'))).toBe(true);
+    expect(existsSync(join(installed, 'run.sh'))).toBe(true);
+  });
+
   const sevenZip = ['7z', '7zz', '7za'].find((name) => Bun.which(name));
   test.skipIf(!sevenZip)(
     'extracts a multipart 7z from its first part',

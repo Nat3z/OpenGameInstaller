@@ -86,42 +86,58 @@ const nativeExtractor = (
 };
 
 /**
- * Runs a tar/7z command into a staging folder, then moves its entries out.
- * An abort kills the command (outright, if it ignores the polite signal)
- * and settles only once it has exited.
+ * Runs a tar/7z command into `into`. An abort kills the command (outright,
+ * if it ignores the polite signal) and settles only once it has exited.
  */
 const extractNative = async (
   command: (into: string) => NativeCommand,
-  output: string,
+  into: string,
   signal: AbortSignal
 ): Promise<void> => {
-  await mkdir(output, { recursive: true });
-  const staging = await mkdtemp(join(output, '.ogi-extract-'));
-  try {
+  signal.throwIfAborted();
+  const { args, cwd } = command(into);
+  const child = Bun.spawn(args, { cwd, stdout: 'ignore', stderr: 'pipe' });
+  let deadline: Timer | undefined;
+  const abort = () => {
+    child.kill();
+    deadline = setTimeout(() => child.kill('SIGKILL'), KILL_DEADLINE_MS);
+  };
+  signal.addEventListener('abort', abort, { once: true });
+  // Read while it runs: a full pipe would block it forever.
+  const stderr = new Response(child.stderr).text();
+  const code = await child.exited.finally(() => {
+    signal.removeEventListener('abort', abort);
+    clearTimeout(deadline);
+  });
+  signal.throwIfAborted();
+  if (code !== 0)
+    throw new Error(`Extraction failed: ${(await stderr).trim()}`);
+};
+
+/**
+ * Moves `source` into `target` entry by entry, so folders already there (an
+ * in-place update's saves, configs and mods) keep what the archive lacks.
+ * Whatever is in the way of a folder, a link included, is replaced rather
+ * than followed. Stops between entries on abort.
+ */
+const mergeInto = async (
+  source: string,
+  target: string,
+  signal: AbortSignal
+): Promise<void> => {
+  const existing = await lstat(target).catch(() => null);
+  if (existing && !existing.isDirectory())
+    await rm(target, { recursive: true, force: true });
+  await mkdir(target, { recursive: true });
+  for (const entry of await readdir(source, { withFileTypes: true })) {
     signal.throwIfAborted();
-    const { args, cwd } = command(staging);
-    const child = Bun.spawn(args, { cwd, stdout: 'ignore', stderr: 'pipe' });
-    let deadline: Timer | undefined;
-    const abort = () => {
-      child.kill();
-      deadline = setTimeout(() => child.kill('SIGKILL'), KILL_DEADLINE_MS);
-    };
-    signal.addEventListener('abort', abort, { once: true });
-    // Read while it runs: a full pipe would block it forever.
-    const stderr = new Response(child.stderr).text();
-    const code = await child.exited.finally(() => {
-      signal.removeEventListener('abort', abort);
-      clearTimeout(deadline);
-    });
-    signal.throwIfAborted();
-    if (code !== 0)
-      throw new Error(`Extraction failed: ${(await stderr).trim()}`);
-    for (const entry of await readdir(staging)) {
-      await rm(join(output, entry), { recursive: true, force: true });
-      await rename(join(staging, entry), join(output, entry));
+    const from = join(source, entry.name);
+    const to = join(target, entry.name);
+    if (entry.isDirectory()) await mergeInto(from, to, signal);
+    else {
+      await rm(to, { recursive: true, force: true });
+      await rename(from, to);
     }
-  } finally {
-    await rm(staging, { recursive: true, force: true });
   }
 };
 
@@ -312,48 +328,52 @@ export const nativeSetup = (
             nativeExtractor(source)
           );
           // tar and 7z run here; ogi-addon picks the tool for zip and rar.
-          // Both extract into a staging folder inside `output` first.
-          if (command) {
+          // Either extracts into a staging folder inside `output`, which is
+          // checked for escaping links and then merged in: only what this
+          // archive brought is ever dropped, and folders already there keep
+          // what it lacks.
+          if (command)
             yield* downloads.report(id, {
               phase: 'Extracting archive',
               progress: null,
             });
-            yield* abortable(output, (signal) =>
-              extractNative(command, output, signal)
+          // Per-file callbacks fire thousands of times; stage changes and
+          // completion always get through.
+          let last = 0;
+          let lastStage = '';
+          const onProgress = (
+            progress: number | null,
+            stage: 'extracting' | 'moving'
+          ) => {
+            const now = Date.now();
+            if (stage === lastStage && progress !== 1 && now - last < 100)
+              return;
+            last = now;
+            lastStage = stage;
+            Effect.runFork(
+              downloads.report(id, {
+                phase:
+                  stage === 'moving' ? 'Moving files' : 'Extracting archive',
+                progress,
+              })
             );
-          } else {
-            // Per-file callbacks fire thousands of times; stage changes and
-            // completion always get through.
-            let last = 0;
-            let lastStage = '';
-            yield* abortable(output, (signal) =>
-              extraction(
-                source,
-                output,
-                (progress, stage) => {
-                  const now = Date.now();
-                  if (stage === lastStage && progress !== 1 && now - last < 100)
-                    return;
-                  last = now;
-                  lastStage = stage;
-                  Effect.runFork(
-                    downloads.report(id, {
-                      phase:
-                        stage === 'moving'
-                          ? 'Moving files'
-                          : 'Extracting archive',
-                      progress,
-                    })
-                  );
-                },
-                signal
-              )
-            );
-          }
-          const dropped = yield* fsTry(output, async () => {
-            // Re-check: the staging move must not have swapped in a link.
-            await safePath(await roots(), output);
-            return dropEscapingLinks(output);
+          };
+          const dropped = yield* abortable(output, async (signal) => {
+            await mkdir(output, { recursive: true });
+            const staging = await mkdtemp(join(output, '.ogi-extract-'));
+            try {
+              if (command) await extractNative(command, staging, signal);
+              else await extraction(source, staging, onProgress, signal);
+              const dropped = await dropEscapingLinks(staging);
+              // Re-check: the extraction must not have swapped in a link.
+              await safePath(await roots(), output);
+              await mergeInto(staging, output, signal);
+              return dropped.map((path) =>
+                join(output, relative(staging, path))
+              );
+            } finally {
+              await rm(staging, { recursive: true, force: true });
+            }
           });
           if (dropped.length)
             yield* downloads.log(id, [

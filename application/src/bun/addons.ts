@@ -94,10 +94,10 @@ const stripAnsi = (text: string): string =>
   text.replace(new RegExp('\\x1b\\[[0-9;]*m', 'g'), '');
 
 /**
- * Starts one installed addon. Resolves with an effect that waits for it to
- * connect, and fails once the process exits before it did. A game launch
- * (`OGI_GAME_LAUNCH`, from a Steam `--game-id`) tells addons which mode
- * they run in.
+ * Starts one installed addon. Resolves with its process and an effect that
+ * waits for it to connect, which fails once the process exits before it
+ * did. A game launch (`OGI_GAME_LAUNCH`, from a Steam `--game-id`) tells
+ * addons which mode they run in.
  */
 const startAddon = (
   path: string,
@@ -124,7 +124,7 @@ const startAddon = (
     );
     // Authentication precedes the manifest. Each process has its own secret,
     // so neither the folder name nor the order of connections matters.
-    return Effect.gen(function* () {
+    const connected = Effect.gen(function* () {
       while (addon.getChildProcess()) {
         for (const connection of server.getConnections()) {
           if (connection.secret === secret && connection.configTemplate) {
@@ -138,6 +138,7 @@ const startAddon = (
         message: 'Addon exited before connecting',
       });
     });
+    return { addon, connected };
   });
 
 /** The running addons, for the host's addon management (`addons-host.ts`). */
@@ -403,7 +404,16 @@ export const addonRuntime = (directory: string) =>
 
       // Addon processes live in their own scope so a restart can swap it.
       let processes = yield* Scope.make();
+      /** Each started addon's process by folder, until the next swap. */
+      let spawned = new Map<string, { name: string; addon: Addon }>();
       const cleaned = new Set<string>();
+      /** Starts the addon in `path`, in the current scope. */
+      const spawn = (path: string, name: string) =>
+        startAddon(path, name, server, address.port).pipe(
+          Effect.tap(({ addon }) => spawned.set(path, { name, addon })),
+          Effect.map(({ connected }) => connected),
+          Scope.extend(processes)
+        );
       const startAll = Effect.gen(function* () {
         const links = yield* database.settings.get.pipe(
           Effect.map((settings) => settings.addons),
@@ -446,12 +456,7 @@ export const addonRuntime = (directory: string) =>
                     )
                   ).pipe(Effect.provideService(Events, events))
                 );
-              const connected = yield* startAddon(
-                path,
-                name,
-                server,
-                address.port
-              );
+              const connected = yield* spawn(path, name);
               const early = yield* connected.pipe(
                 Effect.timeoutOption('10 seconds')
               );
@@ -500,12 +505,18 @@ export const addonRuntime = (directory: string) =>
             closeAll,
             Effect.map(Scope.make(), (next) => {
               processes = next;
+              spawned = new Map();
             })
           )
         );
         return Effect.zipRight(swap, closed);
       });
       const lane = yield* Effect.makeSemaphore(1);
+      // Launch hooks share `gate`; a stop takes all of it, so it waits for
+      // the hooks running and they wait out the stop and restart. Nothing
+      // in a hook takes the lane, so the two never wait on each other.
+      const gate = yield* Effect.makeSemaphore(Number.MAX_SAFE_INTEGER);
+      const exclusive = gate.withPermits(Number.MAX_SAFE_INTEGER);
       // The restart runs in its own fiber: as a finalizer it would be
       // uninterruptible, so a connect timeout could never fire, and a caller
       // already interrupted (a client gone) must still get its addons back.
@@ -520,14 +531,16 @@ export const addonRuntime = (directory: string) =>
           return yield* effect;
         }).pipe(Effect.ensuring(restartAll));
       const whileStopped = <A, E>(effect: Effect.Effect<A, E>) =>
-        lane.withPermits(1)(stopped(effect));
+        lane.withPermits(1)(exclusive(stopped(effect)));
       const whileStoppedIf = <A, E>(
         ready: Effect.Effect<boolean>,
         effect: Effect.Effect<A, E>
       ) =>
         lane.withPermits(1)(
-          Effect.flatMap(ready, (ok) =>
-            ok ? Effect.asSome(stopped(effect)) : Effect.succeedNone
+          exclusive(
+            Effect.flatMap(ready, (ok) =>
+              ok ? Effect.asSome(stopped(effect)) : Effect.succeedNone
+            )
           )
         );
       const restart = whileStopped(Effect.void);
@@ -542,6 +555,33 @@ export const addonRuntime = (directory: string) =>
           .pipe(Effect.ensuring(Deferred.succeed(started, undefined)))
       );
       const startup = Deferred.await(started);
+      // One at a time, so two hook runs never start the same addon twice.
+      const respawning = yield* Effect.makeSemaphore(1);
+      /**
+       * Starts again every addon whose process is gone (it crashed while a
+       * game ran), each waiting a bounded time for its manifest, so its
+       * hooks (a save backup) still run.
+       */
+      const respawn = respawning.withPermits(1)(
+        Effect.suspend(() =>
+          Effect.forEach(
+            [...spawned].filter(([, { addon }]) => !addon.getChildProcess()),
+            ([path, { name }]) =>
+              Effect.gen(function* () {
+                yield* logger.warn(`[addons] Restarting ${name} for its hooks`);
+                const connected = yield* spawn(path, name);
+                // `runLaunchHooks` configures it, like every other addon.
+                yield* connected.pipe(Effect.timeoutOption('30 seconds'));
+              }).pipe(
+                // Quietly: a broken addon must not toast on every launch.
+                Effect.catchAll((error) =>
+                  logger.warn(`[addons] Could not restart ${name}`, error)
+                )
+              ),
+            { concurrency: 'unbounded', discard: true }
+          )
+        )
+      );
       /** Runs `effect` at once for a connected addon, else after startup. */
       const once = <A, E>(id: string, effect: Effect.Effect<A, E>) =>
         Effect.suspend(() =>
@@ -585,16 +625,21 @@ export const addonRuntime = (directory: string) =>
         Context.add(AddonCalls, addonCalls(lookup)),
         Context.add(LaunchHooks, {
           // Every addon's hooks (a save restore, say), so not before they
-          // have all started.
+          // have all started, nor while a stop has them down.
           run: (libraryInfo, launchType) =>
             Effect.zipRight(
               startup,
-              Effect.suspend(() =>
-                runLaunchHooks(
-                  server.getConnections(),
-                  libraryInfo,
-                  launchType,
-                  ready
+              gate.withPermits(1)(
+                Effect.zipRight(
+                  respawn,
+                  Effect.suspend(() =>
+                    runLaunchHooks(
+                      server.getConnections(),
+                      libraryInfo,
+                      launchType,
+                      ready
+                    )
+                  )
                 )
               )
             ),

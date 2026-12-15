@@ -712,7 +712,8 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       /**
        * Whether removing `path` would take an installed game with it (the
        * library's folder for it, or an update's folder or staged backup):
-       * the same folder, or one that contains it.
+       * the same folder, or one that contains it. Once staged, the library's
+       * folder is in the backup and what sits there now is the replacement.
        */
       const holdsInstall = (
         path: string,
@@ -724,7 +725,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
         const target = normal(path);
         return [
           record.update ? (record.staged ?? folderOf(record.path)) : undefined,
-          installed,
+          record.staged ? undefined : installed,
         ].some((folder) => {
           if (!folder) return false;
           const held = normal(folder);

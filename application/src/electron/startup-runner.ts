@@ -1,9 +1,10 @@
 import { formatError, UpdateError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Effect } from 'effect';
+import { Effect, Schedule } from 'effect';
 import { app, BrowserWindow, dialog } from 'electron';
 import { join } from 'path';
-import { getDatabase } from '@/electron/database/index.js';
+import { getDatabase, profileLocked } from '@/electron/database/index.js';
+import { PROFILE_WAIT_MS } from '@/electron/host.js';
 import { __dirname as dataDirectory } from '@/electron/manager/manager.paths.js';
 import { execute as executeMigrations } from '@/electron/migrations.js';
 import type { AppServices } from '@/electron/services/index.js';
@@ -17,6 +18,7 @@ import {
   requiresSystemUpdateShutdown,
 } from '@/electron/system-updater.js';
 import type { UpdaterCallbacks } from '@/electron/updater.js';
+import { HOST_EXIT, HOST_EXIT_MESSAGES } from '@/lib/host-exit.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
@@ -146,6 +148,31 @@ export function runStartupTasks(
             }
           })
       );
+
+      // A host left by a crashed shell still holds the profile while it
+      // stops; nothing below may touch the profile until it lets go. A probe
+      // that can't run (no driver) leaves it to the host's own check.
+      const locked = Effect.sync(() => {
+        try {
+          return profileLocked();
+        } catch {
+          return false;
+        }
+      });
+      if (yield* locked) {
+        updateSplashStatus('Waiting for the previous session to close...');
+        const free = yield* locked.pipe(
+          Effect.repeat({
+            schedule: Schedule.spaced('500 millis'),
+            while: (still) => still,
+          }),
+          Effect.timeoutOption(PROFILE_WAIT_MS)
+        );
+        if (free._tag === 'None')
+          return yield* new UpdateError({
+            message: HOST_EXIT_MESSAGES[HOST_EXIT.profileLocked],
+          });
+      }
 
       // Restore backup if it exists
       updateSplashStatus('Restoring backup...');

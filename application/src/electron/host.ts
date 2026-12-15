@@ -133,6 +133,17 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
   return Effect.sync(() => stopProcess(proc));
 });
 
+/** How long a host left by a crashed shell may hold the profile (it stops within ~25s). */
+export const PROFILE_WAIT_MS = 30_000;
+
+/** `runOnce`, started again while that host still holds the profile. */
+const runUnlocked = (deadline: number): Effect.Effect<number | null, Error> =>
+  Effect.flatMap(runOnce, (code) =>
+    code === HOST_EXIT.profileLocked && !stopping && Date.now() < deadline
+      ? Effect.zipRight(Effect.sleep('1 second'), runUnlocked(deadline))
+      : Effect.succeed(code)
+  );
+
 const stopProcess = (proc: ChildProcess): void => {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
   // Closing stdin asks for a graceful stop on every platform (SIGTERM is
@@ -153,7 +164,9 @@ const stopProcess = (proc: ChildProcess): void => {
  */
 export const startHost = (onFatal: (error: HostFatal) => void): void => {
   if (supervisor || stopping) return;
-  const loop = runOnce.pipe(
+  const loop = Effect.suspend(() =>
+    runUnlocked(Date.now() + PROFILE_WAIT_MS)
+  ).pipe(
     Effect.flatMap((code) =>
       isFatalHostExit(code)
         ? Effect.fail(new HostFatal({ code }))

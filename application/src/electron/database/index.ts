@@ -63,3 +63,21 @@ export function closeDatabase(): void {
 
 export const databaseExists = (directory: string = __dirname): boolean =>
   existsSync(join(directory, DATABASE_FILENAME));
+
+/**
+ * Whether a live host holds the profile's `host.lock` (see the host's
+ * `profile-lock.ts`): the same exclusive lock, taken and dropped at once.
+ */
+export function profileLocked(directory: string = __dirname): boolean {
+  if (!existsSync(join(directory, 'host.lock'))) return false;
+  const Database = loadDriver();
+  const lock = new Database(join(directory, 'host.lock'));
+  try {
+    lock.exec('PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE; ROLLBACK');
+    return false;
+  } catch {
+    return true;
+  } finally {
+    lock.close();
+  }
+}

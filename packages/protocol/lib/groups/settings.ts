@@ -18,7 +18,6 @@ export const Settings = Schema.Struct({
     'premiumize',
     'disable'
   ),
-  parallelChunkCount: Schema.Number,
   bandwidthLimit: Schema.Number,
   steamCompatibilityTool: Schema.String,
   addons: Schema.Array(Schema.String),

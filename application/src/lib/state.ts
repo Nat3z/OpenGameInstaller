@@ -16,7 +16,6 @@ export interface Settings {
   theme: Theme;
   fileDownloadLocation: string;
   torrentClient: TorrentClient;
-  parallelChunkCount: number;
   bandwidthLimit: number;
   steamCompatibilityTool: string;
   addons: string[];
@@ -42,7 +41,6 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'light',
   fileDownloadLocation: './downloads',
   torrentClient: 'webtorrent',
-  parallelChunkCount: 8,
   bandwidthLimit: 0,
   steamCompatibilityTool: 'proton_experimental',
   addons: [],

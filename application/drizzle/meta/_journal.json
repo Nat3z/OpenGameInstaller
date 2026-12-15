@@ -15,6 +15,13 @@
       "when": 1791313985187,
       "tag": "0001_download_roots",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797324006559,
+      "tag": "0002_drop_parallel_chunk_count",
+      "breakpoints": true
     }
   ]
 }

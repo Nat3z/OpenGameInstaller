@@ -1,0 +1,1 @@
+ALTER TABLE `settings` DROP COLUMN `parallel_chunk_count`;

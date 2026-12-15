@@ -79,7 +79,6 @@ const importSettings = (directory: string): Partial<Settings> => {
     torrentClient: pick(general, 'torrentClient', isString) as
       | Settings['torrentClient']
       | undefined,
-    parallelChunkCount: pick(general, 'parallelChunkCount', isNumber),
     bandwidthLimit: pick(general, 'bandwidthLimit', isNumber),
     steamCompatibilityTool: pick(general, 'steamCompatibilityTool', isString),
     addons: stringList(general.addons),

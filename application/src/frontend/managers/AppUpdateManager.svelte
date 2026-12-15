@@ -2,7 +2,7 @@
 import { formatError, UpdateError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
-import { ogi } from '@/frontend/lib/core/ogi';
+import { hostToken, ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { updatesManager } from '@/frontend/states.svelte';
 import {
@@ -15,18 +15,26 @@ import { supportsStorefront } from '@/lib/storefronts';
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 
 let updateCheckRunId = 0;
+/** The host last swept; a reconnect to the same one keeps its badges. */
+let sweptHost: string | undefined;
+/** A sweep is still listing addons, which waits for their startup. */
+let listing: boolean = false;
 
-// The host may have started its addons before this window connected, so
-// each connection checks; the event covers a startup still in progress
-// (addons being set up) and restarts after that.
+// The host may have started its addons before this window connected, so a
+// new host is checked on connect; the event covers a startup still in
+// progress (addons being set up) and restarts after that, unless a sweep's
+// list is still waiting on that same startup.
 ogi.connection.subscribe((status) => {
-  if (status === 'connected') void onAddonManifestsReady();
+  if (status !== 'connected' || hostToken() === sweptHost) return;
+  sweptHost = hostToken();
+  void onAddonManifestsReady();
 });
 document.addEventListener('addon-manifests-ready', () => {
-  void onAddonManifestsReady();
+  if (!listing) void onAddonManifestsReady();
 });
 
 async function onAddonManifestsReady() {
+  listing = true;
   await runFrontendEffect(
     Effect.gen(function* () {
       // bounded so this handler can't hang while the host is unreachable
@@ -37,7 +45,12 @@ async function onAddonManifestsReady() {
             new UpdateError({
               message: 'Timed out listing addons for update checks',
             }),
-        })
+        }),
+        Effect.ensuring(
+          Effect.sync(() => {
+            listing = false;
+          })
+        )
       );
       yield* checkForAppUpdates(connectedAddons);
     }).pipe(

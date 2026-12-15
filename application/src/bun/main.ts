@@ -29,6 +29,7 @@ import { HOST_EXIT, type HostExitCode } from '../lib/host-exit';
 import { dataDirectory } from './paths';
 import { lockProfile, profileReplaced } from './profile-lock';
 import { hostServices } from './runtime';
+import { beginShutdown, withinShutdown } from './shutdown';
 
 type SocketData = { message?: (text: string) => void; close?: () => void };
 
@@ -163,11 +164,10 @@ const run = Effect.gen(function* () {
       process.stdin.resume();
     }
   });
-  // Post-launch hooks back up saves; the desktop shell waits 30s before
-  // killing the host, so they get most of that.
-  const idle = yield* Context.get(services, Launcher).idle.pipe(
-    Effect.timeoutOption('25 seconds')
-  );
+  // Post-launch hooks back up saves; they get what the shell's kill leaves
+  // (game deletions share it, see `shutdown.ts`).
+  yield* beginShutdown;
+  const idle = yield* withinShutdown(Context.get(services, Launcher).idle);
   if (Option.isNone(idle))
     console.error(
       'Post-launch hooks were still running after 25s; stopping anyway, so a save backup may be incomplete.'

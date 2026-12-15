@@ -122,6 +122,8 @@ const unreadNotificationCount = derived(
 onMount(async () => {
   // Parse launch params first (before other initialization)
   parseLaunchParams();
+  // Host events have no replay: listen before waiting on anything.
+  watchHostFeeds();
 
   // --skip-oobe goes straight to the app
   const skipOOBE: boolean =
@@ -153,8 +155,6 @@ onMount(async () => {
   logger.sync.info('App mounted, initializing stores');
   showNotificationSideView.set(false);
   loading = true;
-  // Host events have no replay: listen before waiting on anything.
-  watchHostFeeds();
   // Settings and install state gate everything else, so load them first. If
   // they cannot be read, stay on the main view rather than re-running setup
   // over an existing installation.

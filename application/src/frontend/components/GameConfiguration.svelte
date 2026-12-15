@@ -182,19 +182,24 @@ let removalStarted = $derived(removalTaskId !== undefined);
 let removalTask = $derived(
   $gameRemovalTasks.find((task) => task.id === removalTaskId)
 );
+// Seen once, a task gone from a later list is over: a restarted host does
+// not list the old one's removals and finishes them in its leftover sweep.
+let removalSeen = $state(false);
+$effect(() => {
+  if (removalTask) removalSeen = true;
+});
+let removalOver = $derived(
+  removalStarted &&
+    (removalTask ? removalTask.status !== 'running' : removalSeen)
+);
 // Treat the confirm-click wait and the moment before the first progress
 // event lands as removing too, so Delete Game is never a silent no-op.
-let isRemoving = $derived(
-  removeBusy ||
-    (removalStarted && (!removalTask || removalTask.status === 'running'))
-);
+let isRemoving = $derived(removeBusy || (removalStarted && !removalOver));
 
 // Close the play page once the background deletion we started finishes;
 // the main process sends the completion/error notification.
 $effect(() => {
-  if (removalStarted && removalTask && removalTask.status !== 'running') {
-    exitPlayPage();
-  }
+  if (removalOver) exitPlayPage();
 });
 let dllOverridesCount = $derived.by(() => {
   const dllOverrides = Array.isArray(formData.dllOverrides)

@@ -1,6 +1,6 @@
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import type { AppEvent, LibraryChange, Prompt } from '@ogi-sdk/protocol';
-import { keepWatching, ogi } from '@/frontend/lib/core/ogi';
+import { hostToken, keepWatching, ogi } from '@/frontend/lib/core/ogi';
 import { addonUpdates, gamesLaunched } from '@/frontend/store.svelte';
 
 /**
@@ -58,16 +58,24 @@ const onLibraryChange = (change: LibraryChange): void => {
     emit('game:exit', { id: change.appID, managed: change.managed });
 };
 
+/** The host the last snapshot came from. */
+let syncedHost: string | undefined;
+
 /**
  * A (re)connect's snapshot: the host may have restarted, or games exited
  * while the feed was down, so `gamesLaunched` follows what really runs. A
- * game gone since gets the exit (and session end) its lost events would
- * have brought, so a hidden shortcut window comes back or closes. A launch
- * still being set up on this host is left to its own events.
+ * game gone since gets the exit its lost events would have brought, so a
+ * hidden shortcut window comes back. Its session is only known to be over
+ * when the host restarted (a quit waits for post hooks); otherwise
+ * `GameSessionEnded` still comes once they finish. A launch still being set
+ * up on this host is left to its own events.
  */
 const syncRunning = (): void => {
   ogi.library.running().then(
     (running) => {
+      const host = hostToken();
+      const restarted = syncedHost !== undefined && syncedHost !== host;
+      syncedHost = host;
       const live = new Set(running.map(String));
       const exited: number[] = [];
       gamesLaunched.update((games) => {
@@ -81,7 +89,7 @@ const syncRunning = (): void => {
       });
       for (const id of exited) {
         emit('game:exit', { id });
-        emit('game:session-ended', { id });
+        if (restarted) emit('game:session-ended', { id });
       }
     },
     () => {}

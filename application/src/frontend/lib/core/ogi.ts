@@ -2,6 +2,10 @@ import { OGIClient, type ProtocolError } from '@ogi-sdk/client-kit';
 import { Effect } from 'effect';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 
+let token: string | undefined;
+/** The token of the host last connected to; each host start makes a new one. */
+export const hostToken = (): string | undefined => token;
+
 /**
  * The renderer's connection to core: the same live `OGIClient` any other
  * frontend uses. It reconnects by itself and its watches resubscribe, so
@@ -9,13 +13,13 @@ import { electronRpc } from '@/frontend/lib/electron-rpc';
  * attempt; null means the server is still starting (it waits on addons).
  */
 export const ogi: OGIClient = OGIClient.live({
-  credentials: electronRpc.app
-    .clientConnection()
-    .pipe(
-      Effect.flatMap((info) =>
-        info ? Effect.succeed(info) : Effect.fail('not ready')
-      )
-    ),
+  credentials: electronRpc.app.clientConnection().pipe(
+    Effect.flatMap((info) => {
+      if (!info) return Effect.fail('not ready');
+      token = info.token;
+      return Effect.succeed(info);
+    })
+  ),
   retryDelay: '500 millis',
 });
 

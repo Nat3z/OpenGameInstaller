@@ -199,6 +199,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       const store = yield* DownloadStore;
       const engines = yield* Engines;
       const files = yield* SetupFiles;
+      const library = yield* Library;
       const fibers = yield* FiberMap.make<string>();
       // Runs before the fibers are interrupted: a shutdown leaves engines to
       // their own finalizers, which keep partial files for the next start.
@@ -494,6 +495,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
        */
       const discardWritten = (latest: DownloadRecord) =>
         Effect.gen(function* () {
+          const installed = yield* installedFolder(latest);
           // While an update is pending its targets may still be the installed
           // files. The engine owns its partials. After setup the game itself
           // is installed and cancellation only stops redistributables.
@@ -505,7 +507,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             : [
                 ...latest.files.map((file) => file.path),
                 ...(latest.extracted ? [latest.extracted] : []),
-              ].filter((path) => !holdsInstall(path, latest));
+              ].filter((path) => !holdsInstall(path, latest, installed));
           const folder = latest.files[0]?.path;
           if (isLocalTorrent(latest) && folder) yield* engines.release(folder);
           if (owned.length > 0) yield* files.remove(owned).pipe(Effect.ignore);
@@ -579,8 +581,17 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             ? folderOf(archive)
             : archive.replace(ARCHIVE_SUFFIX, '');
           // Saved first: a cancel mid-extraction removes the half-written
-          // folder, which would otherwise block an update's restore.
-          if (!beside) yield* save({ ...record, extracted: output });
+          // folder, which would otherwise block an update's restore. Only a
+          // folder this extraction creates: one already there (the installed
+          // game, when the archive is named after it) is merged into, never
+          // removed. A resumed extraction keeps the earlier attempt's claim.
+          const fresh =
+            !beside &&
+            (record.extracted === output ||
+              !(yield* files
+                .exists(output)
+                .pipe(Effect.orElseSucceed(() => true))));
+          if (fresh) yield* save({ ...record, extracted: output });
           // Extraction fails transiently while antivirus scans the archive.
           const extracted = yield* files
             .extract(record.id, archive, output)
@@ -598,7 +609,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             record: {
               ...record,
               path: `${root.replace(/[/\\]+$/, '')}/`,
-              extracted: beside ? undefined : output,
+              extracted: fresh ? output : undefined,
               step: 'setup' as const,
             },
             archive,
@@ -680,18 +691,34 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           return result.staged ? folder : undefined;
         });
 
-      /**
-       * Whether removing `path` would take an update's installed game (or its
-       * staged backup) with it: the same folder, or one that contains it.
-       */
-      const holdsInstall = (path: string, record: DownloadRecord) => {
-        if (!record.update) return false;
-        const folder = (record.staged ?? folderOf(record.path)).replace(
-          /[/\\]+$/,
-          ''
+      /** The library's folder for the record's game, if it has one. */
+      const installedFolder = (record: DownloadRecord) =>
+        library.get(record.appID).pipe(
+          Effect.map((info) => info?.cwd || undefined),
+          Effect.orElseSucceed(() => undefined)
         );
-        const target = path.replace(/[/\\]+$/, '');
-        return folder === target || folder.startsWith(`${target}/`);
+
+      /**
+       * Whether removing `path` would take an installed game with it (the
+       * library's folder for it, or an update's folder or staged backup):
+       * the same folder, or one that contains it.
+       */
+      const holdsInstall = (
+        path: string,
+        record: DownloadRecord,
+        installed: string | undefined
+      ) => {
+        const normal = (folder: string) =>
+          folder.replace(/\\/g, '/').replace(/\/+$/, '');
+        const target = normal(path);
+        return [
+          record.update ? (record.staged ?? folderOf(record.path)) : undefined,
+          installed,
+        ].some((folder) => {
+          if (!folder) return false;
+          const held = normal(folder);
+          return held === target || held.startsWith(`${target}/`);
+        });
       };
 
       /**

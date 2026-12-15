@@ -275,6 +275,10 @@ export const nativeSetup = (
             fsTry(target, () => rm(target, { recursive: true, force: true }))
           )
         ),
+      exists: (path) =>
+        Effect.flatMap(guard(path), (target) =>
+          fsTry(target, () => exists(target))
+        ),
       contentRoot: (directory) =>
         Effect.gen(function* () {
           let current = (yield* guard(directory)).replace(/[/\\]+$/, '');

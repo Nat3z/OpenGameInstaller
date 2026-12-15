@@ -71,6 +71,8 @@ type Options = {
   records?: DownloadRecord[];
   /** The files debrid hands back (default: one `game.zip`). */
   debridFiles?: string[];
+  /** Paths already on disk before the download. */
+  existing?: string[];
 };
 
 const harness = (options: Options = {}) => {
@@ -163,6 +165,7 @@ const harness = (options: Options = {}) => {
         }),
       discardOldFiles: (folder) =>
         Effect.sync(() => void calls.push(`discard:${folder}`)),
+      exists: (path) => Effect.succeed((options.existing ?? []).includes(path)),
       contentRoot: (directory) => Effect.succeed(`${directory}/Game`),
       // Resolved like a Windows host would: its own separators, not the
       // record's.
@@ -533,6 +536,47 @@ describe('pipeline', () => {
     const stuck = await cancelMidExtract({ revertFails: true });
     expect(stuck.h.saved.get(stuck.id)?.error).toContain('old_files');
     await stuck.h.runtime.dispose();
+
+    // The archive is named after the installed game's folder (`game.zip` →
+    // `game/`), so extraction merges into the live install: it stays.
+    const merged = await cancelMidExtract({ existing: ['/dl/Game/game'] });
+    expect(
+      merged.h.calls.some(
+        (call) => call.startsWith('remove:') && call.includes('/dl/Game/game')
+      )
+    ).toBe(false);
+    expect(merged.h.calls).toContain('revert:/dl/Game');
+    await merged.h.runtime.dispose();
+  });
+
+  test("cancelling never removes the library's folder for the game", async () => {
+    // A fresh download of an installed game, extracting over its folder.
+    const h = harness({
+      torrents: 'torbox',
+      hold: { extract: Effect.runSync(Deferred.make<void>()) },
+    });
+    h.library.set(7, {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game/game/Inner',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await h.until(id, (d) => d.status === 'extracting');
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    expect(
+      h.calls.some(
+        (call) => call.startsWith('remove:') && call.includes('/dl/Game/game')
+      )
+    ).toBe(false);
+    await h.runtime.dispose();
   });
 
   test('a mismatched update keeps its backup; dismissing restores it', async () => {

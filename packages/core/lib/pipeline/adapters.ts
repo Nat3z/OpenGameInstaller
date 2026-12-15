@@ -165,6 +165,8 @@ export type SetupFilesShape = {
   readonly discardOldFiles: (
     directory: string
   ) => Effect.Effect<void, FileSystemError>;
+  /** Whether anything (a file, folder or link) is at `path`. */
+  readonly exists: (path: string) => Effect.Effect<boolean, FileSystemError>;
   /** Descends through folders with a single child folder. */
   readonly contentRoot: (
     directory: string

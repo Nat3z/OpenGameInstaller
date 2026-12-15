@@ -373,7 +373,15 @@ class TorrentJob {
         retryable: true,
       };
       if (!this.seeding) await this.client.halt().catch(() => {});
-    } else await this.client.remove().catch(() => {});
+    } else {
+      // What it had started writing, the only part a failure may delete.
+      if (outcome._tag === 'Failed')
+        outcome = {
+          ...outcome,
+          entries: await this.client.files().then(topEntries, () => []),
+        };
+      await this.client.remove().catch(() => {});
+    }
     // No-op once completed: a seed's end is not the download's outcome.
     this.downloaded.resolve(outcome);
   }

@@ -44,7 +44,8 @@ export type FileJob = {
  * How an engine's download ended. Progress arrives through `Downloads`. A
  * `retryable` failure (a dropped connection, an overloaded server) parks to
  * resume later; any other (a 404, a dead link) can never succeed. A local
- * torrent names the `entries` it wrote at the top of its folder.
+ * torrent names the `entries` it wrote at the top of its folder (a failed
+ * one, those it had started writing).
  */
 export type EngineOutcome =
   | { readonly _tag: 'Completed'; readonly entries?: readonly string[] }
@@ -52,6 +53,7 @@ export type EngineOutcome =
       readonly _tag: 'Failed';
       readonly error: string;
       readonly retryable: boolean;
+      readonly entries?: readonly string[];
     }
   | { readonly _tag: 'Cancelled' };
 

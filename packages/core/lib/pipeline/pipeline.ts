@@ -457,7 +457,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       /**
        * Starts an engine for card `id` and waits for it to end. A shutdown
        * leaves a `resumable` engine to its own finalizer (it keeps its part
-       * files for the next start); any other interrupt cancels it.
+       * files for the next start); any other interrupt cancels it. One that
+       * will not start (a bad magnet, a path outside the roots) fails for
+       * good, having written nothing.
        */
       const transferOn = (
         id: string,
@@ -470,7 +472,16 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
         // stops the engine.
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
-            const started = yield* start;
+            const attempt = yield* Effect.either(start);
+            if (attempt._tag === 'Left') {
+              const failed: EngineOutcome = {
+                _tag: 'Failed',
+                error: attempt.left.message,
+                retryable: false,
+              };
+              return failed;
+            }
+            const started = attempt.right;
             // From here the engine's progress shows on this card.
             yield* downloads.alias(started.id, id);
             return yield* restore(started.done).pipe(
@@ -864,14 +875,26 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               yield* log(record.id, `Failed: ${outcome.error}`);
               yield* notify('error', outcome.error);
               const latest = records.get(record.id) ?? record;
-              // A local torrent writes into its folder as it goes. The HTTP
-              // engine (debrid links too) only swaps its targets in once all
-              // of them arrived, so files already there are not its own.
-              if (isLocalTorrent(latest)) yield* discardWritten(latest);
-              else {
-                yield* engines.discard(latest.files);
-                yield* settle(latest);
-              }
+              // A local torrent writes into its folder as it goes, so only
+              // the entries it reports are its own (none: it never started,
+              // and the folder may be another card's). An update's are the
+              // installed game's too. The HTTP engine (debrid links too) only
+              // swaps its targets in once all of them arrived, so files
+              // already there are not its own.
+              if (isLocalTorrent(latest)) {
+                const folder = folderOf(latest.files[0]?.path ?? '');
+                const installed = yield* installedFolder(latest);
+                const written = latest.update
+                  ? []
+                  : (outcome.entries ?? [])
+                      .map((entry) => `${folder}/${entry}`)
+                      .filter((path) => !holdsInstall(path, latest, installed));
+                if (written.length > 0) {
+                  yield* engines.release(latest.files[0]?.path ?? folder);
+                  yield* files.remove(written).pipe(Effect.ignore);
+                }
+              } else yield* engines.discard(latest.files);
+              yield* settle(latest);
               return yield* downloads.report(record.id, {
                 status: 'error',
                 error: outcome.error,
@@ -1111,13 +1134,6 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               id,
               transferOn(id, engines.direct(input.files), false)
             ).pipe(
-              Effect.catchAll((error) =>
-                Effect.succeed<EngineOutcome>({
-                  _tag: 'Failed',
-                  error: error.message,
-                  retryable: false,
-                })
-              ),
               // A cancel removes the card itself (`cancel` below).
               Effect.tap((outcome) =>
                 outcome._tag === 'Completed'

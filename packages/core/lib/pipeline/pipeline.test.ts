@@ -71,6 +71,8 @@ type Options = {
   records?: DownloadRecord[];
   /** The files debrid hands back (default: one `game.zip`). */
   debridFiles?: string[];
+  /** The torrent engine refuses to start (a bad magnet, say). */
+  torrentRefuses?: string;
   /** Paths already on disk before the download. */
   existing?: string[];
 };
@@ -121,10 +123,14 @@ const harness = (options: Options = {}) => {
             };
           }),
         torrent: (kind: string, _link: string, folder: string) =>
-          Effect.sync(() => {
-            calls.push(`torrent:${kind}:${folder}`);
-            return { id: `engine-${++engineCount}`, done: engineDone() };
-          }),
+          options.torrentRefuses
+            ? Effect.fail(
+                new DownloadError({ message: options.torrentRefuses })
+              )
+            : Effect.sync(() => {
+                calls.push(`torrent:${kind}:${folder}`);
+                return { id: `engine-${++engineCount}`, done: engineDone() };
+              }),
         cancel: (id: string) => Effect.sync(() => calls.push(`cancel:${id}`)),
         discard: (files: readonly { path: string }[]) =>
           Effect.sync(() =>
@@ -771,9 +777,14 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
-  test('a local torrent failing for good removes what it wrote', async () => {
+  test('a local torrent failing for good removes only what it wrote', async () => {
     const h = harness({
-      engine: { _tag: 'Failed', error: 'bad torrent', retryable: false },
+      engine: {
+        _tag: 'Failed',
+        error: 'bad torrent',
+        retryable: false,
+        entries: ['Game.v1.0-GROUP'],
+      },
     });
     const id = await h.pipeline((p) =>
       p.enqueue({ appID: 7, request: magnet })
@@ -781,7 +792,36 @@ describe('pipeline', () => {
     await h.until(id, (d) => d.status === 'error');
     const release = h.calls.indexOf('release:/dl/Game/');
     expect(release).toBeGreaterThan(-1);
-    expect(release).toBeLessThan(h.calls.indexOf('remove:/dl/Game/'));
+    expect(release).toBeLessThan(
+      h.calls.indexOf('remove:/dl/Game/Game.v1.0-GROUP')
+    );
+    expect(h.calls).not.toContain('remove:/dl/Game/');
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+
+    // One that never started (a .torrent 404) wrote nothing to remove.
+    const unstarted = harness({
+      engine: { _tag: 'Failed', error: 'HTTP 404', retryable: false },
+    });
+    const again = await unstarted.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await unstarted.until(again, (d) => d.status === 'error');
+    expect(unstarted.calls.some((call) => call.startsWith('remove:'))).toBe(
+      false
+    );
+    expect(unstarted.saved.size).toBe(0);
+    await unstarted.runtime.dispose();
+  });
+
+  test('a torrent that will not start fails for good without deleting', async () => {
+    const h = harness({ torrentRefuses: 'already downloading' });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    const card = await h.until(id, (d) => d.status === 'error');
+    expect(card.error).toContain('already downloading');
+    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
     expect(h.saved.size).toBe(0);
     await h.runtime.dispose();
   });

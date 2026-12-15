@@ -23,6 +23,16 @@ import { Settings, SettingsLive } from '../lib/settings-service.js';
 
 export { Database, Settings };
 
+/**
+ * The drizzle migrations: OGI_MIGRATIONS, else the app's own folder, else
+ * the copy a compiled host embeds beside its entry (`build-host.ts`).
+ */
+const migrationsFolder = (): string => {
+  if (process.env.OGI_MIGRATIONS) return process.env.OGI_MIGRATIONS;
+  const source = join(import.meta.dir, '../../drizzle');
+  return existsSync(source) ? source : join(import.meta.dir, 'drizzle');
+};
+
 const downloadStore = Layer.effect(
   DownloadStore,
   Effect.map(Database, ({ downloads, failedSetups, settings }) => ({
@@ -163,10 +173,7 @@ export const storage = (
           client.exec(
             'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000'
           );
-          const db = new AppDatabase(
-            drizzle(client),
-            process.env.OGI_MIGRATIONS ?? join(import.meta.dir, '../../drizzle')
-          );
+          const db = new AppDatabase(drizzle(client), migrationsFolder());
           prepareProfile(directory, db);
           return db;
         },

@@ -3,8 +3,10 @@
  *   bun scripts/build-host.ts [bun-linux-x64 | bun-windows-x64 | bun-darwin-arm64 ...]
  * Native addons loaded by a relative `require` lose their path once bundled,
  * so they are pointed at their absolute path and embedded in the binary.
+ * The drizzle migrations are embedded too, at `drizzle/` (see storage.ts).
  * With OGI_HOST_PREBUILT set, an existing binary is kept (CI builds it first).
  */
+import { readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { BunPlugin } from 'bun';
 
@@ -45,9 +47,18 @@ if (process.env.OGI_HOST_PREBUILT && (await Bun.file(outfile).exists())) {
   process.exit(0);
 }
 
+const app = join(import.meta.dir, '..');
+const migrations = readdirSync(join(app, 'drizzle'), { recursive: true })
+  .map(String)
+  .filter((file) => /\.(sql|json)$/.test(file))
+  .map((file) => join(app, 'drizzle', file));
 const result = await Bun.build({
-  entrypoints: [join(import.meta.dir, '../src/bun/main.ts')],
+  entrypoints: [join(app, 'src/bun/main.ts'), ...migrations],
   compile: { target, outfile },
+  // Embedded under their own path, so the host reads `drizzle/` as a folder.
+  root: app,
+  naming: { asset: '[dir]/[name].[ext]' },
+  loader: { '.sql': 'file', '.json': 'file' },
   minify: true,
   sourcemap: 'linked',
   plugins: [embedNative],

@@ -477,8 +477,10 @@ export const addonRuntime = (directory: string) =>
       });
       const closeAll = Effect.suspend(() => Scope.close(processes, Exit.void));
       const devSecrets = new Set(dev?.addons.map(({ secret }) => secret));
-      // `closeAll`, then a (bounded) wait for their sockets to close: an
-      // addon starting again before then is turned away as a duplicate id.
+      // `closeAll` and a fresh scope in one step, then a (bounded) wait for
+      // their sockets to close: an addon starting again before then is turned
+      // away as a duplicate id. Swapping first means a wait cut short (a
+      // client gone) never leaves the restart a closed scope.
       const stopAll = Effect.suspend(() => {
         const old = [...server.getConnections()].filter(
           (connection) =>
@@ -493,7 +495,15 @@ export const addonRuntime = (directory: string) =>
           }),
           Effect.timeoutOption('5 seconds')
         );
-        return Effect.zipRight(closeAll, closed);
+        const swap = Effect.uninterruptible(
+          Effect.zipRight(
+            closeAll,
+            Effect.map(Scope.make(), (next) => {
+              processes = next;
+            })
+          )
+        );
+        return Effect.zipRight(swap, closed);
       });
       const lane = yield* Effect.makeSemaphore(1);
       // The restart runs in its own fiber: as a finalizer it would be
@@ -507,7 +517,6 @@ export const addonRuntime = (directory: string) =>
       const stopped = <A, E>(effect: Effect.Effect<A, E>) =>
         Effect.gen(function* () {
           yield* stopAll;
-          processes = yield* Scope.make();
           return yield* effect;
         }).pipe(Effect.ensuring(restartAll));
       const whileStopped = <A, E>(effect: Effect.Effect<A, E>) =>

@@ -76,9 +76,12 @@ onMount(() => {
             }
           });
         }
-        setTimeout(() => {
-          updateConfig();
-        }, 100);
+        // Without a template there is nothing to validate, and configuring
+        // `{}` would overwrite the stored values.
+        if (addon.configTemplate)
+          setTimeout(() => {
+            updateConfig();
+          }, 100);
       }
     })
     .catch((error) => {

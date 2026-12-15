@@ -36,6 +36,7 @@ import {
   FiberSet,
   Layer,
   Option,
+  Schedule,
   Schema,
   Scope,
   Stream,
@@ -474,14 +475,41 @@ export const addonRuntime = (directory: string) =>
         yield* events.publish({ _tag: 'AddonsStarted' });
         yield* events.publish({ _tag: 'AddonManifestsReady' });
       });
-      const stopAll = Effect.suspend(() => Scope.close(processes, Exit.void));
+      const closeAll = Effect.suspend(() => Scope.close(processes, Exit.void));
+      const devSecrets = new Set(dev?.addons.map(({ secret }) => secret));
+      // `closeAll`, then a (bounded) wait for their sockets to close: an
+      // addon starting again before then is turned away as a duplicate id.
+      const stopAll = Effect.suspend(() => {
+        const old = [...server.getConnections()].filter(
+          (connection) =>
+            connection.addonInfo && !devSecrets.has(connection.secret ?? '')
+        );
+        const closed = Effect.sync(() =>
+          old.some((connection) => server.getConnections().has(connection))
+        ).pipe(
+          Effect.repeat({
+            while: (open) => open,
+            schedule: Schedule.spaced('50 millis'),
+          }),
+          Effect.timeoutOption('5 seconds')
+        );
+        return Effect.zipRight(closeAll, closed);
+      });
       const lane = yield* Effect.makeSemaphore(1);
+      // The restart runs in its own fiber: as a finalizer it would be
+      // uninterruptible, so a connect timeout could never fire, and a caller
+      // already interrupted (a client gone) must still get its addons back.
+      const scope = yield* Effect.scope;
+      const restartAll = Effect.forkIn(
+        Effect.interruptible(startAll),
+        scope
+      ).pipe(Effect.flatMap(Fiber.await));
       const stopped = <A, E>(effect: Effect.Effect<A, E>) =>
         Effect.gen(function* () {
           yield* stopAll;
           processes = yield* Scope.make();
           return yield* effect;
-        }).pipe(Effect.ensuring(startAll));
+        }).pipe(Effect.ensuring(restartAll));
       const whileStopped = <A, E>(effect: Effect.Effect<A, E>) =>
         lane.withPermits(1)(stopped(effect));
       const whileStoppedIf = <A, E>(
@@ -494,7 +522,7 @@ export const addonRuntime = (directory: string) =>
           )
         );
       const restart = whileStopped(Effect.void);
-      yield* Effect.addFinalizer(() => stopAll);
+      yield* Effect.addFinalizer(() => closeAll);
       // In the background: a restored addon's setup (`bun install`) can take
       // minutes, and the host must publish its endpoint long before. The lane
       // queues updates and restarts behind it.

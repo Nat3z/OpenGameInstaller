@@ -165,10 +165,13 @@ const run = Effect.gen(function* () {
   });
   // Post-launch hooks back up saves; the desktop shell waits 30s before
   // killing the host, so they get most of that.
-  yield* Context.get(services, Launcher).idle.pipe(
-    Effect.timeout('25 seconds'),
-    Effect.ignore
+  const idle = yield* Context.get(services, Launcher).idle.pipe(
+    Effect.timeoutOption('25 seconds')
   );
+  if (Option.isNone(idle))
+    console.error(
+      'Post-launch hooks were still running after 25s; stopping anyway, so a save backup may be incomplete.'
+    );
 });
 
 const exit = await Effect.runPromiseExit(Effect.scoped(run));

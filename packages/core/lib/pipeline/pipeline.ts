@@ -146,21 +146,27 @@ const PAYLOAD: Record<'7z' | 'tar', RegExp> = {
   tar: /\.(?:tar(?:\.(?:gz|xz|bz2))?|tgz|txz|tbz2)$/i,
 };
 
-/** One name for every volume of a split archive (`a.7z.002` → `a.7z`). */
+/**
+ * One name for every volume of a split archive (`a.7z.002` → `a.7z`). Base
+ * names only: a record's files share one folder, and the host's resolved
+ * archive path may use other separators than the record's.
+ */
 const volumeKey = (path: string): string =>
-  path
+  nameOf(path)
     .replace(/\.(?:part\d+\.rar|r\d{2,3}|rar)$/i, '.rar')
     .replace(/\.7z(?:\.\d{3})?$/i, '.7z')
     .replace(/\.(?:z\d{2}|zip)$/i, '.zip');
 
 /** The downloaded volumes of the archive extraction started from. */
 const volumesOf = (record: DownloadRecord, archive: string): string[] => [
-  ...new Set([
-    archive,
-    ...record.files
-      .map((file) => file.path)
-      .filter((path) => volumeKey(path) === volumeKey(archive)),
-  ]),
+  archive,
+  ...record.files
+    .map((file) => file.path)
+    .filter(
+      (path) =>
+        volumeKey(path) === volumeKey(archive) &&
+        nameOf(path) !== nameOf(archive)
+    ),
 ];
 
 const archiveOf = (step: PipelineStep): ArchiveKind | undefined =>

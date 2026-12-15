@@ -155,8 +155,17 @@ const harness = (options: Options = {}) => {
       discardOldFiles: (folder) =>
         Effect.sync(() => void calls.push(`discard:${folder}`)),
       contentRoot: (directory) => Effect.succeed(`${directory}/Game`),
-      findArchive: (path, kind) =>
-        Effect.succeed(kind === 'zip' ? `${path}/game.zip` : null),
+      // Resolved like a Windows host would: its own separators, not the
+      // record's.
+      findArchive: (path, kind) => {
+        if (kind === 'zip') return Effect.succeed(`${path}/game.zip`);
+        const name = (options.debridFiles ?? [])
+          .filter((file) => file.includes(`.${kind}`))
+          .sort()[0];
+        return Effect.succeed(
+          name ? `${path.replaceAll('/', '\\')}\\${name}` : null
+        );
+      },
       extract: (_, archive, output) =>
         Effect.sync(() => {
           calls.push(`extract:${archive}`);
@@ -374,12 +383,13 @@ describe('pipeline', () => {
       );
       await h.until(id, (d) => d.status === 'completed');
       const paths = parts.map((name) => `/dl/Game/${name}`);
+      const archive = `\\dl\\Game\\${parts[0]}`;
       expect(h.calls).toEqual([
         'debrid:realdebrid',
         `direct:${paths.join(',')}`,
-        `extract:${paths[0]}`,
-        `remove:${paths.join(',')}`,
-        'setup:/dl/Game/game/Game/',
+        `extract:${archive}`,
+        `remove:${[archive, ...paths.slice(1)].join(',')}`,
+        'setup:\\dl\\Game\\game/Game/',
         'install:Game',
       ]);
       await h.runtime.dispose();

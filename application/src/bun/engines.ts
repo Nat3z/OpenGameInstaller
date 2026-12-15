@@ -217,7 +217,8 @@ class Transfer {
    * splicing two versions together. Within this call (a pause, a retry) a
    * server that sends no validator still resumes, as long as its
    * Content-Range names the size first seen. A server that ignores the range
-   * sends the whole file, which replaces the part. Dropped connections and
+   * sends the whole file, which replaces the part; one that sends only part
+   * of the rest gets asked for the remainder. Dropped connections and
    * overloaded servers are retried with backoff. A `limit` (bytes per
    * second) paces the reads.
    */
@@ -286,15 +287,20 @@ class Transfer {
         )
           throw new Error('Unexpected HTTP content encoding');
         let size: number;
+        /** Where this response's bytes end (0: wherever the body does). */
+        let end = 0;
         if (response.status === 206) {
           const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
             response.headers.get('Content-Range') ?? ''
           );
+          // Any range from the offset asked for will do: a server may send
+          // less than the rest, and the next request continues from there.
           if (
             !range ||
             !headers.has('Range') ||
             Number(range[1]) !== received ||
-            Number(range[2]) + 1 !== Number(range[3])
+            Number(range[2]) < received ||
+            Number(range[2]) >= Number(range[3])
           )
             throw new Error('Unexpected HTTP download range');
           // A server that skipped If-Range still names the file it sent;
@@ -309,9 +315,11 @@ class Transfer {
             continue;
           }
           size = Number(range[3]);
+          end = Number(range[2]) + 1;
         } else if (response.status === 200) {
           if (received) await restart();
           size = Number(response.headers.get('Content-Length'));
+          end = size;
         } else if (response.status === 416 && received) {
           // The part holds the whole file only if the server still names
           // the same one; a matching length alone proves nothing.
@@ -376,6 +384,8 @@ class Transfer {
           });
           if (done) break;
           request.signal.throwIfAborted();
+          if (end && received + chunk.length > end)
+            throw new Error('HTTP download is longer than its range');
           let offset = 0;
           while (offset < chunk.length) {
             const { bytesWritten } = await output.write(
@@ -409,8 +419,10 @@ class Transfer {
           }
         }
         request.signal.throwIfAborted();
-        if (size && received !== size)
+        if (end && received !== end)
           throw new Transient('Incomplete HTTP download');
+        // A partial range: ask for what is left.
+        if (size && received < size) continue;
         await progress(0, 1);
         return received;
       } catch (error) {

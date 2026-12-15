@@ -96,6 +96,55 @@ for (const ranges of [true, false])
     finished(target);
   });
 
+test('a server sending partial ranges is asked for the rest until done', async () => {
+  const target = leftover(ETAG);
+  const seen: string[] = [];
+  const CHUNK = 2500;
+  server = Bun.serve({
+    port: 0,
+    fetch: (request) => {
+      const from = Number(
+        /^bytes=(\d+)-$/.exec(request.headers.get('Range') ?? '')?.[1]
+      );
+      seen.push(String(from));
+      // Spec-legal: fewer bytes than asked for, the range saying which.
+      const end = Math.min(from + CHUNK, body.length) - 1;
+      return new Response(body.subarray(from, end + 1), {
+        status: 206,
+        headers: {
+          ETag: ETAG,
+          'Content-Range': `bytes ${from}-${end}/${body.length}`,
+        },
+      });
+    },
+  });
+  expect(
+    await download(`http://127.0.0.1:${server.port}/game.bin`, target)
+  ).toEqual({ _tag: 'Completed' });
+  expect(seen).toEqual(['4000', '6500', '9000']);
+  finished(target);
+});
+
+test('a range whose body runs past its end fails', async () => {
+  const target = leftover(ETAG);
+  server = Bun.serve({
+    port: 0,
+    fetch: () =>
+      new Response(body.subarray(4000), {
+        status: 206,
+        headers: {
+          ETag: ETAG,
+          'Content-Range': `bytes 4000-4999/${body.length}`,
+        },
+      }),
+  });
+  const outcome = await download(
+    `http://127.0.0.1:${server.port}/game.bin`,
+    target
+  );
+  expect(outcome._tag).toBe('Failed');
+});
+
 test('a part of a file that changed starts over', async () => {
   // Same length as the new file's prefix, different version.
   const target = leftover('"v1"');

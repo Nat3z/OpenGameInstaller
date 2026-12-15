@@ -6,7 +6,7 @@
  * The drizzle migrations are embedded too, at `drizzle/` (see storage.ts).
  * With OGI_HOST_PREBUILT set, an existing binary is kept (CI builds it first).
  */
-import { readdirSync } from 'node:fs';
+import { readdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { BunPlugin } from 'bun';
 
@@ -28,6 +28,14 @@ const embedNative: BunPlugin = {
       contents: 'module.exports = {};',
       loader: 'js',
     }));
+    // Migrations are embedded as files, not bundled as modules.
+    build.onLoad(
+      { filter: /[\\/]drizzle[\\/].*\.(sql|json)$/ },
+      async (args) => ({
+        contents: new Uint8Array(await Bun.file(args.path).arrayBuffer()),
+        loader: 'file',
+      })
+    );
     build.onLoad(
       {
         filter: /node-datachannel[\\/]dist[\\/].*node-datachannel\.(mjs|cjs)$/,
@@ -58,7 +66,6 @@ const result = await Bun.build({
   // Embedded under their own path, so the host reads `drizzle/` as a folder.
   root: app,
   naming: { asset: '[dir]/[name].[ext]' },
-  loader: { '.sql': 'file', '.json': 'file' },
   minify: true,
   sourcemap: 'linked',
   plugins: [embedNative],
@@ -67,4 +74,8 @@ if (!result.success) {
   for (const log of result.logs) console.error(log);
   process.exit(1);
 }
+// Each embedded migration also gets an empty sourcemap; only main's is real.
+for (const file of readdirSync(dirname(outfile)))
+  if (file.endsWith('.js.map') && file !== 'main.js.map')
+    rmSync(join(dirname(outfile), file));
 console.log(`Built build/host/${exe} for ${target}`);

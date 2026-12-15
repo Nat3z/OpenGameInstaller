@@ -391,17 +391,19 @@ export default function DevCommand({
     // tag is only a guess, checked against the app's /health below
     const known: boolean | undefined = yield* launch.hasHost(tag);
     const hosted: boolean = known ?? hostsOwnAddonServer(tag);
-    if (hosted) {
-      // the app's host binds `port`; anything already on it (e.g. a running
-      // desktop app) would get the addon instead
-      yield* Effect.async<void, Error>((resume) => {
+    const portFree: Effect.Effect<void, Error> = Effect.async<void, Error>(
+      (resume) => {
         const probe = createServer()
           .once('error', () =>
             resume(Effect.fail(new Error(`Port ${port} is already in use`)))
           )
           .listen(port, () => probe.close(() => resume(Effect.void)));
-      });
-    } else yield* serveAddons;
+      }
+    );
+    // the app's host binds `port`; anything already on it (e.g. a running
+    // desktop app) would get the addon instead
+    if (hosted) yield* portFree;
+    else yield* serveAddons;
 
     views.show('addon');
     // closing the gui stops the addon and ends dev; interrupting it kills the gui
@@ -435,7 +437,8 @@ export default function DevCommand({
 
     // addons dial once and don't retry, so wait until the host is listening.
     // A guessed host that stays silent is most likely an older app after
-    // all, so ogi serves the addons itself, as it does for those.
+    // all, so ogi serves the addons itself, as it does for those, but only
+    // while the port is still free (a slow host may have bound it after all).
     if (hosted) {
       const healthy: Effect.Effect<void, Error> = Effect.tryPromise(() =>
         fetch(`http://127.0.0.1:${port}/health`).then((response) => {
@@ -454,7 +457,7 @@ export default function DevCommand({
           Effect.catchAll(() =>
             Console.warn(
               `No Bun host answered on port ${port}; serving addons from ogi instead.`
-            ).pipe(Effect.andThen(serveAddons))
+            ).pipe(Effect.andThen(portFree), Effect.andThen(serveAddons))
           )
         );
       else

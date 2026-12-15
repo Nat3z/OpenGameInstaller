@@ -15,8 +15,13 @@ import { supportsStorefront } from '@/lib/storefronts';
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 
 let updateCheckRunId = 0;
-/** The host last swept; a reconnect to the same one keeps its badges. */
+/**
+ * The host last swept to the end; a reconnect to the same one keeps its
+ * badges. One cut short by a dropped connection runs again.
+ */
 let sweptHost: string | undefined;
+/** Connection drops so far, so a sweep can tell it was cut short. */
+let drops: number = 0;
 /** A sweep is still listing addons, which waits for their startup. */
 let listing: boolean = false;
 
@@ -25,15 +30,16 @@ let listing: boolean = false;
 // progress (addons being set up) and restarts after that, unless a sweep's
 // list is still waiting on that same startup.
 ogi.connection.subscribe((status) => {
-  if (status !== 'connected' || hostToken() === sweptHost) return;
-  sweptHost = hostToken();
-  void onAddonManifestsReady();
+  if (status !== 'connected') drops++;
+  else if (hostToken() !== sweptHost) void onAddonManifestsReady();
 });
 document.addEventListener('addon-manifests-ready', () => {
   if (!listing) void onAddonManifestsReady();
 });
 
 async function onAddonManifestsReady() {
+  const host = hostToken();
+  const dropped = drops;
   listing = true;
   await runFrontendEffect(
     Effect.gen(function* () {
@@ -53,6 +59,7 @@ async function onAddonManifestsReady() {
         )
       );
       yield* checkForAppUpdates(connectedAddons);
+      if (drops === dropped) sweptHost = host;
     }).pipe(
       Effect.catchAll((error) =>
         logger.error(

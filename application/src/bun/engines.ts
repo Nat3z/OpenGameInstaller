@@ -49,7 +49,8 @@ export const partOf = (target: string): string =>
 
 /**
  * The part's ETag or Last-Modified, so a restart only resumes the same file,
- * then (on a second line) its size once whole, so a restart skips it.
+ * then (on a second line) the file's total size: a restart resumes a part
+ * with no validator only at that size, and skips one that is already whole.
  */
 export const identityOf = (target: string): string => `${partOf(target)}.id`;
 
@@ -224,13 +225,13 @@ class Transfer {
 
   /**
    * Fetches one file into `output`, continuing from what it already holds
-   * with a Range + If-Range request. The validator is saved at `identity`,
-   * so a part left by an earlier run with none starts over rather than
-   * splicing two versions together. Within this call (a pause, a retry) a
-   * server that sends no validator still resumes, as long as its
-   * Content-Range names the size first seen. A server that ignores the range
-   * sends the whole file, which replaces the part; one that sends only part
-   * of the rest gets asked for the remainder. Dropped connections and
+   * with a Range + If-Range request. The validator and total size are saved
+   * at `identity`. A server that sends no validator still resumes (a pause,
+   * a retry, a restart), as long as its Content-Range names the size first
+   * seen; a part with neither starts over rather than splicing two versions
+   * together. A server that ignores the range sends the whole file, which
+   * replaces the part; one that sends only part of the rest gets asked for
+   * the remainder. Dropped connections and
    * overloaded servers are retried with backoff. A `limit` (bytes per
    * second) paces the reads. A part an earlier run finished is not asked
    * for again: its link may have expired since.
@@ -256,7 +257,9 @@ class Transfer {
       (): string[] => []
     );
     let validator: string | null = saved?.trim() || null;
-    const identify = async (text: string) => {
+    /** Saves the validator and, once known, the total size. */
+    const identify = async (size: number) => {
+      const text = `${validator ?? ''}${size ? `\n${size}` : ''}`;
       const file = await openNoFollow(
         identity,
         fsConstants.O_WRONLY | fsConstants.O_TRUNC
@@ -265,7 +268,7 @@ class Transfer {
     };
     /** Marks the part whole and reports it done. */
     const finish = async () => {
-      await identify(`${validator ?? ''}\n${received}`);
+      await identify(received);
       this.sizes[index] = received;
       await this.report({
         progress: (index + 1) / count,
@@ -279,8 +282,8 @@ class Transfer {
       if (this.stop) throw new Error('Cancelled');
       return finish();
     }
-    /** The file's total size as this call first saw it (0: not yet known). */
-    let firstSize = 0;
+    /** The file's total size as first seen, by any run (0: not yet known). */
+    let firstSize = Number(whole) || 0;
     const restart = async () => {
       await output.truncate(0);
       received = 0;
@@ -293,7 +296,7 @@ class Transfer {
       while (this.paused) await this.paused.promise;
       if (this.stop) throw new Error('Cancelled');
       // Bytes of unknown origin (a part from an earlier run with no
-      // validator) can't be proven to belong to this file.
+      // validator or size) can't be proven to belong to this file.
       if (received && !validator && !firstSize) await restart();
       const request = new AbortController();
       this.request = request;

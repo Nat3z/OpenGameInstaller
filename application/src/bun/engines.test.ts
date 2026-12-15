@@ -292,6 +292,30 @@ test('a dropped download without a validator resumes within the transfer', async
   }
 });
 
+test('a part without a validator resumes after a restart at the same size', async () => {
+  const target = leftover(`\n${body.length}`);
+  const seen: (string | null)[] = [];
+  server = Bun.serve({
+    port: 0,
+    fetch: (request) => {
+      const range = request.headers.get('Range');
+      seen.push(range);
+      const from = Number(/^bytes=(\d+)-$/.exec(range ?? '')?.[1]);
+      return new Response(body.subarray(from), {
+        status: 206,
+        headers: {
+          'Content-Range': `bytes ${from}-${body.length - 1}/${body.length}`,
+        },
+      });
+    },
+  });
+  expect(
+    await download(`http://127.0.0.1:${server.port}/game.bin`, target)
+  ).toEqual({ _tag: 'Completed' });
+  expect(seen).toEqual(['bytes=4000-']);
+  finished(target);
+});
+
 test('only a trusted file may land outside the download roots', async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
   const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-elsewhere-')));

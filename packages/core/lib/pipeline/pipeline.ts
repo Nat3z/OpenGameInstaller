@@ -752,9 +752,11 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       const settle = (record: DownloadRecord) =>
         Effect.gen(function* () {
           if (yield* restoreOldFiles(record)) return yield* forget(record.id);
-          const message = `${record.request.name}'s old files could not be put back; they are still in old_files`;
+          const message = `${record.request.name}'s old files could not be put back; they are still in old_files. Remove it to try again.`;
           yield* notify('error', message);
-          yield* save({ ...record, error: message }).pipe(Effect.ignore);
+          yield* save({ ...record, error: message, unrestored: true }).pipe(
+            Effect.ignore
+          );
         });
 
       const setup = (record: DownloadRecord) =>
@@ -1075,6 +1077,11 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             const record = records.get(id);
             if (!record || record.error === undefined)
               return yield* failure(id, `No failed setup ${id}`);
+            if (record.unrestored)
+              return yield* failure(
+                id,
+                `${record.request.name} can't be retried: its old files are still in old_files. Remove it to put them back.`
+              );
             const next = yield* save({
               ...record,
               error: undefined,

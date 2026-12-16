@@ -289,6 +289,12 @@ export type DownloadRecord = {
    * update's staging keeps it, and setup starts from it.
    */
   readonly contents?: readonly string[];
+  /**
+   * Set once its `staged` backup would not move back: the record is only
+   * kept to restore it, so it can be dismissed (which tries again), never
+   * retried (a finished setup would discard the backup).
+   */
+  readonly unrestored?: true;
   readonly error?: string;
   readonly retryCount: number;
   readonly updatedAt: number;

@@ -611,6 +611,36 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test('an update whose backup would not move back can only be dismissed', async () => {
+    const h = harness({ setupVersion: '0.5', revertFails: true });
+    h.library.set(7, {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct, update: { version: '1.0' } })
+    );
+    await h.until(id, (d) => d.status === 'error');
+    // Giving up fails to restore the backup, so the record stays for it.
+    await h.pipeline((p) => p.dismiss(id));
+    expect(h.saved.get(id)?.error).toContain('old_files');
+    // A retry whose setup succeeded would discard the old install.
+    const refused = await h
+      .pipeline((p) => p.retry(id))
+      .catch((error: Error) => error);
+    expect((refused as Error).message).toContain('Remove it');
+    expect(h.calls.filter((call) => call.startsWith('setup'))).toHaveLength(1);
+    expect(h.calls).not.toContain('discard:/dl/Game');
+    await h.runtime.dispose();
+  });
+
   test('failed redistributables retry without setting up again', async () => {
     const h = harness({ redistFails: true });
     const id = await h.pipeline((p) =>

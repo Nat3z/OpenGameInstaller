@@ -105,6 +105,11 @@ export const reconnect = (
         return yield* Effect.fail(disconnected(reason));
       })
     ).pipe(
+      // A thrown bug (a bad frame, say) retries like a drop instead of
+      // ending the client for good.
+      Effect.catchAllDefect((defect) =>
+        Effect.fail(disconnected(`Connection failed: ${String(defect)}`))
+      ),
       Effect.tapError(({ message }) => {
         if (message === lastWarning) return Effect.void;
         lastWarning = message;

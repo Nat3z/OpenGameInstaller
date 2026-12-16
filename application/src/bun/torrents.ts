@@ -16,6 +16,7 @@ import type { Settings as SettingsRow } from '../lib/state';
 import { getTorrentInfoHash } from '../lib/torrent-hash';
 import { RETRY_STATUS, retryable, Transient } from './engines';
 import { type DownloadRoots, safePath } from './paths';
+import { withinShutdown } from './shutdown';
 
 /** WebTorrent client options; tests turn peer discovery off to stay offline. */
 export type WebTorrentOptions = WebTorrent.Options & {
@@ -314,9 +315,14 @@ class TorrentJob {
     try {
       while (!this.stop) {
         // An unreachable client (qBittorrent restarting) is worth a resume.
-        const snapshot = await this.client.poll().catch((cause) => {
+        // An `end` doesn't wait for a stalled poll.
+        const snapshot = await Promise.race([
+          this.client.poll(),
+          this.wake.promise.then(() => undefined),
+        ]).catch((cause) => {
           throw new Transient(formatError(cause));
         });
+        if (this.stop) break;
         if (snapshot?.error) throw snapshot.error;
         // Only consecutive misses count; a listed torrent resets the wait.
         if (snapshot) missing = 0;
@@ -421,15 +427,19 @@ export const withTorrents = (
       let local: Local | undefined;
 
       // Registered after `http` is built, so this runs before its finalizers.
+      // Bounded by the stop budget, so a client that never answers can't
+      // hold the host past the shell's kill.
       yield* Effect.addFinalizer(() =>
-        Effect.promise(async () => {
-          for (const task of active.values()) task.job.end('shutdown');
-          await Promise.all([...active.values()].map((task) => task.done));
-          // An errored client destroyed itself and is no longer `local`.
-          const client = local?.client;
-          if (client)
-            await new Promise<void>((done) => client.destroy(() => done()));
-        })
+        withinShutdown(
+          Effect.promise(async () => {
+            for (const task of active.values()) task.job.end('shutdown');
+            await Promise.all([...active.values()].map((task) => task.done));
+            // An errored client destroyed itself and is no longer `local`.
+            const client = local?.client;
+            if (client)
+              await new Promise<void>((done) => client.destroy(() => done()));
+          }).pipe(Effect.interruptible)
+        )
       );
 
       const attempt = <A>(run: () => Promise<A>) =>

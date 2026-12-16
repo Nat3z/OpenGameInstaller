@@ -703,7 +703,8 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       /**
        * Moves an update's existing files aside (unless the addon asked for an
        * in-place update). A dirty stage is reverted immediately: retrying on a
-       * half-moved folder would be worse than no backup.
+       * half-moved folder would be worse than no backup. One that won't
+       * revert fails the step, keeping `staged` so the backup is not lost.
        */
       const stageOldFiles = (record: DownloadRecord) =>
         Effect.gen(function* () {
@@ -721,7 +722,8 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             .stageOldFiles(folder, keep)
             .pipe(Effect.orElseSucceed(() => ({ staged: true, failed: 1 })));
           if (result.failed > 0) {
-            yield* files.revertOldFiles(folder).pipe(Effect.ignore);
+            if (!(yield* restoreOldFiles({ ...record, staged: folder })))
+              return yield* unrestored(record);
             return undefined;
           }
           return result.staged ? folder : undefined;
@@ -768,6 +770,12 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               .revertOldFiles(record.staged)
               .pipe(Effect.orElseSucceed(() => false))
           : Effect.succeed(true);
+
+      const unrestored = (record: DownloadRecord) =>
+        failure(
+          record.id,
+          `${record.request.name}'s old files could not be put back; they are still in old_files`
+        );
 
       /**
        * Forgets a record that is over once its backup is back. One whose
@@ -890,7 +898,8 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           // A crash during staging: the transfer is done and the backup folder
           // was saved before files moved. Put them back and stage again.
           if (record.step === 'download' && record.staged) {
-            yield* restoreOldFiles(record);
+            if (!(yield* restoreOldFiles(record)))
+              return yield* unrestored(record);
             record = yield* save({ ...record, staged: undefined });
             record = yield* save(yield* afterDownload(record));
           }

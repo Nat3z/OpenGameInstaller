@@ -66,6 +66,8 @@ type Options = {
   };
   /** Old files will not move back (a half-written folder in the way). */
   revertFails?: boolean;
+  /** Some old files will not move aside. */
+  stageFails?: boolean;
   /** Saving a record at this step fails (a full disk, say). */
   saveFailsAt?: DownloadRecord['step'];
   records?: DownloadRecord[];
@@ -173,7 +175,7 @@ const harness = (options: Options = {}) => {
           stagedAtMove.push(
             [...saved.values()].map((record) => record.staged ?? '')
           );
-          return { staged: true, failed: 0 };
+          return { staged: true, failed: options.stageFails ? 1 : 0 };
         }),
       revertOldFiles: (folder) =>
         Effect.sync(() => {
@@ -649,6 +651,30 @@ describe('pipeline', () => {
     expect((refused as Error).message).toContain('Remove it');
     expect(h.calls.filter((call) => call.startsWith('setup'))).toHaveLength(1);
     expect(h.calls).not.toContain('discard:/dl/Game');
+    await h.runtime.dispose();
+  });
+
+  test('a half-staged update that will not revert keeps its backup', async () => {
+    const h = harness({ stageFails: true, revertFails: true });
+    h.library.set(7, {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct, update: { version: '1.0' } })
+    );
+    const parked = await h.until(id, (d) => d.error != null);
+    expect(parked.error).toContain('old_files');
+    // Setup never ran over the half-moved folder, and the backup is known.
+    expect(h.calls.some((call) => call.startsWith('setup'))).toBe(false);
+    expect(h.saved.get(id)?.staged).toBe('/dl/Game');
     await h.runtime.dispose();
   });
 

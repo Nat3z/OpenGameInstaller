@@ -405,7 +405,10 @@ export const games = (dataDir: string) =>
               return 'setup-failed' as const;
             }
             yield* library.save(info);
-            if (info.redistributables?.length)
+            // Like setup: a native Linux or macOS game has no prefix to run
+            // redistributables in.
+            const canInstall = info.umu || process.platform === 'win32';
+            if (info.redistributables?.length && canInstall)
               return 'setup-prefix-required' as const;
             if (info.umu)
               yield* Effect.forkDaemon(run(addDeckGameToSteam(info.appID)));

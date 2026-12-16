@@ -489,7 +489,18 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                 Effect.suspend(() =>
                   closing && resumable
                     ? Effect.void
-                    : engines.cancel(started.id)
+                    : engines.cancel(started.id).pipe(
+                        Effect.zipRight(started.done),
+                        // What a cancelled local torrent wrote, for `cancel`.
+                        Effect.map((outcome) => {
+                          const record = records.get(id);
+                          if (record && outcome.entries?.length)
+                            records.set(id, {
+                              ...record,
+                              contents: outcome.entries,
+                            });
+                        })
+                      )
                 )
               )
             );
@@ -498,6 +509,18 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
 
       /** Cards of `enqueueFiles` downloads still running. */
       const rawFiles = new Set<string>();
+
+      /**
+       * What a local torrent wrote, like a failed one: only the `contents` it
+       * reported, never its folder (another card's may share it), and none
+       * of an update's (they may be the installed game's).
+       */
+      const torrentEntries = (record: DownloadRecord): string[] => {
+        const folder = folderOf(record.files[0]?.path ?? '');
+        return record.update
+          ? []
+          : (record.contents ?? []).map((entry) => `${folder}/${entry}`);
+      };
 
       /**
        * Deletes what a download that is over wrote, puts an update's old
@@ -516,7 +539,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           const owned = preserveFiles
             ? []
             : [
-                ...latest.files.map((file) => file.path),
+                ...(isLocalTorrent(latest)
+                  ? torrentEntries(latest)
+                  : latest.files.map((file) => file.path)),
                 ...(latest.extracted ? [latest.extracted] : []),
               ].filter((path) => !holdsInstall(path, latest, installed));
           const folder = latest.files[0]?.path;
@@ -885,15 +910,13 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               // swaps its targets in once all of them arrived, so files
               // already there are not its own.
               if (isLocalTorrent(latest)) {
-                const folder = folderOf(latest.files[0]?.path ?? '');
                 const installed = yield* installedFolder(latest);
-                const written = latest.update
-                  ? []
-                  : (outcome.entries ?? [])
-                      .map((entry) => `${folder}/${entry}`)
-                      .filter((path) => !holdsInstall(path, latest, installed));
+                const written = torrentEntries({
+                  ...latest,
+                  contents: outcome.entries,
+                }).filter((path) => !holdsInstall(path, latest, installed));
                 if (written.length > 0) {
-                  yield* engines.release(latest.files[0]?.path ?? folder);
+                  yield* engines.release(latest.files[0]?.path ?? '');
                   yield* files.remove(written).pipe(Effect.ignore);
                 }
               } else yield* engines.discard(latest.files);
@@ -904,8 +927,14 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                 speed: 0,
               });
             }
-            if (outcome._tag === 'Failed')
+            if (outcome._tag === 'Failed') {
+              // A parked local torrent's cancel deletes only what it wrote.
+              if (outcome.entries?.length && !record.update)
+                yield* save({ ...record, contents: outcome.entries }).pipe(
+                  Effect.ignore
+                );
               return yield* failure(record.id, outcome.error);
+            }
             record = yield* save(
               yield* afterDownload(
                 outcome.entries?.length

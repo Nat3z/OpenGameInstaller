@@ -191,7 +191,11 @@ test('qBittorrent cancel drops the torrent but never its files', async () => {
     engines.torrent('magnet', magnet, join(root, 'game'))
   );
   await runtime.runPromise(engines.cancel(id));
-  expect(await runtime.runPromise(done)).toEqual({ _tag: 'Cancelled' });
+  // What it wrote, the only part the pipeline's cancel may delete.
+  expect(await runtime.runPromise(done)).toEqual({
+    _tag: 'Cancelled',
+    entries: ['Game.v1.0-GROUP'],
+  });
   // An update's torrent shares the installed files; the pipeline owns those.
   expect(calls).toContain('/torrents/delete:false');
   expect(torrents).toEqual([]);
@@ -345,6 +349,7 @@ test('WebTorrent downloads from a local peer and cancel cleans up', async () => 
       await runtime.runPromise(engines.cancel(stalled.id));
       expect(await runtime.runPromise(stalled.done)).toEqual({
         _tag: 'Cancelled',
+        entries: ['game.bin'],
       });
     } finally {
       await file.stop(true);

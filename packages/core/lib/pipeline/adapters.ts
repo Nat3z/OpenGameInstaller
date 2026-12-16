@@ -44,8 +44,8 @@ export type FileJob = {
  * How an engine's download ended. Progress arrives through `Downloads`. A
  * `retryable` failure (a dropped connection, an overloaded server) parks to
  * resume later; any other (a 404, a dead link) can never succeed. A local
- * torrent names the `entries` it wrote at the top of its folder (a failed
- * one, those it had started writing).
+ * torrent names the `entries` it wrote at the top of its folder (a failed or
+ * cancelled one, those it had started writing).
  */
 export type EngineOutcome =
   | { readonly _tag: 'Completed'; readonly entries?: readonly string[] }
@@ -55,7 +55,7 @@ export type EngineOutcome =
       readonly retryable: boolean;
       readonly entries?: readonly string[];
     }
-  | { readonly _tag: 'Cancelled' };
+  | { readonly _tag: 'Cancelled'; readonly entries?: readonly string[] };
 
 // ---- engines ---------------------------------------------------------------
 
@@ -74,7 +74,10 @@ export type EnginesShape = {
     link: string,
     folder: string
   ) => Effect.Effect<StartedDownload, DownloadError>;
-  /** Stops an engine download for good (a user cancel, not a shutdown). */
+  /**
+   * Stops an engine download for good (a user cancel, not a shutdown); its
+   * `done` has settled by the time this returns.
+   */
   readonly cancel: (engineId: string) => Effect.Effect<void>;
   /**
    * Deletes what a direct transfer of `files` left to resume from (its part
@@ -285,8 +288,8 @@ export type DownloadRecord = {
   /** The folder a non-RAR archive was extracted into; removed on cancel. */
   readonly extracted?: string;
   /**
-   * What a finished local torrent wrote at the top of its folder: an
-   * update's staging keeps it, and setup starts from it.
+   * What a local torrent wrote at the top of its folder: an update's staging
+   * keeps it, setup starts from it, and a cancel deletes only it.
    */
   readonly contents?: readonly string[];
   /**

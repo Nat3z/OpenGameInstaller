@@ -376,8 +376,9 @@ class TorrentJob {
       };
       if (!this.seeding) await this.client.halt().catch(() => {});
     } else {
-      // What it had started writing, the only part a failure may delete.
-      if (outcome._tag === 'Failed')
+      // What it had started writing, the only part a failure or cancel may
+      // delete.
+      if (!this.seeding)
         outcome = {
           ...outcome,
           entries: await this.client.files().then(topEntries, () => []),

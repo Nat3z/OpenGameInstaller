@@ -75,6 +75,8 @@ type Options = {
   torrentRefuses?: string;
   /** Paths already on disk before the download. */
   existing?: string[];
+  /** What a cancelled local torrent reports having written. */
+  cancelEntries?: string[];
 };
 
 const harness = (options: Options = {}) => {
@@ -131,7 +133,16 @@ const harness = (options: Options = {}) => {
                 calls.push(`torrent:${kind}:${folder}`);
                 return { id: `engine-${++engineCount}`, done: engineDone() };
               }),
-        cancel: (id: string) => Effect.sync(() => calls.push(`cancel:${id}`)),
+        // Like the real engines: a cancel settles the engine's `done`.
+        cancel: (id: string) =>
+          Effect.sync(() => calls.push(`cancel:${id}`)).pipe(
+            Effect.zipRight(
+              Deferred.succeed(release, {
+                _tag: 'Cancelled',
+                entries: options.cancelEntries,
+              })
+            )
+          ),
         discard: (files: readonly { path: string }[]) =>
           Effect.sync(() =>
             calls.push(`discard:${files.map((file) => file.path).join(',')}`)
@@ -880,9 +891,14 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
-  test("a parked local torrent's client lets go before its folder goes", async () => {
+  test("a parked local torrent's client lets go before its files go", async () => {
     const h = harness({
-      engine: { _tag: 'Failed', error: 'tracker gone', retryable: true },
+      engine: {
+        _tag: 'Failed',
+        error: 'tracker gone',
+        retryable: true,
+        entries: ['Game.v1.0-GROUP'],
+      },
     });
     const id = await h.pipeline((p) =>
       p.enqueue({ appID: 7, request: magnet })
@@ -891,14 +907,47 @@ describe('pipeline', () => {
     expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
     const release = h.calls.indexOf('release:/dl/Game/');
     expect(release).toBeGreaterThan(-1);
-    expect(release).toBeLessThan(h.calls.indexOf('remove:/dl/Game/'));
+    expect(release).toBeLessThan(
+      h.calls.indexOf('remove:/dl/Game/Game.v1.0-GROUP')
+    );
     await h.runtime.dispose();
+  });
+
+  test('cancelling a local torrent removes only what it wrote', async () => {
+    // Another game with the same name may share the folder.
+    const h = harness({ engine: 'hold', cancelEntries: ['Game.v1.0-GROUP'] });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    while (!h.calls.some((call) => call.startsWith('torrent:')))
+      await Bun.sleep(1);
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    expect(h.calls).toContain('remove:/dl/Game/Game.v1.0-GROUP');
+    expect(h.calls).not.toContain('remove:/dl/Game/');
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+
+    // One that reports nothing written leaves the folder alone.
+    const silent = harness({ engine: 'hold' });
+    const again = await silent.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    while (!silent.calls.some((call) => call.startsWith('torrent:')))
+      await Bun.sleep(1);
+    expect(await silent.pipeline((p) => p.cancel(again))).toBe(true);
+    expect(silent.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    await silent.runtime.dispose();
   });
 
   test('a failed transfer parks with its files; only cancel removes them', async () => {
     for (const update of [false, true]) {
       const h = harness({
-        engine: { _tag: 'Failed', error: 'tracker gone', retryable: true },
+        engine: {
+          _tag: 'Failed',
+          error: 'tracker gone',
+          retryable: true,
+          entries: ['Game.v1.0-GROUP'],
+        },
       });
       if (update)
         h.library.set(7, {
@@ -926,8 +975,8 @@ describe('pipeline', () => {
       expect(h.saved.get(id)?.error).toBeUndefined();
 
       expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
-      // An update's folder is the installed game; it stays.
-      expect(h.calls.includes('remove:/dl/Game/')).toBe(!update);
+      // An update's entries may be the installed game's; they stay.
+      expect(h.calls.includes('remove:/dl/Game/Game.v1.0-GROUP')).toBe(!update);
       expect(h.saved.size).toBe(0);
       await h.runtime.dispose();
     }

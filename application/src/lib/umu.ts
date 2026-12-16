@@ -18,7 +18,7 @@ import {
   PlatformError,
 } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Deferred, Effect } from 'effect';
+import { Deferred, Effect, type Scope } from 'effect';
 import semver from 'semver';
 import { parse as shellQuoteParse } from 'shell-quote';
 import {
@@ -589,15 +589,115 @@ const pipeOutput = (child: ChildProcess, prefix: string): void => {
   child.stderr?.on('data', lines('error'));
 };
 
+// ---- running games across host restarts -------------------------------------
+
+/** A started game's pid; `started` (Linux) tells a reused pid apart. */
+type RunningRecord = { readonly pid: number; readonly started?: string };
+
+const gamesFolder = (dataDir: string): string =>
+  path.join(dataDir, 'logs', 'games');
+const recordFile = (dataDir: string, appID: number): string =>
+  path.join(gamesFolder(dataDir), `${appID}.pid`);
+
+/** Field 22 of /proc/<pid>/stat, or undefined off Linux (or once it's gone). */
+const startTimeOf = (pid: number): string | undefined => {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  } catch {
+    return undefined;
+  }
+};
+
+const readRecord = (file: string): RunningRecord | undefined => {
+  try {
+    const record = JSON.parse(fs.readFileSync(file, 'utf8')) as RunningRecord;
+    return Number.isInteger(record.pid) && record.pid > 0 ? record : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const isAlive = (record: RunningRecord): boolean => {
+  try {
+    process.kill(record.pid, 0);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'EPERM') return false;
+  }
+  return (
+    record.started === undefined || startTimeOf(record.pid) === record.started
+  );
+};
+
+/** Whether `appID` has a recorded game process that is still alive. */
+export const hasRunningRecord = (dataDir: string, appID: number): boolean => {
+  const record = readRecord(recordFile(dataDir, appID));
+  return record !== undefined && isAlive(record);
+};
+
+/**
+ * Games outlive the host, so one a crashed host started is still running.
+ * Each recorded game still alive is claimed and reported as launched again,
+ * then polled: its exit goes through the normal path, so post hooks run.
+ */
+export const restoreRunningGames = (
+  dataDir: string
+): Effect.Effect<void, never, Library | Scope.Scope> =>
+  Effect.gen(function* () {
+    const library = yield* Library;
+    const live = new Map<number, string>();
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(gamesFolder(dataDir));
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const appID = Number(/^(\d+)\.pid$/.exec(name)?.[1] ?? Number.NaN);
+      if (!Number.isInteger(appID)) continue;
+      const file = recordFile(dataDir, appID);
+      const record = readRecord(file);
+      if (!record || !isAlive(record)) {
+        fs.rmSync(file, { force: true });
+        continue;
+      }
+      if (!(yield* library.claimHooks(appID))) continue;
+      live.set(appID, file);
+      yield* library.notifyLaunched(appID);
+      logger.sync.info(
+        `[launch] ${appID} is still running (pid ${record.pid})`
+      );
+    }
+    if (live.size === 0) return;
+    const check = Effect.forEach(
+      [...live],
+      ([appID, file]) => {
+        const record = readRecord(file);
+        if (record && isAlive(record)) return Effect.void;
+        live.delete(appID);
+        fs.rmSync(file, { force: true });
+        return library.notifyExited(appID);
+      },
+      { discard: true }
+    );
+    yield* Effect.forkScoped(
+      Effect.repeat(Effect.sleep('2 seconds').pipe(Effect.zipRight(check)), {
+        until: () => live.size === 0,
+      })
+    );
+  });
+
 /**
  * Spawns a game, settling on its `spawn` or `error` so a failed start never
  * counts as a launch. `onExit` fires once per started game. Its output goes
  * straight to `log` (replaced each launch), not through pipes: a game
- * outlives a host restart, and writing to a closed pipe would kill it.
+ * outlives a host restart, and writing to a closed pipe would kill it. Its
+ * pid goes to `record` while it runs, for `restoreRunningGames`.
  */
 export const startGameProcess = (
   spec: GameProcessSpec,
   log: string,
+  record: string,
   onExit: (code: number | null) => void
 ): Effect.Effect<ChildProcess, PlatformError> =>
   Effect.async<ChildProcess, PlatformError>((resume) => {
@@ -625,10 +725,22 @@ export const startGameProcess = (
     const exit = (code: number | null) => {
       if (!started || exited) return;
       exited = true;
+      fs.rmSync(record, { force: true });
       onExit(code);
     };
     child.once('spawn', () => {
       started = true;
+      // Written before any `exit` can remove it, so none outlives its game.
+      try {
+        const pid = child.pid;
+        if (pid)
+          fs.writeFileSync(
+            record,
+            JSON.stringify({ pid, started: startTimeOf(pid) })
+          );
+      } catch (cause) {
+        logger.sync.warn('[launch] Could not record the game process', cause);
+      }
       resume(Effect.succeed(child));
     });
     child.on('error', (error) => {
@@ -676,8 +788,9 @@ export const launchGame = (
       catch: (cause) => platformError(formatError(cause)),
     });
     const launched = yield* Deferred.make<void>();
-    const log = path.join(dataDir, 'logs', 'games', `${info.appID}.log`);
-    yield* startGameProcess(spec, log, (code) =>
+    const log = path.join(gamesFolder(dataDir), `${info.appID}.log`);
+    const record = recordFile(dataDir, info.appID);
+    yield* startGameProcess(spec, log, record, (code) =>
       Effect.runFork(
         Deferred.await(launched).pipe(
           Effect.zipRight(library.notifyExited(info.appID)),

@@ -9,7 +9,7 @@ import {
 import { LibraryError } from '@ogi-sdk/errors';
 import { Effect, Layer } from 'effect';
 import { Settings } from '../lib/settings-service';
-import { launchGame } from '../lib/umu';
+import { launchGame, restoreRunningGames } from '../lib/umu';
 import { ensureUmuGame } from './games';
 
 /** Starts games directly, or through UMU (kept under `dataDir`) on Linux. */
@@ -49,5 +49,8 @@ const nativeRunner = (dataDir: string) =>
     })
   );
 
+/** The launcher, picking back up games a previous host left running. */
 export const nativeLaunch = (dataDir: string) =>
-  LaunchLive.pipe(Layer.provide(nativeRunner(dataDir)));
+  Layer.scopedDiscard(restoreRunningGames(dataDir)).pipe(
+    Layer.provideMerge(LaunchLive.pipe(Layer.provide(nativeRunner(dataDir))))
+  );

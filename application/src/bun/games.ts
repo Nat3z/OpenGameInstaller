@@ -34,6 +34,7 @@ import {
 } from '../lib/steam-service';
 import {
   ensureUmu,
+  hasRunningRecord,
   installRedistributables,
   isLinux,
   migrateToUmu,
@@ -447,6 +448,9 @@ export const games = (dataDir: string) =>
                 token === null ? Effect.void : library.unreserve(appID, token)
             );
             if (token === null) return yield* fail('Game is in use', appID);
+            // A game a previous host started may still run under its folder.
+            if (hasRunningRecord(dataDir, appID))
+              return yield* fail('Game is still running', appID);
             const game = yield* library.get(appID);
             if (!game) return { _tag: 'Removed' as const };
             // The folder may be back (a drive reconnected) since the client

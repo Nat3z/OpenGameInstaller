@@ -101,7 +101,11 @@ export class AppDatabase {
 
   /** An unknown enum value (a newer build's, a hand edit) reads as the default. */
   getSettings(): Settings {
-    const { id: _id, ...row } = this.db
+    const {
+      id: _id,
+      parallelChunkCount: _deprecated,
+      ...row
+    } = this.db
       .select()
       .from(schema.settings)
       .where(eq(schema.settings.id, 1))

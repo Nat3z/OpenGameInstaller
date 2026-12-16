@@ -32,6 +32,8 @@ export const settings = sqliteTable('settings', {
     .$type<TorrentClient>()
     .notNull()
     .default('webtorrent'),
+  /** @deprecated Unused; kept so an older build still finds it. */
+  parallelChunkCount: integer('parallel_chunk_count').notNull().default(8),
   bandwidthLimit: integer('bandwidth_limit').notNull().default(0),
   steamCompatibilityTool: text('steam_compatibility_tool')
     .notNull()

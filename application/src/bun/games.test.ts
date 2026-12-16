@@ -69,7 +69,7 @@ test('a game a crashed host left running is restored and never deleted under', a
       Effect.scoped
     )
   );
-  expect(refused.message).toContain('still running');
+  expect(String(refused)).toContain('still running');
   expect(existsSync(cwd)).toBe(true);
 
   await Effect.runPromise(

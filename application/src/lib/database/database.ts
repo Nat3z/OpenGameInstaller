@@ -9,6 +9,7 @@ import type {
   Settings,
   UpdateState,
 } from '@/lib/state.js';
+import { DEFAULT_SETTINGS, THEMES, TORRENT_CLIENTS } from '../state.js';
 import * as schema from './schema.js';
 
 /** Any synchronous drizzle SQLite database (better-sqlite3 in Electron, bun:sqlite in tests). */
@@ -98,13 +99,20 @@ export class AppDatabase {
 
   // ---- settings & app state -------------------------------------------------
 
+  /** An unknown enum value (a newer build's, a hand edit) reads as the default. */
   getSettings(): Settings {
     const { id: _id, ...row } = this.db
       .select()
       .from(schema.settings)
       .where(eq(schema.settings.id, 1))
       .get()!;
-    return row;
+    return {
+      ...row,
+      theme: THEMES.includes(row.theme) ? row.theme : DEFAULT_SETTINGS.theme,
+      torrentClient: TORRENT_CLIENTS.includes(row.torrentClient)
+        ? row.torrentClient
+        : DEFAULT_SETTINGS.torrentClient,
+    };
   }
 
   updateSettings(patch: Partial<Settings>): Settings {

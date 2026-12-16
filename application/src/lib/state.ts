@@ -1,15 +1,18 @@
 // Application state persisted in the SQLite database. Shared by the main
 // process (owner) and the renderer (reads through RPC, caches in memory).
 
-export type Theme = 'light' | 'dark' | 'synthwave';
-export type TorrentClient =
-  | 'webtorrent'
-  | 'qbittorrent'
-  | 'real-debrid'
-  | 'all-debrid'
-  | 'torbox'
-  | 'premiumize'
-  | 'disable';
+export const THEMES = ['light', 'dark', 'synthwave'] as const;
+export type Theme = (typeof THEMES)[number];
+export const TORRENT_CLIENTS = [
+  'webtorrent',
+  'qbittorrent',
+  'real-debrid',
+  'all-debrid',
+  'torbox',
+  'premiumize',
+  'disable',
+] as const;
+export type TorrentClient = (typeof TORRENT_CLIENTS)[number];
 
 /** Flat, typed user settings. Keys match the settings UI option ids. */
 export interface Settings {

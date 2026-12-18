@@ -11,9 +11,9 @@ export type StagedRemoval = {
 };
 
 /**
- * Adapter: where library rows live. The Electron host backs it with
- * better-sqlite3; a headless host could use bun:sqlite with the same SQL.
- * This is the only part of the library a host implements.
+ * Adapter: where library rows live. The desktop's Bun host backs it with
+ * bun:sqlite (ogi.sqlite). This is the only part of the library a host
+ * implements.
  */
 export type LibraryStoreShape = {
   readonly get: (
@@ -80,6 +80,15 @@ export type LibraryShape = {
   readonly endHooks: (appID: number) => Effect.Effect<void>;
   /** Whether a session of `appID` is running right now. */
   readonly isRunning: (appID: number) => Effect.Effect<boolean>;
+  /** Every game with a session running right now. */
+  readonly running: Effect.Effect<number[]>;
+  /** Every game owned (launching, in its hooks) or running right now. */
+  readonly sessions: Effect.Effect<number[]>;
+  /**
+   * Whether any game is owned (a launch still in its pre hooks, a session,
+   * its post hooks) or running right now.
+   */
+  readonly busy: Effect.Effect<boolean>;
   /** Live changes only, from now on. Needs no database read. */
   readonly changes: Effect.Effect<
     Stream.Stream<LibraryChange>,
@@ -212,6 +221,11 @@ export const LibraryLive: Layer.Layer<Library, never, LibraryStore> =
             if (owner.get(appID) === 'post-hooks') owner.delete(appID);
           }),
         isRunning: (appID) => Effect.sync(() => running.has(appID)),
+        running: Effect.sync(() => [...running]),
+        sessions: Effect.sync(() => [
+          ...new Set([...owner.keys(), ...running]),
+        ]),
+        busy: Effect.sync(() => owner.size > 0 || running.size > 0),
         changes: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromQueue)),
         watch: Effect.gen(function* () {
           const subscription = yield* PubSub.subscribe(changes);

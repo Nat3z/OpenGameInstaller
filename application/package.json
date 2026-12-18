@@ -37,7 +37,17 @@
       ],
       "identity": null,
       "artifactName": "${productName}-mac.${ext}"
-    }
+    },
+    "extraResources": [
+      {
+        "from": "build/host",
+        "to": "host"
+      },
+      {
+        "from": "drizzle",
+        "to": "drizzle"
+      }
+    ]
   },
   "scripts": {
     "build": "electron-vite build",
@@ -48,12 +58,16 @@
     "dev-detached": "bun run build:all && ELECTRON_EXEC_PATH=\"$(bun -e \"console.log(require('electron'))\" )\" electron-vite dev -- --no-server",
     "preview": "electron-vite preview",
     "dev:server": "nodemon --watch server --ext ts,json --exec \"tsc --p tsconfig.addonserver.json && bun run --bun build-addons/dev-server.js\"",
-    "preelectron-pack": "bun run build:all && bun run build && electron-rebuild",
-    "preelectron-pack:linux": "bun run build:all && bun run build && electron-rebuild",
+    "preelectron-pack": "bun run build:all && bun run build && bun run build:host && electron-rebuild",
+    "preelectron-pack:linux": "bun run build:all && bun run build && bun run build:host:linux && electron-rebuild",
     "electron-pack": "electron-builder",
     "format": "biome check --write src package.json --files-ignore-unknown=true",
     "lint": "biome check src package.json --files-ignore-unknown=true",
-    "typecheck": "tsc -p src/electron/tsconfig.json --noEmit && svelte-check --tsconfig src/frontend/tsconfig.json --threshold error",
+    "typecheck": "tsc -p src/bun && tsc -p src/electron/tsconfig.json --noEmit && svelte-check --tsconfig src/frontend/tsconfig.json --threshold error",
+    "build:host": "bun scripts/build-host.ts",
+    "build:host:linux": "bun scripts/build-host.ts bun-linux-x64",
+    "build:host:win": "bun scripts/build-host.ts bun-windows-x64",
+    "build:host:mac": "bun scripts/build-host.ts bun-darwin-arm64",
     "electron-pack:linux": "electron-builder -l"
   },
   "dependencies": {
@@ -79,7 +93,6 @@
     "ogi-addon": "workspace:*",
     "parse-torrent": "^11.0.19",
     "real-debrid-js": "workspace:*",
-    "sanitize-html": "^2.17.0",
     "semver": "^7.7.3",
     "shell-quote": "^1.8.3",
     "utp-native": "^2.5.3",
@@ -93,7 +106,6 @@
     "@types/better-sqlite3": "^7.6.13",
     "@types/d3": "^7.4.3",
     "@types/node": "^22.15.0",
-    "@types/sanitize-html": "^2.16.0",
     "@types/semver": "^7.7.1",
     "@types/shell-quote": "^1.7.5",
     "@types/webtorrent": "^0.110.1",

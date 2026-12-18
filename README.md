@@ -33,6 +33,14 @@ Go to the [latest release](https://github.com/Nat3z/OpenGameInstaller/releases/l
 
 This is the npm workspace which stores all of the packages required for OpenGameInstaller, including the front-facing GUI `application`, a web-interface for docs `web`, a library to interface with the Real-Debrid API `packages/real-debrid`, a library to interface with the AllDebrid API `packages/all-debrid`, a library to execute addons `packages/executor`, a package to run the addon server `packages/addon-server`, a package to interact with the server as a client `packages/client-kit`, and a library to interface with OpenGameInstaller's addons platform `packages/ogi-addon`.
 
+# How do I build a frontend?
+
+Try the [terminal frontend](examples/frontend) against the desktop app or a
+standalone Bun host. The [client SDK](packages/client-kit) exposes live
+library, downloads and connection subscriptions. See the
+[host guide](docs/client-protocol.md) and [maintenance guide](docs/maintaining-core.md)
+when adding features.
+
 # How do I build addons?
 
 Follow the [Building your first addon](https://ogi.nat3z.com/docs/first-addon) guide to learn how you can create awesome addons that expand OpenGameInstaller!

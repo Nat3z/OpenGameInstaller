@@ -27,6 +27,8 @@ export const AppEvent = Schema.Union(
   /** A launch was asked for (Steam shortcut, single-instance relaunch). */
   Schema.TaggedStruct('GameLaunchRequested', GameId),
   Schema.TaggedStruct('GameLaunchFailed', GameId),
+  /** A managed session's post hooks are done; a shortcut window may close. */
+  Schema.TaggedStruct('GameSessionEnded', GameId),
   // ---- app ------------------------------------------------------------------
   /** A startup migration asks the UI to run a one-off flow. */
   Schema.TaggedStruct('Migration', { name: Schema.String }),

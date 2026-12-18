@@ -1,10 +1,9 @@
-import type { OGIClient } from '@ogi-sdk/client-kit';
 import type {
   Download,
   FailedSetup as WireFailedSetup,
 } from '@ogi-sdk/protocol';
 import { get } from 'svelte/store';
-import { ogi, onConnected } from '@/frontend/lib/core/ogi';
+import { keepWatching, ogi } from '@/frontend/lib/core/ogi';
 import type { SearchResultWithAddon } from '@/frontend/lib/tasks/runner';
 import { updatesManager } from '@/frontend/states.svelte';
 import {
@@ -62,6 +61,7 @@ const toCard = (download: Download): DownloadStatusAndInfo =>
     capsuleImage: download.capsuleImage ?? '',
     coverImage: download.coverImage ?? '',
     isUpdate: download.isUpdate,
+    isAddonDownload: download.isAddonDownload,
     downloadPath: download.path ?? '',
     files: [],
     storefront: '',
@@ -84,67 +84,58 @@ const toFailed = (setup: WireFailedSetup) => ({
 let started = false;
 
 /**
- * Mirrors core's download state into the stores. Call once at startup; it
- * subscribes again on each reconnect, and each new snapshot replaces the
- * cards, so nothing stays frozen after a drop.
+ * Mirrors core's download state into the stores. Call once at startup; the
+ * client resubscribes after a reconnect (and `keepWatching` after a failed
+ * stream), and each snapshot replaces the list, so nothing stays frozen.
  */
-export const syncDownloads = async (): Promise<void> => {
+export const syncDownloads = (): void => {
   if (started) return;
   started = true;
-  onConnected(subscribe);
-};
+  let previous = new Map<string, Download>();
 
-const subscribe = (client: OGIClient): void => {
-  const cards = new Map<string, DownloadStatusAndInfo>();
-  const publish = () => currentDownloads.set([...cards.values()]);
-
-  client.downloads.watch((event) => {
-    if (event._tag === 'Snapshot') {
-      cards.clear();
-      for (const download of event.value)
-        cards.set(download.id, toCard(download));
-    } else {
-      const change = event.value;
-      if (change._tag === 'Removed') cards.delete(change.id);
-      else {
-        const { download } = change;
-        // An installed update is no longer available.
+  keepWatching(
+    ogi.downloads.subscribe,
+    (downloads: readonly Download[]) => {
+      // An installed update is no longer available.
+      for (const download of downloads)
         if (
           download.isUpdate &&
           download.status === 'completed' &&
           download.appID !== undefined &&
-          cards.get(download.id)?.status !== 'setup-complete'
+          previous.get(download.id)?.status !== 'completed'
         )
           updatesManager.removeAppUpdate(download.appID);
-        cards.set(download.id, toCard(download));
-      }
-    }
-    publish();
-    // A card in setup shows its log panel.
-    setupLogs.update((logs) => {
-      const next = { ...logs };
-      for (const card of cards.values()) {
-        const active = card.status === 'completed';
-        next[card.id] = {
-          downloadId: card.id,
-          logs: next[card.id]?.logs ?? [],
-          progress: card.progress * 100,
-          isActive: active,
-        };
-      }
-      return next;
-    });
-  });
+      previous = new Map(downloads.map((download) => [download.id, download]));
 
-  client.downloads.failedSetups((event) => {
-    failedSetups.set(event.value.map(toFailed) as never);
-  });
+      const cards = downloads.map(toCard);
+      currentDownloads.set(cards);
+      // A card in setup shows its log panel.
+      setupLogs.update((logs) => {
+        const next = { ...logs };
+        for (const card of cards)
+          next[card.id] = {
+            downloadId: card.id,
+            logs: next[card.id]?.logs ?? [],
+            progress: card.progress * 100,
+            isActive: card.status === 'completed',
+          };
+        return next;
+      });
+    },
+    report('Downloads stopped updating')
+  );
+
+  keepWatching(
+    ogi.downloads.failedSetups,
+    (event: { readonly value: readonly WireFailedSetup[] }) =>
+      failedSetups.set(event.value.map(toFailed) as never),
+    report('Failed setups stopped updating')
+  );
 };
 
 /** Streams one download's setup log into `setupLogs` while it is shown. */
-export const watchLogs = async (id: string): Promise<() => void> => {
-  const client = await ogi();
-  return client.downloads.logs({ id }, (event) => {
+export const watchLogs = (id: string): (() => void) =>
+  ogi.downloads.logs({ id }, (event) => {
     const lines = event._tag === 'Snapshot' ? event.value : [event.value];
     setupLogs.update((logs) => {
       const current = logs[id];
@@ -154,7 +145,6 @@ export const watchLogs = async (id: string): Promise<() => void> => {
       return { ...logs, [id]: { ...current, logs: all.slice(-100) } };
     });
   });
-};
 
 const report = (message: string) => (error: unknown) => {
   createNotification({
@@ -170,15 +160,13 @@ export const startDownload = (
   appID: number,
   update?: { version: string }
 ): Promise<string | undefined> =>
-  ogi()
-    .then((client) =>
-      client.downloads.enqueue({
-        appID,
-        addonSource: result.addonSource,
-        result: JSON.parse(JSON.stringify(result)),
-        update,
-      })
-    )
+  ogi.downloads
+    .enqueue({
+      appID,
+      addonSource: result.addonSource,
+      result: JSON.parse(JSON.stringify(result)),
+      update,
+    })
     .then(({ id }) => id)
     .catch((error) => {
       report('Could not start the download')(error);
@@ -198,9 +186,7 @@ const control =
     message: string
   ) =>
   (id: string): Promise<void> =>
-    ogi()
-      .then((client) => client.downloads[action]({ id } satisfies ById))
-      .catch(report(message));
+    ogi.downloads[action]({ id } satisfies ById).catch(report(message));
 
 export const pauseDownload = control('pause', 'Could not pause');
 export const resumeDownload = control('resume', 'Could not resume');
@@ -215,9 +201,7 @@ export const forgetGameDownloads = (appID: number): Promise<void> =>
   Promise.all(
     get(currentDownloads)
       .filter((download) => download.appID === appID)
-      .map((download) =>
-        ogi().then((client) => client.downloads.clear({ id: download.id }))
-      )
+      .map((download) => ogi.downloads.clear({ id: download.id }))
   )
     .then(() => undefined)
     .catch(report('Could not clear the removed game’s downloads'));

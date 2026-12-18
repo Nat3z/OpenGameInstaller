@@ -5,8 +5,8 @@ import * as path from 'node:path';
 import { FileSystemError, formatError } from '@ogi-sdk/errors';
 import { Effect } from 'effect';
 import { app } from 'electron';
+import { ogiExecutable as getOgiExecutablePath } from '@/electron/host.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
-import { getOgiExecutablePath } from './platform.js';
 
 export const addToDesktop = (): Effect.Effect<
   { success: true; path: string } | { success: false; error: string },

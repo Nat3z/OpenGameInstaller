@@ -1,4 +1,4 @@
-import { Database } from 'bun:sqlite';
+import { Database as Sqlite } from 'bun:sqlite';
 import {
   afterAll,
   afterEach,
@@ -13,24 +13,27 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
+import { Library, LibraryLive, LibraryStore } from '@ogi-sdk/core';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect, Layer } from 'effect';
-import { AppDatabase } from '../src/electron/database/database.js';
+import { AppDatabase } from '../src/lib/database/database.js';
+import { Database } from '../src/lib/database-service.js';
+import { Settings } from '../src/lib/settings-service.js';
 import {
   type SteamLocation,
   SteamRepository,
-} from '../src/electron/lib/steam-installation.js';
-import { SteamProcess } from '../src/electron/lib/steam-process.js';
+} from '../src/lib/steam-installation.js';
+import { SteamProcess } from '../src/lib/steam-process.js';
 import {
   generateNonSteamAppId,
   readShortcuts,
   upsertShortcut,
-} from '../src/electron/lib/steam-shortcuts.js';
+} from '../src/lib/steam-shortcuts.js';
 import {
   type BinaryVdfObject,
   serializeBinaryVdf,
   updateSteamCompatToolMapping,
-} from '../src/electron/lib/steam-vdf.js';
+} from '../src/lib/steam-vdf.js';
 
 const ogiDirectory = fs.mkdtempSync(
   path.join(os.tmpdir(), 'ogi-steam-service-')
@@ -44,23 +47,34 @@ const migrations = path.join(import.meta.dir, '../drizzle');
 
 let database: AppDatabase;
 /** The application services over the in-memory database for the current test. */
-let servicesLayer: ReturnType<
-  typeof import('../src/electron/services/index.js').AppServicesTest
->;
+let servicesLayer: Layer.Layer<Library | Database | Settings>;
 let AppServicesTest: typeof import('../src/electron/services/index.js').AppServicesTest;
-let SteamService: typeof import('../src/electron/handlers/helpers.app/steam.js').SteamService;
-let SteamServiceLive: typeof import('../src/electron/handlers/helpers.app/steam.js').SteamServiceLive;
+let SteamService: typeof import('../src/lib/steam-service.js').SteamService;
+let SteamServiceLive: typeof import('../src/lib/steam-service.js').SteamServiceLive;
 
 beforeAll(async () => {
   ({ AppServicesTest } = await import('../src/electron/services/index.js'));
   ({ SteamService, SteamServiceLive } = await import(
-    '../src/electron/handlers/helpers.app/steam.js'
+    '../src/lib/steam-service.js'
   ));
 });
 
 beforeEach(() => {
-  database = new AppDatabase(drizzle(new Database(':memory:')), migrations);
-  servicesLayer = AppServicesTest(database);
+  database = new AppDatabase(drizzle(new Sqlite(':memory:')), migrations);
+  // Library over the same database, as the host builds it.
+  const base = AppServicesTest(database);
+  servicesLayer = Layer.merge(
+    base,
+    LibraryLive.pipe(
+      Layer.provide(
+        Layer.effect(
+          LibraryStore,
+          Effect.map(Database, (db) => db.library)
+        )
+      ),
+      Layer.provide(base)
+    )
+  );
 });
 
 const originalFetch = globalThis.fetch;

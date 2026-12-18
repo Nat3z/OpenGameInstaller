@@ -57,10 +57,17 @@ export class LogViews {
     return process.stdout.rows || 24;
   }
 
+  private drawn: boolean = false;
+
   /** Redraws the terminal with a view's buffered output. */
   show(source: LogSource): void {
     this.active = source;
     if (!this.interactive) return;
+    // any exit, a failure included, gives the shell its full screen back
+    if (!this.drawn) {
+      this.drawn = true;
+      process.once('exit', () => this.releaseBar());
+    }
     // logs scroll above the bottom row; setting the region homes the cursor
     process.stdout.write(`${CLEAR_SCREEN}\x1B[1;${this.rows() - 1}r`);
     this.drawBar();
@@ -109,7 +116,7 @@ export class LogViews {
           stdin.setEncoding('utf8');
           stdin.resume();
           process.stdout.on('resize', onResize);
-          // process.exit skips finalizers, so restore the terminal there too
+          // process.exit skips finalizers, so restore raw mode there too
           process.once('exit', restore);
         }),
         () =>

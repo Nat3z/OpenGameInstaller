@@ -7,11 +7,8 @@ import {
   type SteamLocation,
   SteamRepository,
   SteamRepositoryLive,
-} from '../src/electron/lib/steam-installation.js';
-import {
-  parseBinaryVdf,
-  serializeBinaryVdf,
-} from '../src/electron/lib/steam-vdf.js';
+} from '../src/lib/steam-installation.js';
+import { parseBinaryVdf, serializeBinaryVdf } from '../src/lib/steam-vdf.js';
 
 const temporaryDirectories: string[] = [];
 

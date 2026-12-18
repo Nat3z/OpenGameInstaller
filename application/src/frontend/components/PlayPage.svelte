@@ -2,20 +2,19 @@
 import type { LibraryInfo, SearchResult } from '@ogi-sdk/connect';
 import { formatError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { LaunchErrorTags } from '@ogi-sdk/protocol';
 import { Effect } from 'effect';
-import { ConfigurationBuilder } from 'ogi-addon/config';
 import { onDestroy, onMount, tick } from 'svelte';
 import { quintOut } from 'svelte/easing';
 import { fly, slide } from 'svelte/transition';
 import AddonPicture from '@/frontend/components/AddonPicture.svelte';
-import AddonFailurePromptModal from '@/frontend/components/built/AddonFailurePromptModal.svelte';
 import UpdateAppModal from '@/frontend/components/built/UpdateAppModal.svelte';
 import GameConfiguration from '@/frontend/components/GameConfiguration.svelte';
 import Image from '@/frontend/components/Image.svelte';
 import PlayIcon from '@/frontend/Icons/PlayIcon.svelte';
 import SettingsFilled from '@/frontend/Icons/SettingsFilled.svelte';
 import UpdateIcon from '@/frontend/Icons/UpdateIcon.svelte';
-import { createLaunchPrompt } from '@/frontend/lib/core/launch-prompt.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { addToSteam } from '@/frontend/lib/core/steam';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
@@ -23,7 +22,6 @@ import {
   appUpdates,
   completeRequiredReadd,
   getRequiredReadd,
-  queueRequiredReadd,
   updatesManager,
 } from '@/frontend/states.svelte';
 import {
@@ -38,10 +36,9 @@ import {
   setHeaderBackButton,
 } from '@/frontend/store.svelte';
 import {
-  fetchAddonsWithConfigure,
-  getAddonServerPromise,
+  addonCall,
   isAddonEventAvailable,
-  runLaunchAppAddons,
+  queryConnectedAddons,
   runTask,
 } from '@/frontend/utils';
 import { supportsStorefront } from '@/lib/storefronts';
@@ -76,9 +73,10 @@ let showUpdateModal = $state(false);
 interface Props {
   libraryInfo: LibraryInfo;
   exitPlayPage: () => void;
+  removeBusy: boolean;
 }
 
-let { libraryInfo = $bindable(), exitPlayPage }: Props = $props();
+let { libraryInfo, exitPlayPage, removeBusy = $bindable() }: Props = $props();
 
 let isCheckingForUpdates = $derived(
   updatesManager.isCheckingAppUpdate(libraryInfo.appID)
@@ -116,9 +114,6 @@ async function doesLinkExist(url: string | undefined) {
 let playButton: HTMLButtonElement | undefined = $state(undefined);
 let openedGameConfiguration = $state(false);
 
-// Prompt state: lets the user launch even when the addon pre-launch step failed
-const addonFailurePrompt = createLaunchPrompt();
-
 async function launchGame() {
   if ($gamesLaunched[libraryInfo.appID]) return;
   // Marked before any await so a launch flow is visible (and deduped) from
@@ -152,84 +147,42 @@ async function launchGame() {
   // launching still proceeds since gamesLaunched drives the button states
   playButton?.setAttribute('data-error', 'false');
 
-  // Fire of the addon launch-app event first
-
-  // Hold the game for the whole flow (pre hooks, game, post hooks), so a core
-  // launch from another client can't run its hooks over ours. Once started,
-  // the main process frees it after the post hooks; every early exit below
-  // releases it here.
-  const token = await runFrontendEffect(
-    electronRpc.app
-      .reserveGame(libraryInfo.appID)
-      .pipe(Effect.orElseSucceed(() => null))
-  );
-  if (!token) {
-    gamesLaunched.update((games) => {
-      delete games[libraryInfo.appID];
-      return games;
-    });
-    createNotification({
-      id: Math.random().toString(36).substring(7),
-      message: 'The game is already being launched.',
-      type: 'error',
-    });
-    return;
-  }
-  const release = () =>
-    runFrontendEffect(
-      electronRpc.app.releaseGame(libraryInfo.appID, token).pipe(Effect.ignore)
-    );
-
   if (playButton) {
     playButton.disabled = true;
     playButton.querySelector('svg')!!.style.display = 'none';
     playButton.querySelector('p')!!.textContent = 'WAITING';
   }
-  try {
-    logger.sync.info('launching pre-launch');
-    logger.sync.info('launchApp', libraryInfo);
-    await runFrontendEffect(runLaunchAppAddons(libraryInfo, 'pre'));
-  } catch (error) {
-    logger.sync.error(error);
-    // Ask the user whether to continue launching despite the addon failure
-    const proceed = await addonFailurePrompt.request(
-      formatError(error) || 'The addon pre-launch step failed.'
-    );
-    if (!proceed) {
-      await release();
-      // remove the game from the gamesLaunched state first so the play button is restored
-      gamesLaunched.update((games) => {
-        delete games[libraryInfo.appID];
-        return games;
+  // The host runs pre hooks (asking to launch anyway if one fails), the game,
+  // then post hooks on exit.
+  const launched = await runFrontendEffect(
+    ogi.effect.library.launch({ appID: libraryInfo.appID }).pipe(Effect.either)
+  );
+  if (launched._tag === 'Left') {
+    logger.sync.error(launched.left);
+    const { tag } = launched.left;
+    if (tag !== LaunchErrorTags.Cancelled)
+      createNotification({
+        id: Math.random().toString(36).substring(7),
+        message: formatError(launched.left) || 'Failed to launch game',
+        type: 'error',
       });
-      // wait for the DOM to update so playButton is restored
-      await tick();
-      if (playButton) {
-        playButton.setAttribute('data-error', 'true');
-      }
-      return;
-    }
-    logger.sync.warn('Launching game despite addon pre-launch failure');
-  }
-
-  logger.sync.info('pre-launch complete');
-
-  try {
-    // A failed start releases the hold in the main process.
-    await runFrontendEffect(
-      electronRpc.app.launchGame('' + libraryInfo.appID, token)
-    );
-  } catch (error) {
-    logger.sync.error(error);
-    createNotification({
-      id: Math.random().toString(36).substring(7),
-      message: formatError(error) || 'Failed to launch game',
-      type: 'error',
-    });
+    // Started elsewhere (another client, a Steam shortcut): keep it shown as
+    // running. A game only finishing its post hooks frees the button.
+    const running: boolean =
+      tag === LaunchErrorTags.AlreadyRunning &&
+      (
+        await runFrontendEffect(
+          ogi.effect.library
+            .running()
+            .pipe(Effect.orElseSucceed((): readonly number[] => []))
+        )
+      ).includes(libraryInfo.appID);
     gamesLaunched.update((games) => {
-      delete games[libraryInfo.appID];
+      if (running) games[libraryInfo.appID] = 'launched';
+      else delete games[libraryInfo.appID];
       return games;
     });
+    if (running) return;
     await tick();
     if (playButton) {
       playButton.setAttribute('data-error', 'true');
@@ -291,52 +244,36 @@ async function onFinish(data: any) {
   if (!data) return;
   // The main process owns the umu normalisation (empty overrides, default proton).
   const result = await runFrontendEffect(
-    electronRpc.app.configureGame(libraryInfo.appID, {
-      cwd: data.cwd,
-      launchExecutable: data.launchExecutable,
-      launchArguments: data.launchArguments,
-      dllOverrides: Array.isArray(data.dllOverrides)
-        ? data.dllOverrides
-        : undefined,
-      protonVersion:
-        typeof data.protonVersion === 'string' ? data.protonVersion : undefined,
-    })
+    ogi.effect.library
+      .configure({
+        appID: libraryInfo.appID,
+        cwd: data.cwd,
+        launchExecutable: data.launchExecutable,
+        launchArguments: data.launchArguments,
+        dllOverrides: Array.isArray(data.dllOverrides)
+          ? data.dllOverrides
+          : undefined,
+        protonVersion:
+          typeof data.protonVersion === 'string'
+            ? data.protonVersion
+            : undefined,
+      })
+      .pipe(Effect.either)
   );
-  if (result !== 'success') {
+  if (result._tag === 'Left') {
     createNotification({
       id: Math.random().toString(36).substring(7),
       message: 'Failed to save the game configuration',
       type: 'error',
     });
-    return;
   }
-  const saved = await runFrontendEffect(
-    electronRpc.app.getLibraryInfo(libraryInfo.appID)
-  );
-  if (saved) libraryInfo = saved;
 }
 
 onDestroy(() => {
   unsubscribe();
   unsubscribe2();
-  // Never leave the launch flow hanging if the page unmounts mid-prompt
-  addonFailurePrompt.answer(false);
   clearHeaderBackButton();
 });
-
-function showUmuMigrationCompletePrompt() {
-  document.dispatchEvent(
-    new CustomEvent('input-asked', {
-      detail: {
-        config: new ConfigurationBuilder().build(false),
-        id: `umu-migration-complete-${libraryInfo.appID}`,
-        name: 'UMU Migration Complete',
-        description:
-          "Prefix migration is complete. Remove this game's existing Steam shortcut, then use Add to Steam in OpenGameInstaller so it can be re-added with UMU launch compatibility.",
-      },
-    })
-  );
-}
 
 async function migrateToUmu() {
   if (isMigratingToUmu) return;
@@ -344,45 +281,15 @@ async function migrateToUmu() {
 
   await runFrontendEffect(
     Effect.gen(function* () {
-      const steamAppIdResult = yield* electronRpc.app.getSteamAppId(
-        libraryInfo.appID
-      );
-      const oldSteamAppId =
-        steamAppIdResult.status === 'success'
-          ? steamAppIdResult.appId
-          : undefined;
-
-      const migrationResult = yield* electronRpc.app.migrateToUmu(
-        libraryInfo.appID,
-        oldSteamAppId
-      );
-
-      if (!migrationResult.success) {
-        createNotification({
-          id: Math.random().toString(36).substring(7),
-          type: 'error',
-          message: migrationResult.error || 'Failed to migrate game to UMU',
-        });
-        return;
-      }
-
-      const updatedLibraryInfo = yield* electronRpc.app.getLibraryInfo(
-        libraryInfo.appID
-      );
-      if (updatedLibraryInfo) {
-        libraryInfo = updatedLibraryInfo;
-      }
-
-      // Queue Steam re-add requirement so the existing banner appears
-      // and persistence writes update-state.json automatically.
-      queueRequiredReadd(libraryInfo.appID, oldSteamAppId);
+      // The host finds and replaces the game's old Steam shortcut itself; if
+      // that fails the game keeps `steamShortcutReaddId` and the banner shows.
+      yield* ogi.effect.library.migrateToUmu({ appID: libraryInfo.appID });
 
       createNotification({
         id: Math.random().toString(36).substring(7),
         type: 'success',
         message: 'Successfully migrated game prefix to UMU',
       });
-      showUmuMigrationCompletePrompt();
     }).pipe(
       Effect.catchAll((error) =>
         Effect.sync(() => {
@@ -414,10 +321,6 @@ function addRequiredReaddToSteam(button: HTMLButtonElement): Promise<void> {
       button,
       onSuccess: (warning) => {
         completeRequiredReadd(libraryInfo.appID);
-        if (libraryInfo.umu) {
-          delete libraryInfo.umu.steamShortcutReaddId;
-          libraryInfo = { ...libraryInfo };
-        }
         if (warning) {
           createNotification({
             id: Math.random().toString(36).substring(7),
@@ -465,7 +368,7 @@ onMount(async () => {
   }, 'Back to library');
 
   const addonsResult = await runFrontendEffect(
-    fetchAddonsWithConfigure().pipe(Effect.either)
+    queryConnectedAddons().pipe(Effect.either)
   );
   if (addonsResult._tag === 'Left') {
     logger.sync.error('Failed to load configured addons:', addonsResult.left);
@@ -487,15 +390,17 @@ onMount(async () => {
   );
 
   if (addonsWithStorefront.length === 0) return;
-  const addonServer = await getAddonServerPromise();
   for (const addon of addonsWithStorefront) {
     searchingAddons[addon.id] = undefined;
     (
-      addonServer.addon(addon.id).search({
-        appID: libraryInfo.appID,
-        storefront: libraryInfo.storefront,
-        for: 'task',
-      }) as Promise<SearchResult[]>
+      runFrontendEffect(
+        addonCall.search(
+          addon.id,
+          libraryInfo.appID,
+          libraryInfo.storefront,
+          'task'
+        )
+      ) as Promise<SearchResult[]>
     )
       .then((tasks) => {
         logger.sync.info('tasks', tasks);
@@ -531,15 +436,7 @@ function handleRunTask(task: SearchResult, addonID: string) {
 </script>
 
 {#if openedGameConfiguration}
-  <GameConfiguration gameInfo={libraryInfo} {onFinish} {exitPlayPage} />
-{/if}
-
-{#if addonFailurePrompt.message !== null}
-  <AddonFailurePromptModal
-    gameName={libraryInfo.name}
-    message={addonFailurePrompt.message}
-    onAnswer={addonFailurePrompt.answer}
-  />
+  <GameConfiguration gameInfo={libraryInfo} {onFinish} {exitPlayPage} bind:removeBusy />
 {/if}
 
 {#if showUpdateModal && updateInfo}

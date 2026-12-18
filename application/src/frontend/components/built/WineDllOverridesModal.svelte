@@ -5,8 +5,8 @@ import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
 import Modal from '@/frontend/components/modal/Modal.svelte';
 import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runDetached } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 
@@ -109,7 +109,7 @@ function scanDlls() {
 
   void runDetached(
     Effect.gen(function* () {
-      const dlls = yield* electronRpc.setup.listDlls(cwd);
+      const dlls = yield* ogi.effect.library.dlls({ appID: gameInfo.appID });
 
       yield* logger.info(`Found ${dlls.length} DLLs`);
 

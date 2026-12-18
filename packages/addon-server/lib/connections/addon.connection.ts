@@ -143,9 +143,9 @@ export class AddonConnection {
   }
 
   /**
-   * Sends an event the addon answers later (`setup`, `request-dl`) and waits
-   * for its result. The addon's `defer-update`s land on a task with the
-   * message's id; `onProgress` sees each change while it runs.
+   * Sends an event the addon answers later (`setup`, `request-dl`,
+   * `task-run`) and waits for its result. The addon's `defer-update`s land on
+   * a task with the message's id; `onProgress` sees each change while it runs.
    */
   public deferred<Event extends keyof AddonServerToClientEventArgs>(
     event: Event,
@@ -154,8 +154,15 @@ export class AddonConnection {
       Effect.void
   ): Effect.Effect<unknown, AddonConnectionError> {
     return Effect.gen(this, function* () {
-      const message = buildEventMessage(event, args);
-      message.id = randomUUID();
+      const id = randomUUID();
+      // `task-run` reports progress under the `deferID` it was given.
+      const message = buildEventMessage(
+        event,
+        (event === 'task-run'
+          ? [{ ...(args[0] as object), deferID: id }]
+          : args) as typeof args
+      );
+      message.id = id;
       const tasks = this.server.getDeferredTasksManager();
       const task = new DeferrableTask(
         () => Effect.never,

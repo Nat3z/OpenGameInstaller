@@ -19,37 +19,77 @@ bun add @ogi-sdk/client-kit
 
 ## OGIClient
 
-The desktop app writes the URL and a per-launch token to `client.json` in its
-data directory (`~/.local/share/OpenGameInstaller` on Linux).
-
-### Promise API (no Effect needed)
+### Quick start (Bun / Node)
 
 ```ts
-import { OGIClient } from '@ogi-sdk/client-kit';
+import { connectLocal } from '@ogi-sdk/client-kit/local';
 
-const { url, token } = JSON.parse(await Bun.file(clientJsonPath).text());
-const ogi = await OGIClient.connect({ url, token });
+const ogi = connectLocal(); // finds client.json; reconnects on its own
 
-const games = await ogi.library.list(); // typed LibraryEntry[]
-const game = await ogi.library.get({ appID: 7 });
+const stopStatus = ogi.connection.subscribe((status) => console.log(status));
+const stopLibrary = ogi.library.subscribe(
+  (games) => console.table(games.map((game) => game.name)),
+  (error) => console.error(error.tag)
+);
 
-// Streams take a callback and return an unsubscribe function.
-const stop = ogi.library.watch((event) => {
-  if (event._tag === 'Snapshot') render(event.value); // full list, once
-  else apply(event.value); // { _tag: 'Saved' | 'Removed' | 'Launched' | 'Exited' }
-});
-
-stop();
-await ogi.close();
+// When the view closes, call stopLibrary() and stopStatus().
+// At application shutdown, await ogi.close().
 ```
+
+`connectLocal` reads `client.json` (URL plus a per-launch token) from
+`$OGI_DIRECTORY`, else `~/.local/share/OpenGameInstaller` on Linux. Windows
+and macOS keep it next to the app; pass `connectLocal({ directory })`. The
+main entry never touches the disk, so it is safe in a browser.
+
+### Live vs. one connection
+
+```ts
+// Stays connected until close(); credentials are re-read on every attempt.
+const ogi = OGIClient.live({ credentials: Effect.succeed({ url, token }) });
+
+// Exactly one socket; after a drop every call fails with `Disconnected`.
+const once = await OGIClient.connect({ url, token });
+```
+
+With `live`:
+
+- calls wait for a connection, then are sent **once**. A call in flight when
+  the socket drops fails with `Disconnected` and is never replayed. A call
+  that finds no connection within `connectTimeout` (default 15 seconds)
+  fails with `Disconnected` too.
+- watches resubscribe after a drop and start over with a fresh `Snapshot`.
+- any other stream failure (the server ending it with an error) goes to the
+  watch's `onError` (logged if you pass none) and is not retried.
+
+### Watching lists
+
+`library.subscribe` and `downloads.subscribe` send a complete, readonly list on
+the initial snapshot, on changes and after a reconnect. The library keeps the
+most recently launched game first. Each subscription returns a stop function.
+
+```ts
+const stop = ogi.downloads.subscribe(renderDownloads, showError);
+```
+
+Use `.watch(onEvent, onError?)` for raw snapshots and changes, including
+individual launch and exit events. The reducers behind `.subscribe` are
+exported as `libraryReducer` and `downloadsReducer` for custom folds.
+
+### Connection status
+
+`ogi.connection.subscribe(onStatus)` immediately reports the current
+`ConnectionStatus`. A live client stays `connecting` until its first handshake.
+It reports `connected` on each successful handshake and `reconnecting` after
+each drop. `closed` is final, including a dropped one-shot client.
+`ogi.disconnected` settles only on that final transition.
 
 ### Effect API
 
 ```ts
-import { EffectOGIClient } from '@ogi-sdk/client-kit';
+import { EffectOGIClient, reconnect } from '@ogi-sdk/client-kit';
 
 const program = Effect.gen(function* () {
-  const ogi = yield* EffectOGIClient.connect({ url, token }); // closes with the scope
+  const ogi = yield* EffectOGIClient.connect({ url, token }); // or reconnect({ credentials })
   const games = yield* ogi.library.list();
   yield* ogi.events.watch().pipe(
     Stream.runForEach((event) => Effect.log(event))
@@ -58,26 +98,15 @@ const program = Effect.gen(function* () {
 Effect.runPromise(Effect.scoped(program));
 ```
 
+Both close with the scope and share the `EffectClient` shape.
+
 ### Errors
 
 Every failure is a `ProtocolError` with a `tag`: the server's error name
 (`GameNotFound`) or a protocol one (`Unauthorized`, `MethodNotFound`,
 `InvalidParams`, `Disconnected`). All groups are on the client, but a server
-only implements some of them; check `ogi.effect.serverGroups`, or expect
+only implements some of them; check `ogi.serverGroups`, or expect
 `MethodNotFound`.
-
-## What to build next
-
-1. **Reconnect.** Give `OGIClient` an option to reconnect with backoff and
-   re-subscribe active streams. Subscriptions start with a snapshot, so
-   resubscribing is enough and nothing needs replaying.
-2. **Token discovery helper.** `OGIClient.local()` reads `client.json` from the
-   platform data dir (same rules as `application/src/electron/manager/manager.paths.ts`).
-3. **Svelte adapter.** A `readable` store per stream, e.g.
-   `libraryStore(ogi)`, so the renderer can swap `electronRpc` calls for
-   protocol calls one view at a time.
-4. **Electron transport (optional).** If the renderer should skip the socket,
-   add an IPC transport behind the same `EffectOGIClient` API.
 
 ## Addon Connection (existing)
 

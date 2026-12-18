@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import {
   inferSpawnShell,
   resolveSpawnInvocation,
-} from '../src/electron/lib/spawn-shell.js';
+} from '../src/lib/spawn-shell.js';
 
 const linuxContext = {
   platform: 'linux',

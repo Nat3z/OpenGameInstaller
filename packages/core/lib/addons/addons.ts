@@ -1,11 +1,16 @@
 import { AddonError } from '@ogi-sdk/errors';
 import { AddonsGroup, type ConnectedAddon } from '@ogi-sdk/protocol';
 import { Context, Effect } from 'effect';
-import { type Implementation, implement } from '../server/router';
+import {
+  delegate,
+  type HostShape,
+  type Implementation,
+  implement,
+} from '../server/router';
 
 /**
- * Adapter: the running addons. The Electron host backs it with its
- * in-process addon server; core never opens a socket to itself.
+ * Adapter: the running addons. The desktop's Bun host backs it with its
+ * private addon server; core never opens a socket to itself.
  */
 export type AddonsShape = {
   readonly list: Effect.Effect<ConnectedAddon[]>;
@@ -65,13 +70,50 @@ export const AddonsHandlers: Implementation<Addons> = implement<
   Addons
 >(AddonsGroup, {
   list: () => Effect.flatMap(Addons, (addons) => addons.list),
-  search: ({ addonId, appID, storefront }) =>
-    forward(addonId, 'search', { appID, storefront, for: 'game' }).pipe(
-      Effect.map((results) => (Array.isArray(results) ? results : []))
-    ),
+  search: ({ addonId, appID, storefront, for: intent, libraryInfo }) =>
+    forward(addonId, 'search', {
+      appID,
+      storefront,
+      for: intent ?? 'game',
+      libraryInfo,
+    }).pipe(Effect.map((results) => (Array.isArray(results) ? results : []))),
   gameDetails: ({ addonId, appID, storefront }) =>
     forward(addonId, 'game-details', { appID, storefront }).pipe(
       Effect.map((details) => details ?? null)
     ),
   catalog: ({ addonId }) => forward(addonId, 'catalog', undefined),
 });
+
+const hostMethods = [
+  'librarySearch',
+  'checkForUpdates',
+  'icon',
+  'config',
+  'configure',
+  'runTask',
+  'securityCheck',
+  'tasks',
+  'install',
+  'update',
+  'pendingUpdates',
+  'clean',
+  'remove',
+  'restart',
+] as const;
+
+/**
+ * Adapter: addon calls and management that core does not shape itself
+ * (installing, saved config, deferred tasks). Hosts serve it next to
+ * `Addons`; the two are separate so `Addons` stays a thin event forwarder.
+ */
+export type AddonHostShape = HostShape<
+  typeof AddonsGroup,
+  (typeof hostMethods)[number]
+>;
+
+export class AddonHost extends Context.Tag('@ogi-sdk/core/AddonHost')<
+  AddonHost,
+  AddonHostShape
+>() {}
+
+export const AddonHostHandlers = delegate(AddonsGroup, AddonHost, hostMethods);

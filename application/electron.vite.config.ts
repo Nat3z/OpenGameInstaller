@@ -17,7 +17,7 @@ export default defineConfig({
         input: {
           index: resolve(__dirname, 'src/electron/main.ts'),
         },
-        external: ['original-fs', 'node-datachannel', 'utp-native'],
+        external: ['original-fs'],
       },
     },
   },

@@ -4,9 +4,6 @@ import type {
   CatalogCarouselItem,
   CatalogResponse,
   CatalogSection,
-  ConfigurationFile,
-  OGIAddonConfiguration,
-  OGIAddonSDKEventListener,
 } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { onMount } from 'svelte';
@@ -20,14 +17,13 @@ import {
   selectedView,
   viewOpenedWhenChanged,
 } from '@/frontend/store.svelte';
-import { getAddonServerPromise, queryConnectedAddons } from '@/frontend/utils';
+import {
+  type AddonInfo,
+  addonCall,
+  queryConnectedAddons,
+} from '@/frontend/utils';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
-
-interface ConfigTemplateAndInfo extends OGIAddonConfiguration {
-  configTemplate: ConfigurationFile;
-  eventsAvailable: OGIAddonSDKEventListener[];
-}
 
 interface AddonCatalog {
   addonId: string;
@@ -49,7 +45,7 @@ interface DiscoverCarouselItem extends CatalogCarouselItem {
   addonName: string;
 }
 
-let addons: ConfigTemplateAndInfo[] = $state([]);
+let addons: AddonInfo[] = $state([]);
 let catalogs: AddonCatalog[] = $state([]);
 let loading = $state(true);
 let allSections = $state<AllSections[]>([]);
@@ -224,18 +220,16 @@ function openFeaturedCarouselItem(item: DiscoverCarouselItem) {
 async function loadCatalogs() {
   try {
     loading = true;
-    addons = await runFrontendEffect(
-      queryConnectedAddons<ConfigTemplateAndInfo>()
-    );
-    const addonServer = await getAddonServerPromise();
+    addons = await runFrontendEffect(queryConnectedAddons());
 
     const catalogPromises = addons.map(async (addonInfo) => {
-      const addon = addonServer.addon(addonInfo.id);
       if (!addonInfo.eventsAvailable.includes('catalog')) {
         return null;
       }
       try {
-        const catalogData = (await addon.catalog()) as CatalogResponse;
+        const catalogData = (await runFrontendEffect(
+          addonCall.catalog(addonInfo.id)
+        )) as CatalogResponse;
         const normalizedCatalog = normalizeCatalog(catalogData);
 
         return {

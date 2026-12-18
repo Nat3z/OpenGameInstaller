@@ -2,40 +2,64 @@
 import { formatError, UpdateError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
-import core from '@/frontend/lib/core';
+import { hostToken, ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { updatesManager } from '@/frontend/states.svelte';
 import {
   type AddonInfo,
-  fetchAddonsWithConfigure,
-  getAddonServer,
   isAddonEventAvailable,
+  queryConnectedAddons,
 } from '@/frontend/utils';
 import { supportsStorefront } from '@/lib/storefronts';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 
 let updateCheckRunId = 0;
+/**
+ * The host last swept to the end; a reconnect to the same one keeps its
+ * badges. One cut short by a dropped connection runs again.
+ */
+let sweptHost: string | undefined;
+/** Connection drops so far, so a sweep can tell it was cut short. */
+let drops: number = 0;
+/** A sweep is still listing addons, which waits for their startup. */
+let listing: boolean = false;
 
+// The host may have started its addons before this window connected, so a
+// new host is checked on connect; the event covers a startup still in
+// progress (addons being set up) and restarts after that, unless a sweep's
+// list is still waiting on that same startup.
+ogi.connection.subscribe((status) => {
+  if (status !== 'connected') drops++;
+  else if (hostToken() !== sweptHost) void onAddonManifestsReady();
+});
 document.addEventListener('addon-manifests-ready', () => {
-  void onAddonManifestsReady();
+  if (!listing) void onAddonManifestsReady();
 });
 
 async function onAddonManifestsReady() {
+  const host = hostToken();
+  const dropped = drops;
+  listing = true;
   await runFrontendEffect(
     Effect.gen(function* () {
-      // the handshake retries its addon-server queries forever; bound it so
-      // this handler can't hang indefinitely when the server never comes up
-      const connectedAddons = yield* fetchAddonsWithConfigure().pipe(
+      // bounded so this handler can't hang while the host is unreachable
+      const connectedAddons = yield* queryConnectedAddons().pipe(
         Effect.timeoutFail({
           duration: '30 seconds',
           onTimeout: () =>
             new UpdateError({
-              message: 'Timed out configuring addons for update checks',
+              message: 'Timed out listing addons for update checks',
             }),
-        })
+        }),
+        Effect.ensuring(
+          Effect.sync(() => {
+            listing = false;
+          })
+        )
       );
       yield* checkForAppUpdates(connectedAddons);
+      if (drops === dropped) sweptHost = host;
     }).pipe(
       Effect.catchAll((error) =>
         logger.error(
@@ -56,13 +80,15 @@ function checkForAppUpdates(connectedAddons: AddonInfo[]) {
   logger.sync.info('checking for app updates');
 
   const workflow = Effect.gen(function* () {
-    const library = yield* Effect.tryPromise({
-      try: () => core.library.getAllApps(),
-      catch: (cause) =>
-        new UpdateError({
-          message: `Failed to load library: ${formatError(cause)}`,
-        }),
-    });
+    const library = yield* ogi.effect.library.list().pipe(
+      Effect.timeout('15 seconds'),
+      Effect.mapError(
+        (cause) =>
+          new UpdateError({
+            message: `Failed to load library: ${formatError(cause)}`,
+          })
+      )
+    );
     // narrow the spinner to games with an update-capable addon before touching
     // the addon server, so everything else returns to PLAY immediately
     const checkableApps = library
@@ -81,47 +107,38 @@ function checkForAppUpdates(connectedAddons: AddonInfo[]) {
       );
     }
     if (checkableApps.length === 0) return;
-    // bound resolution so a permanently unavailable addon server (getAddonServer
-    // retries forever) can't leave checkable games stuck on the spinner
-    const addonServer = yield* getAddonServer().pipe(
-      Effect.timeoutFail({
-        duration: '15 seconds',
-        onTimeout: () =>
-          new UpdateError({
-            message: 'Timed out resolving addon server for update checks',
-          }),
-      })
-    );
     yield* Effect.forEach(
       checkableApps,
       ({ app, addons }) =>
         Effect.gen(function* () {
           // One addon failing must not hide updates served by the others.
           for (const addon of addons) {
-            const update = yield* Effect.tryPromise({
-              try: () =>
-                addonServer.addon(addon.id).checkForUpdates({
-                  appID: app.appID,
-                  storefront: app.storefront,
-                  currentVersion: app.version,
-                }) as Promise<{ available: boolean; version: string }>,
-              catch: (cause) =>
-                new UpdateError({
-                  message: `Failed to check for updates: ${formatError(cause)}`,
-                }),
-            }).pipe(
-              Effect.catchAll((error) =>
-                logger
-                  .error(
-                    'Error checking for updates for app',
-                    app.name,
-                    'via',
-                    addon.name,
-                    error
-                  )
-                  .pipe(Effect.as(undefined))
-              )
-            );
+            const update = yield* ogi.effect.addons
+              .checkForUpdates({
+                addonId: addon.id,
+                appID: app.appID,
+                storefront: app.storefront,
+                currentVersion: app.version,
+              })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new UpdateError({
+                      message: `Failed to check for updates: ${formatError(cause)}`,
+                    })
+                ),
+                Effect.catchAll((error) =>
+                  logger
+                    .error(
+                      'Error checking for updates for app',
+                      app.name,
+                      'via',
+                      addon.name,
+                      error
+                    )
+                    .pipe(Effect.as(undefined))
+                )
+              );
             if (update?.available && runId === updateCheckRunId) {
               updatesManager.addAppUpdate({
                 appID: app.appID,

@@ -7,11 +7,13 @@ on:
     paths:
       - "packages/errors/package.json"
       - "packages/logger/package.json"
+      - "packages/protocol/package.json"
       - "packages/ogi-addon/package.json"
       - "packages/addon-server/package.json"
       - "packages/all-debrid/package.json"
       - "packages/client-kit/package.json"
       - "packages/connection/package.json"
+      - "packages/core/package.json"
       - "packages/executor/package.json"
       - "packages/real-debrid/package.json"
       - "packages/ogi/package.json"
@@ -24,11 +26,13 @@ on:
         options:
           - packages/errors
           - packages/logger
+          - packages/protocol
           - packages/ogi-addon
           - packages/addon-server
           - packages/all-debrid
           - packages/client-kit
           - packages/connection
+          - packages/core
           - packages/executor
           - packages/real-debrid
           - packages/ogi
@@ -51,6 +55,7 @@ jobs:
             {"dir":"packages/all-debrid","tag-prefix":"all-debrid-js"},
             {"dir":"packages/client-kit","tag-prefix":"ogi-sdk-client-kit"},
             {"dir":"packages/connection","tag-prefix":"ogi-sdk-connect"},
+            {"dir":"packages/core","tag-prefix":"ogi-sdk-core"},
             {"dir":"packages/executor","tag-prefix":"ogi-sdk-executor"},
             {"dir":"packages/real-debrid","tag-prefix":"real-debrid-js"},
             {"dir":"packages/ogi","tag-prefix":"ogi-kit"}
@@ -77,6 +82,8 @@ jobs:
             tag-prefix: ogi-errors
           - dir: packages/logger
             tag-prefix: ogi-logger
+          - dir: packages/protocol
+            tag-prefix: ogi-sdk-protocol
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -101,7 +108,7 @@ jobs:
           SELECTED_PACKAGE: ${{ inputs.package }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && \
-             { [ "$SELECTED_PACKAGE" = "packages/errors" ] || [ "$SELECTED_PACKAGE" = "packages/logger" ]; } && \
+             { [ "$SELECTED_PACKAGE" = "packages/errors" ] || [ "$SELECTED_PACKAGE" = "packages/logger" ] || [ "$SELECTED_PACKAGE" = "packages/protocol" ]; } && \
              [ "$SELECTED_PACKAGE" != "$PACKAGE_DIR" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -189,11 +196,13 @@ jobs:
           for PACKAGE_DIR in \
             packages/errors \
             packages/logger \
+            packages/protocol \
             packages/ogi-addon \
             packages/addon-server \
             packages/all-debrid \
             packages/client-kit \
             packages/connection \
+            packages/core \
             packages/executor \
             packages/real-debrid \
             packages/ogi; do
@@ -216,11 +225,13 @@ jobs:
           const packageNames = [
             '@ogi-sdk/errors',
             '@ogi-sdk/logger',
+            '@ogi-sdk/protocol',
             'ogi-addon',
             '@ogi-sdk/addon-server',
             'all-debrid-js',
             '@ogi-sdk/client-kit',
             '@ogi-sdk/connect',
+            '@ogi-sdk/core',
             '@ogi-sdk/executor',
             'real-debrid-js',
             'ogi-kit',
@@ -336,7 +347,8 @@ jobs:
         run: bun run build
 
       # Matrix packages publish in parallel, so wait for sibling packages this one
-      # depends on (e.g. ogi-kit on @ogi-sdk/executor) to reach npm first.
+      # depends on (e.g. ogi-kit on @ogi-sdk/executor, core on @ogi-sdk/connect)
+      # to reach npm first. Shared ones (core's @ogi-sdk/protocol) already did.
       - name: Wait for workspace dependencies on npm
         if: steps.version-check.outputs.changed == 'true'
         env:

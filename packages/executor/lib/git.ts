@@ -9,7 +9,9 @@ const logger = createLogger(LOGGER_PREFIXES.executor);
 const runGitProcess = (
   cwd: string,
   args: string[],
-  operation: string
+  operation: string,
+  /** Expected failures (probes) stay out of the error log. */
+  quiet: boolean = false
 ): Effect.Effect<string, AddonError> =>
   Effect.gen(function* () {
     const filteredArgs = args.filter(Boolean);
@@ -40,7 +42,7 @@ const runGitProcess = (
       child.stderr?.on('data', (data) => {
         const text = data.toString();
         stderr += text;
-        logger.sync.error(text);
+        if (!quiet) logger.sync.error(text);
       });
       child.on('error', (cause) => {
         if (settled) return;
@@ -65,7 +67,7 @@ const runGitProcess = (
             )
           );
         } else {
-          // Git progress and "Already up to date" often land on stderr.
+          // Git progress often lands on stderr.
           resume(Effect.succeed((stdout + stderr).trim()));
         }
       });
@@ -76,15 +78,19 @@ const runGitProcess = (
     });
   });
 
+/** Where a fetched checkout stands against its upstream. */
+export type FetchStatus = 'up-to-date' | 'behind' | 'no-upstream';
+
 /** Effect-based git operations for an addon checkout. */
 export class Git {
   constructor(private readonly addon: { readonly path: string }) {}
 
   private execGit(
     args: string[],
-    operation: string
+    operation: string,
+    quiet?: boolean
   ): Effect.Effect<string, AddonError> {
-    return runGitProcess(this.addon.path, args, operation);
+    return runGitProcess(this.addon.path, args, operation, quiet);
   }
 
   public clone(
@@ -104,16 +110,45 @@ export class Git {
     return runGitProcess(dirname(target), args, 'clone').pipe(Effect.asVoid);
   }
 
-  public fetch(
-    extraArgs: string[] = []
-  ): Effect.Effect<{ readonly alreadyUpToDate: boolean }, AddonError> {
-    return this.execGit(['fetch', ...extraArgs], 'fetch').pipe(
-      Effect.map((result) => ({
-        alreadyUpToDate:
-          result.includes('Already up to date.') ||
-          result.includes('Already up-to-date.'),
-      }))
-    );
+  /**
+   * Fetches, then reports whether HEAD's upstream has commits HEAD lacks
+   * (`git fetch` never says "Already up to date"; only a merge does). A
+   * checkout ahead of its upstream has nothing to pull, so it is up to date.
+   * One with no upstream (detached, or a local branch) is `no-upstream`.
+   */
+  public fetch(extraArgs: string[] = []): Effect.Effect<
+    {
+      readonly status: FetchStatus;
+      /** `status === 'up-to-date'`. */
+      readonly alreadyUpToDate: boolean;
+    },
+    AddonError
+  > {
+    return Effect.gen(this, function* () {
+      yield* this.execGit(['fetch', ...extraArgs], 'fetch');
+      // A detached HEAD has no upstream: asked first, quietly, so git never
+      // logs a `fatal:` for it.
+      const branch = yield* this.execGit(
+        ['symbolic-ref', '-q', 'HEAD'],
+        'check for a branch',
+        true
+      ).pipe(Effect.option);
+      const behind =
+        branch._tag === 'None'
+          ? undefined
+          : yield* this.execGit(
+              ['rev-list', '--count', 'HEAD..@{upstream}'],
+              'count upstream commits',
+              true
+            ).pipe(Effect.orElseSucceed(() => undefined));
+      const status: FetchStatus =
+        behind === undefined
+          ? 'no-upstream'
+          : Number(behind) > 0
+            ? 'behind'
+            : 'up-to-date';
+      return { status, alreadyUpToDate: status === 'up-to-date' };
+    });
   }
 
   public fetchRef(
@@ -249,6 +284,13 @@ export class Git {
     return this.execGit(
       ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`],
       `resolve ref ${ref}`
+    );
+  }
+
+  /** Moves HEAD to `ref`, keeping local edits (refuses if they'd be lost). */
+  public resetKeep(ref: string): Effect.Effect<void, AddonError> {
+    return this.execGit(['reset', '--keep', ref], `reset --keep ${ref}`).pipe(
+      Effect.asVoid
     );
   }
 

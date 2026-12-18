@@ -3,7 +3,6 @@ import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
 import { onMount } from 'svelte';
 import { fly } from 'svelte/transition';
-import { parseAddonLink } from '@/electron/lib/addon-links';
 import CustomDropdown from '@/frontend/components/CustomDropdown.svelte';
 import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
 import InputModal from '@/frontend/components/modal/InputModal.svelte';
@@ -13,6 +12,7 @@ import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
 import RangeInput from '@/frontend/components/RangeInput.svelte';
 import ThemePicker from '@/frontend/components/ThemePicker.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import {
   settings,
@@ -21,6 +21,7 @@ import {
 } from '@/frontend/lib/core/state.svelte';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import { createNotification } from '@/frontend/store.svelte';
+import { parseAddonLink } from '@/lib/addon-links';
 import type { UpdateChannel } from '@/lib/electron-rpc';
 import { DEFAULT_SETTINGS, type Settings } from '@/lib/state';
 
@@ -107,16 +108,6 @@ let options: OptionsCategory[] = [
           'disable',
         ],
         type: 'string',
-      },
-      parallelChunkCount: {
-        displayName: 'Parallelize Downloads',
-        description:
-          "The number of parallel downloads to use per download. More doesn't always mean faster.",
-        defaultValue: 8,
-        value: 8,
-        type: 'number',
-        max: 32,
-        min: 1,
       },
       bandwidthLimit: {
         displayName: 'Bandwidth Limit (MiB/s)',
@@ -281,23 +272,6 @@ let options: OptionsCategory[] = [
         defaultValue: false,
         value: false,
         type: 'boolean',
-      },
-      clientSdkUrl: {
-        displayName: 'Client SDK URL',
-        description: 'The URL of the client SDK',
-        defaultValue: 'ws://127.0.0.1:7654',
-        value: '',
-        type: 'string',
-      },
-      showEventsPerSec: {
-        displayName: 'Show Events Per Sec',
-        description: 'Show the number of events processed per second',
-        defaultValue: '',
-        value: '',
-        type: 'action',
-        action: () => {
-          document.dispatchEvent(new Event('dbg:events-proc-toggle'));
-        },
       },
       showNotificationSideView: {
         displayName: 'Show Notification Side View',
@@ -535,7 +509,7 @@ async function installAddons() {
     return;
   }
   updateConfig();
-  await runFrontendEffect(electronRpc.installAddons(addons));
+  await runFrontendEffect(ogi.effect.addons.install({ links: addons }));
   isInstallingAddons = false;
 }
 
@@ -551,20 +525,20 @@ async function cleanAddons() {
     isCleaningAddons = false;
     return;
   }
-  await runFrontendEffect(electronRpc.cleanAddons(addons));
+  await runFrontendEffect(ogi.effect.addons.clean({ links: addons }));
   isCleaningAddons = false;
 }
 
 async function updateAddons() {
   isUpdatingAddons = true;
-  await runFrontendEffect(electronRpc.updateAddons());
+  await runFrontendEffect(ogi.effect.addons.update());
   isUpdatingAddons = false;
 }
 
 async function restartAddonServer() {
   isRestartingServer = true;
   await runFrontendEffect(
-    electronRpc.restartAddonServer().pipe(
+    ogi.effect.addons.restart().pipe(
       Effect.catchAll((error) =>
         logger.error('Failed to restart addon server:', error)
       ),
@@ -585,7 +559,7 @@ async function saveSteamGridDbKey(): Promise<void> {
     'steamgriddb-api-key'
   ) as HTMLInputElement | null;
   const saved = await runFrontendEffect(
-    electronRpc.oobe.setSteamGridDBKey(input?.value.trim() ?? '')
+    ogi.effect.tools.setSteamGridDBKey({ key: input?.value.trim() ?? '' })
   );
   if (saved) {
     doSteamGridDBReconfigure = false;
@@ -690,17 +664,19 @@ function handleCompatibilityToolChange(detail: { selectedId: string }) {
 }
 
 async function loadCompatibilityTools() {
-  const tools: { id: string; name: string }[] = await runFrontendEffect(
-    electronRpc.app
-      .getSteamCompatibilityTools()
-      .pipe(
-        Effect.catchAll((error) =>
-          logger
-            .error('Failed to list Steam compatibility tools:', error)
-            .pipe(Effect.as([]))
+  const tools: { id: string; name: string }[] = [
+    ...(await runFrontendEffect(
+      ogi.effect.tools
+        .compatibilityTools()
+        .pipe(
+          Effect.catchAll((error) =>
+            logger
+              .error('Failed to list Steam compatibility tools:', error)
+              .pipe(Effect.as([]))
+          )
         )
-      )
-  );
+    )),
+  ];
   // Keep a chosen tool selectable even if its directory is gone. The stored
   // default is skipped so an empty scan shows the no-tools hint.
   const storedTool = settings.steamCompatibilityTool;

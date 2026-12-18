@@ -1,7 +1,7 @@
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect, Schedule } from 'effect';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runDetached } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
 import type { DismissedUpdate, RequiredReadd } from '@/lib/state';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
@@ -10,11 +10,11 @@ let persistenceReady = false;
 
 /** Loads the persisted update state; persistence starts once it is loaded. */
 export function loadPersistedUpdateState() {
-  return electronRpc.state.getUpdateState().pipe(
+  return ogi.effect.settings.updateState().pipe(
     Effect.tap((state) =>
       Effect.sync(() => {
-        appUpdates.requiredReadds = state.requiredReadds;
-        appUpdates.dismissedUpdates = state.dismissedUpdates;
+        appUpdates.requiredReadds = [...state.requiredReadds];
+        appUpdates.dismissedUpdates = [...state.dismissedUpdates];
         persistenceReady = true;
       })
     ),
@@ -41,13 +41,6 @@ export let appUpdates = $state({
   updateSweepResolving: false,
 });
 
-export function queueRequiredReadd(appID: number, steamAppId?: number): void {
-  appUpdates.requiredReadds = [
-    ...appUpdates.requiredReadds.filter((entry) => entry.appID !== appID),
-    { appID, steamAppId },
-  ];
-}
-
 export function getRequiredReadd(appID: number): RequiredReadd | undefined {
   return appUpdates.requiredReadds.find((entry) => entry.appID === appID);
 }
@@ -65,7 +58,7 @@ $effect.root(() => {
     // Never persist the empty initial state over what is on disk.
     if (!persistenceReady) return;
     runDetached(
-      electronRpc.state.setUpdateState({ requiredReadds, dismissedUpdates }),
+      ogi.effect.settings.setUpdateState({ requiredReadds, dismissedUpdates }),
       'Failed to persist update state'
     );
   });

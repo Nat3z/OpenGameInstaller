@@ -111,10 +111,9 @@ function makeElectronRpcClient(
             rest.length === 0
               ? rpcClient[tag as keyof typeof rpcClient]
               : (
-                  rpcClient[prefix as keyof typeof rpcClient] as Record<
-                    string,
-                    unknown
-                  >
+                  rpcClient[
+                    prefix as keyof typeof rpcClient
+                  ] as unknown as Record<string, unknown>
                 )[rest.join('.')];
           return (
             rpcMethod as (

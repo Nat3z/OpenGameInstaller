@@ -1,9 +1,10 @@
 <script lang="ts">
-import { Effect } from 'effect';
+import type { GameRemoval } from '@ogi-sdk/client-kit';
+import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { keepWatching, ogi } from '@/frontend/lib/core/ogi';
 import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import { gameRemovalTasks, gamesLaunched } from '@/frontend/store.svelte';
-import type { GameRemovalProgress } from '@/lib/electron-rpc.js';
 
 const launchParams = new URLSearchParams(window.location.search);
 const shortcutLaunchGameId = (() => {
@@ -12,6 +13,8 @@ const shortcutLaunchGameId = (() => {
   const parsed = parseInt(launchGameId, 10);
   return Number.isNaN(parsed) ? null : parsed;
 })();
+
+const logger = createLogger(LOGGER_PREFIXES.frontend);
 
 const isShortcutLaunchForGame = (appID: number) =>
   shortcutLaunchGameId !== null && shortcutLaunchGameId === appID;
@@ -41,45 +44,32 @@ document.addEventListener('game:launch', (event: Event) => {
 document.addEventListener('game:launch-error', (event: Event) => {
   const appID = (event as CustomEvent).detail.id;
   gamesLaunched.update((games) => {
-    delete games[appID];
+    // A forwarded launch of a game already running fails too; it still runs.
+    if (games[appID] !== 'launched') delete games[appID];
     return games;
   });
 });
 
-// Upserts a removal task from an IPC event or the startup snapshot. A terminal
-// task is final: stale progress events queued during a reload are ignored. The
-// main process sends the completion/failure notification itself.
-function recordRemovalProgress(payload: GameRemovalProgress) {
-  gameRemovalTasks.update((tasks) => {
-    const existing = tasks.find((task) => task.id === payload.id);
-    if (existing && existing.status !== 'running') return tasks;
-    if (existing) {
-      return tasks.map((task) =>
-        task.id === payload.id ? { ...task, ...payload } : task
-      );
-    }
-    return [...tasks, { ...payload, timestamp: Date.now() }];
-  });
-}
-
-document.addEventListener('game:removal-progress', (event: Event) => {
-  recordRemovalProgress((event as CustomEvent).detail as GameRemovalProgress);
-});
-
-// Deletions that started or finished before this renderer loaded (e.g. a
-// reload mid-removal) only live in the main process; pull them in so the
-// Tasks view survives.
-runDetached(
-  electronRpc.app.getRemovalTasks().pipe(
-    Effect.map((tasks) => {
-      for (const task of tasks) recordRemovalProgress(task);
-    })
-  ),
-  'Failed to load pending game removals'
+// Background deletions live on the host; the list arrives on subscribe, after
+// each change and after a reconnect. Finished tasks stay until dismissed, and
+// the host sends the completion notification itself.
+keepWatching(
+  ogi.removals.subscribe,
+  (removals: readonly GameRemoval[]) => {
+    gameRemovalTasks.update((tasks) =>
+      removals.map((removal) => ({
+        ...removal,
+        timestamp:
+          tasks.find((task) => task.id === removal.id)?.timestamp ?? Date.now(),
+      }))
+    );
+  },
+  (error) =>
+    logger.sync.warn('Game removals stopped updating; resubscribing', error)
 );
 
-// The main process runs every session's post hooks and frees the game (the
-// window may be gone by then), so the window only clears its state. A quit
+// The host runs every session's post hooks and frees the game (the window
+// may be gone by then), so the window only clears its state. A quit
 // waits for those hooks.
 document.addEventListener('game:exit', (event: Event) => {
   const appID = (event as CustomEvent).detail.id as number;
@@ -91,6 +81,13 @@ document.addEventListener('game:exit', (event: Event) => {
   if (isShortcutLaunchForGame(appID))
     runDetached(electronRpc.app.showWindow(), 'Failed to show the window');
 });
+
+// A shortcut window hidden while its game runs comes back for any prompt.
+for (const prompt of ['input-asked', 'confirm-asked'])
+  document.addEventListener(prompt, () => {
+    if (shortcutLaunchGameId !== null)
+      runDetached(electronRpc.app.showWindow(), 'Failed to show the window');
+  });
 
 // A Steam shortcut's window is done once its session's post hooks are.
 document.addEventListener('game:session-ended', (event: Event) => {

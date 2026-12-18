@@ -10,8 +10,9 @@ const isEntry = Schema.is(LibraryEntry);
 
 /** A stored game the wire can't carry is dropped, not the whole list. */
 const sendable = (game: LibraryInfo): boolean => {
+  const { appID } = game;
   if (isEntry(game)) return true;
-  logger.sync.warn(`[library] Skipping ${game.appID}: its entry is invalid`);
+  logger.sync.warn(`[library] Skipping ${appID}: its entry is invalid`);
   return false;
 };
 

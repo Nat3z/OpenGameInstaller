@@ -213,6 +213,11 @@ export class AddonServer {
     this.extraSecrets.add(secret);
   }
 
+  /** Turns the secret check on or off for connections from now on. */
+  public setSecurityCheck(enabled: boolean): void {
+    this.config.securityCheck = enabled;
+  }
+
   public acceptsSecret(secret: string | undefined): boolean {
     return (
       !!secret &&

@@ -15,6 +15,7 @@ import { EventsLive } from '../events/events';
 import { LibraryLive, LibraryStore } from '../library/library';
 import {
   AddonCalls,
+  type ArchiveKind,
   Debrid,
   type DownloadRecord,
   type DownloadRequest,
@@ -57,11 +58,27 @@ type Options = {
   setupVersion?: string;
   /** Redistributables fail once, then succeed. */
   redistFails?: boolean;
-  /** Setup (or redistributables) waits on this, to act mid-step. */
-  hold?: { setup?: Deferred.Deferred<void>; redist?: Deferred.Deferred<void> };
+  /** Extraction, setup or redistributables wait on this, to act mid-step. */
+  hold?: {
+    extract?: Deferred.Deferred<void>;
+    setup?: Deferred.Deferred<void>;
+    redist?: Deferred.Deferred<void>;
+  };
+  /** Old files will not move back (a half-written folder in the way). */
+  revertFails?: boolean;
+  /** Some old files will not move aside. */
+  stageFails?: boolean;
   /** Saving a record at this step fails (a full disk, say). */
   saveFailsAt?: DownloadRecord['step'];
   records?: DownloadRecord[];
+  /** The files debrid hands back (default: one `game.zip`). */
+  debridFiles?: string[];
+  /** The torrent engine refuses to start (a bad magnet, say). */
+  torrentRefuses?: string;
+  /** Paths already on disk before the download. */
+  existing?: string[];
+  /** What a cancelled local torrent reports having written. */
+  cancelEntries?: string[];
 };
 
 const harness = (options: Options = {}) => {
@@ -72,6 +89,8 @@ const harness = (options: Options = {}) => {
   const library = new Map<number, LibraryInfo>();
   const sleep: boolean[] = [];
   const stagedAtMove: string[][] = [];
+  /** What each staging was told to keep. */
+  const kept: string[][] = [];
   const release = Effect.runSync(Deferred.make<EngineOutcome>());
   let setupFails = options.setupFails;
   let redistFails = options.redistFails;
@@ -108,11 +127,30 @@ const harness = (options: Options = {}) => {
             };
           }),
         torrent: (kind: string, _link: string, folder: string) =>
-          Effect.sync(() => {
-            calls.push(`torrent:${kind}:${folder}`);
-            return { id: `engine-${++engineCount}`, done: engineDone() };
-          }),
-        cancel: (id: string) => Effect.sync(() => calls.push(`cancel:${id}`)),
+          options.torrentRefuses
+            ? Effect.fail(
+                new DownloadError({ message: options.torrentRefuses })
+              )
+            : Effect.sync(() => {
+                calls.push(`torrent:${kind}:${folder}`);
+                return { id: `engine-${++engineCount}`, done: engineDone() };
+              }),
+        // Like the real engines: a cancel settles the engine's `done`.
+        cancel: (id: string) =>
+          Effect.sync(() => calls.push(`cancel:${id}`)).pipe(
+            Effect.zipRight(
+              Deferred.succeed(release, {
+                _tag: 'Cancelled',
+                entries: options.cancelEntries,
+              })
+            )
+          ),
+        discard: (files: readonly { path: string }[]) =>
+          Effect.sync(() =>
+            calls.push(`discard:${files.map((file) => file.path).join(',')}`)
+          ),
+        release: (folder: string) =>
+          Effect.sync(() => calls.push(`release:${folder}`)),
       }))
     ),
     Layer.succeed(Debrid, {
@@ -121,35 +159,53 @@ const harness = (options: Options = {}) => {
           calls.push(`debrid:${service}`);
           return {
             zipped: service === 'torbox',
-            files: [{ link: 'https://debrid/file', name: 'game.zip' }],
+            files: (options.debridFiles ?? ['game.zip']).map((name) => ({
+              link: `https://debrid/${name}`,
+              name,
+            })),
           };
         }),
     }),
     Layer.succeed(SetupFiles, {
-      stageOldFiles: (folder) =>
+      stageOldFiles: (folder, keep) =>
         Effect.sync(() => {
           calls.push(`stage:${folder}`);
+          kept.push([...keep]);
           // What a crash right now would leave on disk.
           stagedAtMove.push(
             [...saved.values()].map((record) => record.staged ?? '')
           );
-          return { staged: true, failed: 0 };
+          return { staged: true, failed: options.stageFails ? 1 : 0 };
         }),
       revertOldFiles: (folder) =>
         Effect.sync(() => {
           calls.push(`revert:${folder}`);
-          return true;
+          return !options.revertFails;
         }),
       discardOldFiles: (folder) =>
         Effect.sync(() => void calls.push(`discard:${folder}`)),
+      exists: (path) => Effect.succeed((options.existing ?? []).includes(path)),
       contentRoot: (directory) => Effect.succeed(`${directory}/Game`),
-      findArchive: (path, kind) =>
-        Effect.succeed(kind === 'zip' ? `${path}/game.zip` : null),
+      // Resolved like a Windows host would: its own separators, not the
+      // record's.
+      findArchive: (path, kind) => {
+        if (kind === 'zip') return Effect.succeed(`${path}/game.zip`);
+        const name = (options.debridFiles ?? [])
+          .filter((file) => file.includes(`.${kind}`))
+          .sort()[0];
+        return Effect.succeed(
+          name ? `${path.replaceAll('/', '\\')}\\${name}` : null
+        );
+      },
       extract: (_, archive, output) =>
-        Effect.sync(() => {
-          calls.push(`extract:${archive}`);
-          return output;
-        }),
+        Effect.sync(() => calls.push(`extract:${archive}`)).pipe(
+          Effect.andThen(
+            options.hold?.extract
+              ? Deferred.await(options.hold.extract)
+              : Effect.void
+          ),
+          Effect.as(output)
+        ),
       remove: (paths) =>
         Effect.sync(() => calls.push(`remove:${paths.join(',')}`)),
     }),
@@ -268,6 +324,7 @@ const harness = (options: Options = {}) => {
     until,
     pipeline,
     stagedAtMove,
+    kept,
   };
 };
 
@@ -309,6 +366,33 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test("an addon's raw files wait for the lane and skip setup", async () => {
+    const h = harness({ engine: 'hold' });
+    const game = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    await h.until(game, (d) => d.status === 'downloading');
+    const raw = await h.pipeline((p) =>
+      p.enqueueFiles({
+        name: 'Patch',
+        addonSource: 'addon',
+        files: [{ link: 'https://cdn/patch.bin', path: '/dl/patch.bin' }],
+      })
+    );
+    // Queued behind the game: no engine for it yet.
+    expect((await h.until(raw.id, (d) => d.name === 'Patch')).status).toBe(
+      'queued'
+    );
+    expect(h.calls).toEqual(['direct:/dl/Game/game.zip']);
+    await Effect.runPromise(Deferred.succeed(h.release, { _tag: 'Completed' }));
+    expect(await Effect.runPromise(raw.done)).toEqual({ _tag: 'Completed' });
+    expect(h.calls).toContain('direct:/dl/patch.bin');
+    expect(h.calls.filter((call) => call.startsWith('setup'))).toEqual([
+      'setup:/dl/Game/',
+    ]);
+    await h.runtime.dispose();
+  });
+
   test('torbox: magnet → debrid zip → extract → setup on the content root', async () => {
     const h = harness({ torrents: 'torbox' });
     const id = await h.pipeline((p) =>
@@ -322,6 +406,45 @@ describe('pipeline', () => {
       // Removed only after the setup step is saved.
       'remove:/dl/Game/game.zip',
       'setup:/dl/Game/game/Game/',
+      'install:Game',
+    ]);
+    await h.runtime.dispose();
+  });
+
+  test('real-debrid: a 7z or tar payload extracts, and all its parts go', async () => {
+    for (const parts of [['game.7z.001', 'game.7z.002'], ['game.tar.gz']]) {
+      const h = harness({ torrents: 'realdebrid', debridFiles: parts });
+      const id = await h.pipeline((p) =>
+        p.enqueue({ appID: 7, request: magnet })
+      );
+      await h.until(id, (d) => d.status === 'completed');
+      const paths = parts.map((name) => `/dl/Game/${name}`);
+      const archive = `\\dl\\Game\\${parts[0]}`;
+      expect(h.calls).toEqual([
+        'debrid:realdebrid',
+        `direct:${paths.join(',')}`,
+        `extract:${archive}`,
+        `remove:${[archive, ...paths.slice(1)].join(',')}`,
+        'setup:\\dl\\Game\\game/Game/',
+        'install:Game',
+      ]);
+      await h.runtime.dispose();
+    }
+  });
+
+  test('real-debrid: a 7z inside an unpacked game is left alone', async () => {
+    const h = harness({
+      torrents: 'realdebrid',
+      debridFiles: ['game.exe', 'data.7z'],
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await h.until(id, (d) => d.status === 'completed');
+    expect(h.calls).toEqual([
+      'debrid:realdebrid',
+      'direct:/dl/Game/game.exe,/dl/Game/data.7z',
+      'setup:/dl/Game/',
       'install:Game',
     ]);
     await h.runtime.dispose();
@@ -356,6 +479,125 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test('a local torrent update keeps its own folder out of old_files', async () => {
+    const installed: LibraryInfo = {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    };
+    // The torrent names its folder, not the game.
+    const h = harness({
+      engine: { _tag: 'Completed', entries: ['Game.v1.0-GROUP'] },
+    });
+    h.library.set(7, installed);
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet, update: { version: '1.0' } })
+    );
+    await h.until(id, (d) => d.status === 'seeding');
+    expect(h.kept[0]).toContain('Game.v1.0-GROUP');
+    // Set up from inside the torrent's folder, never from `old_files`.
+    expect(h.calls).toContain('setup:/dl/Game/Game.v1.0-GROUP/Game/');
+    expect(h.calls.slice(-2)).toEqual(['update', 'discard:/dl/Game']);
+    await h.runtime.dispose();
+
+    // Not knowing what it wrote, it updates in place.
+    const blind = harness();
+    blind.library.set(7, installed);
+    const again = await blind.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet, update: { version: '1.0' } })
+    );
+    await blind.until(again, (d) => d.status === 'seeding');
+    expect(blind.calls.some((call) => call.startsWith('stage:'))).toBe(false);
+    await blind.runtime.dispose();
+  });
+
+  test('cancelling mid-extraction removes the half-written folder before restoring', async () => {
+    const installed: LibraryInfo = {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    };
+    const cancelMidExtract = async (options: Options) => {
+      const h = harness({
+        torrents: 'torbox',
+        hold: { extract: Effect.runSync(Deferred.make<void>()) },
+        ...options,
+      });
+      h.library.set(7, installed);
+      const id = await h.pipeline((p) =>
+        p.enqueue({ appID: 7, request: magnet, update: { version: '1.0' } })
+      );
+      await h.until(id, (d) => d.status === 'extracting');
+      expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+      return { h, id };
+    };
+
+    const { h, id } = await cancelMidExtract({});
+    const removed = h.calls.findIndex((call) => call.startsWith('remove:'));
+    expect(h.calls[removed]).toContain('/dl/Game/game');
+    expect(h.calls.indexOf('revert:/dl/Game')).toBeGreaterThan(removed);
+    expect(h.saved.has(id)).toBe(false);
+    await h.runtime.dispose();
+
+    // A backup that won't move back keeps its record, so it isn't lost.
+    const stuck = await cancelMidExtract({ revertFails: true });
+    expect(stuck.h.saved.get(stuck.id)?.error).toContain('old_files');
+    await stuck.h.runtime.dispose();
+
+    // The archive is named after the installed game's folder (`game.zip` →
+    // `game/`), so extraction merges into the live install: it stays.
+    const merged = await cancelMidExtract({ existing: ['/dl/Game/game'] });
+    expect(
+      merged.h.calls.some(
+        (call) => call.startsWith('remove:') && call.includes('/dl/Game/game')
+      )
+    ).toBe(false);
+    expect(merged.h.calls).toContain('revert:/dl/Game');
+    await merged.h.runtime.dispose();
+  });
+
+  test("cancelling never removes the library's folder for the game", async () => {
+    // A fresh download of an installed game, extracting over its folder.
+    const h = harness({
+      torrents: 'torbox',
+      hold: { extract: Effect.runSync(Deferred.make<void>()) },
+    });
+    h.library.set(7, {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game/game/Inner',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await h.until(id, (d) => d.status === 'extracting');
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    expect(
+      h.calls.some(
+        (call) => call.startsWith('remove:') && call.includes('/dl/Game/game')
+      )
+    ).toBe(false);
+    await h.runtime.dispose();
+  });
+
   test('a mismatched update keeps its backup; dismissing restores it', async () => {
     const h = harness({ setupVersion: '0.5' });
     h.library.set(7, {
@@ -379,6 +621,60 @@ describe('pipeline', () => {
     expect(h.calls.some((call) => call.startsWith('discard'))).toBe(false);
     await h.pipeline((p) => p.dismiss(id));
     expect(h.calls.at(-1)).toBe('revert:/dl/Game');
+    await h.runtime.dispose();
+  });
+
+  test('an update whose backup would not move back can only be dismissed', async () => {
+    const h = harness({ setupVersion: '0.5', revertFails: true });
+    h.library.set(7, {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct, update: { version: '1.0' } })
+    );
+    await h.until(id, (d) => d.status === 'error');
+    // Giving up fails to restore the backup, so the record stays for it.
+    await h.pipeline((p) => p.dismiss(id));
+    expect(h.saved.get(id)?.error).toContain('old_files');
+    // A retry whose setup succeeded would discard the old install.
+    const refused = await h
+      .pipeline((p) => p.retry(id))
+      .catch((error: Error) => error);
+    expect((refused as Error).message).toContain('Remove it');
+    expect(h.calls.filter((call) => call.startsWith('setup'))).toHaveLength(1);
+    expect(h.calls).not.toContain('discard:/dl/Game');
+    await h.runtime.dispose();
+  });
+
+  test('a half-staged update that will not revert keeps its backup', async () => {
+    const h = harness({ stageFails: true, revertFails: true });
+    h.library.set(7, {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game',
+      launchExecutable: 'game.exe',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct, update: { version: '1.0' } })
+    );
+    const parked = await h.until(id, (d) => d.error != null);
+    expect(parked.error).toContain('old_files');
+    // Setup never ran over the half-moved folder, and the backup is known.
+    expect(h.calls.some((call) => call.startsWith('setup'))).toBe(false);
+    expect(h.saved.get(id)?.staged).toBe('/dl/Game');
     await h.runtime.dispose();
   });
 
@@ -515,6 +811,203 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test('a failed raw download drops its part files, not its targets', async () => {
+    const h = harness({
+      engine: { _tag: 'Failed', error: 'HTTP 500', retryable: true },
+    });
+    const raw = await h.pipeline((p) =>
+      p.enqueueFiles({
+        name: 'Patch',
+        addonSource: 'addon',
+        files: [{ link: 'https://cdn/patch.bin', path: '/dl/patch.bin' }],
+      })
+    );
+    expect((await Effect.runPromise(raw.done))._tag).toBe('Failed');
+    expect(h.calls).toContain('discard:/dl/patch.bin');
+    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    await h.runtime.dispose();
+  });
+
+  test('a dead link fails for good, dropping only its part files', async () => {
+    const h = harness({
+      engine: { _tag: 'Failed', error: 'HTTP 404', retryable: false },
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    const card = await h.until(id, (d) => d.status === 'error');
+    expect(card.error).toBe('HTTP 404');
+    // A file already at the target was never the engine's to delete.
+    expect(h.calls).toContain('discard:/dl/Game/game.zip');
+    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+  });
+
+  test('a local torrent failing for good removes only what it wrote', async () => {
+    const h = harness({
+      engine: {
+        _tag: 'Failed',
+        error: 'bad torrent',
+        retryable: false,
+        entries: ['Game.v1.0-GROUP'],
+      },
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await h.until(id, (d) => d.status === 'error');
+    const release = h.calls.indexOf('release:/dl/Game/');
+    expect(release).toBeGreaterThan(-1);
+    expect(release).toBeLessThan(
+      h.calls.indexOf('remove:/dl/Game/Game.v1.0-GROUP')
+    );
+    expect(h.calls).not.toContain('remove:/dl/Game/');
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+
+    // One that never started (a .torrent 404) wrote nothing to remove.
+    const unstarted = harness({
+      engine: { _tag: 'Failed', error: 'HTTP 404', retryable: false },
+    });
+    const again = await unstarted.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await unstarted.until(again, (d) => d.status === 'error');
+    expect(unstarted.calls.some((call) => call.startsWith('remove:'))).toBe(
+      false
+    );
+    expect(unstarted.saved.size).toBe(0);
+    await unstarted.runtime.dispose();
+  });
+
+  test('a torrent that will not start fails for good without deleting', async () => {
+    const h = harness({ torrentRefuses: 'already downloading' });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    const card = await h.until(id, (d) => d.status === 'error');
+    expect(card.error).toContain('already downloading');
+    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+  });
+
+  test('queued cards show their place in the lane', async () => {
+    const h = harness({ engine: 'hold' });
+    const first = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    await h.until(first, (d) => d.status === 'downloading');
+    const second = await h.pipeline((p) =>
+      p.enqueue({ appID: 8, request: direct })
+    );
+    await h.until(second, (d) => d.queuePosition === 2);
+    const raw = await h.pipeline((p) =>
+      p.enqueueFiles({
+        name: 'Patch',
+        addonSource: 'addon',
+        files: [{ link: 'https://cdn/patch.bin', path: '/dl/patch.bin' }],
+      })
+    );
+    expect(raw.queuePosition).toBe(3);
+    expect((await h.until(first, () => true)).queuePosition).toBe(1);
+    await h.pipeline((p) => p.cancel(second));
+    await h.until(raw.id, (d) => d.queuePosition === 2);
+    await h.runtime.dispose();
+  });
+
+  test("a parked local torrent's client lets go before its files go", async () => {
+    const h = harness({
+      engine: {
+        _tag: 'Failed',
+        error: 'tracker gone',
+        retryable: true,
+        entries: ['Game.v1.0-GROUP'],
+      },
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    await h.until(id, (d) => d.status === 'paused');
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    const release = h.calls.indexOf('release:/dl/Game/');
+    expect(release).toBeGreaterThan(-1);
+    expect(release).toBeLessThan(
+      h.calls.indexOf('remove:/dl/Game/Game.v1.0-GROUP')
+    );
+    await h.runtime.dispose();
+  });
+
+  test('cancelling a local torrent removes only what it wrote', async () => {
+    // Another game with the same name may share the folder.
+    const h = harness({ engine: 'hold', cancelEntries: ['Game.v1.0-GROUP'] });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    while (!h.calls.some((call) => call.startsWith('torrent:')))
+      await Bun.sleep(1);
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    expect(h.calls).toContain('remove:/dl/Game/Game.v1.0-GROUP');
+    expect(h.calls).not.toContain('remove:/dl/Game/');
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+
+    // One that reports nothing written leaves the folder alone.
+    const silent = harness({ engine: 'hold' });
+    const again = await silent.pipeline((p) =>
+      p.enqueue({ appID: 7, request: magnet })
+    );
+    while (!silent.calls.some((call) => call.startsWith('torrent:')))
+      await Bun.sleep(1);
+    expect(await silent.pipeline((p) => p.cancel(again))).toBe(true);
+    expect(silent.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    await silent.runtime.dispose();
+  });
+
+  test('a failed transfer parks with its files; only cancel removes them', async () => {
+    for (const update of [false, true]) {
+      const h = harness({
+        engine: {
+          _tag: 'Failed',
+          error: 'tracker gone',
+          retryable: true,
+          entries: ['Game.v1.0-GROUP'],
+        },
+      });
+      if (update)
+        h.library.set(7, {
+          appID: 7,
+          name: 'Game',
+          version: '0.9',
+          cwd: '/dl/Game',
+          launchExecutable: 'game.exe',
+          capsuleImage: '',
+          coverImage: '',
+          storefront: 'steam',
+          addonsource: 'addon',
+        });
+      const id = await h.pipeline((p) =>
+        p.enqueue({
+          appID: 7,
+          request: magnet,
+          ...(update && { update: { version: '1.0' } }),
+        })
+      );
+      const parked = await h.until(id, (d) => d.status === 'paused');
+      expect(parked.error).toContain('tracker gone');
+      expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+      expect(h.saved.get(id)?.files).toHaveLength(1);
+      expect(h.saved.get(id)?.error).toBeUndefined();
+
+      expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+      // An update's entries may be the installed game's; they stay.
+      expect(h.calls.includes('remove:/dl/Game/Game.v1.0-GROUP')).toBe(!update);
+      expect(h.saved.size).toBe(0);
+      await h.runtime.dispose();
+    }
+  });
+
   test('cancel stops the engine, deletes the files and the record', async () => {
     const h = harness({ engine: 'hold' });
     const id = await h.pipeline((p) =>
@@ -524,6 +1017,21 @@ describe('pipeline', () => {
     expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
     expect(h.calls).toContain('cancel:engine-1');
     expect(h.calls).toContain('remove:/dl/Game/game.zip');
+    expect(h.saved.size).toBe(0);
+    await h.runtime.dispose();
+  });
+
+  test('a cancelled direct update keeps existing targets before staging', async () => {
+    const h = harness({ engine: 'hold' });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct, update: { version: '1.0' } })
+    );
+    await h.until(id, (d) => d.status === 'downloading');
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    expect(h.calls).toContain('cancel:engine-1');
+    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    // The installed targets stay; only the engine's partials go.
+    expect(h.calls).toContain('discard:/dl/Game/game.zip');
     expect(h.saved.size).toBe(0);
     await h.runtime.dispose();
   });
@@ -549,6 +1057,23 @@ describe('pipeline', () => {
     expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
     // The torrent's "file" is the game folder itself: never removed.
     expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    await h.runtime.dispose();
+  });
+
+  test('transfers run one at a time; the next waits as queued', async () => {
+    const h = harness({ engine: 'hold' });
+    const first = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    const second = await h.pipeline((p) =>
+      p.enqueue({ appID: 8, request: direct })
+    );
+    await h.until(first, (d) => d.status === 'downloading');
+    await h.until(second, (d) => d.status === 'queued');
+    expect(h.calls.filter((call) => call.startsWith('direct'))).toHaveLength(1);
+    await Effect.runPromise(Deferred.succeed(h.release, { _tag: 'Completed' }));
+    await h.until(second, (d) => d.status === 'completed');
+    expect(h.calls.filter((call) => call.startsWith('direct'))).toHaveLength(2);
     await h.runtime.dispose();
   });
 

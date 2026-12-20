@@ -1,7 +1,14 @@
 // Server
 
 // Addons
-export { Addons, AddonsHandlers, type AddonsShape } from './addons/addons';
+export {
+  AddonHost,
+  AddonHostHandlers,
+  type AddonHostShape,
+  Addons,
+  AddonsHandlers,
+  type AddonsShape,
+} from './addons/addons';
 // Downloads
 export {
   controlEngine,
@@ -22,16 +29,20 @@ export {
 } from './events/events';
 // Launch
 export {
+  GameAlreadyRunning,
   GameRunner,
   type GameRunnerShape,
+  LaunchCancelled,
   Launcher,
   type LauncherShape,
   LaunchHandlers,
   LaunchHooks,
   type LaunchHooksShape,
   LaunchLive,
+  type LaunchOptions,
 } from './launch/launch';
 export * from './library/delete-guards';
+export { Games, GamesHandlers, type GamesShape } from './library/games';
 export { LibraryHandlers } from './library/handlers';
 // Library
 export {
@@ -63,9 +74,13 @@ export {
 } from './prompts/prompts';
 export {
   type CallHandler,
+  delegate,
   type Handlers,
+  type HostShape,
   type Implementation,
   implement,
+  NotImplemented,
+  notImplemented,
   type StreamHandler,
 } from './server/router';
 export {
@@ -74,3 +89,9 @@ export {
   type OGIServerOptions,
 } from './server/server';
 export { fromWs, type ServerSocket } from './server/socket';
+export {
+  AppSettings,
+  type AppSettingsShape,
+  SettingsHandlers,
+} from './settings/settings';
+export { Tools, ToolsHandlers, type ToolsShape } from './tools/tools';

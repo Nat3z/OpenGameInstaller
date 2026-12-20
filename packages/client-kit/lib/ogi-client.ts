@@ -19,18 +19,17 @@ import {
   type Update,
 } from '@ogi-sdk/protocol';
 import {
-  Cause,
   Deferred,
   type Duration,
   Effect,
   Exit,
-  Fiber,
   Mailbox,
   Option,
   Schema,
   Scope,
   Stream,
 } from 'effect';
+import { type ConnectionObserver, ConnectionState } from './status';
 
 const logger = createLogger(LOGGER_PREFIXES.clientKit);
 
@@ -39,7 +38,7 @@ export type WatchEvent<M extends MethodDef> =
   | { readonly _tag: 'Snapshot'; readonly value: Snapshot<M> }
   | { readonly _tag: 'Update'; readonly value: Update<M> };
 
-type ParamArgs<M extends MethodDef> =
+export type ParamArgs<M extends MethodDef> =
   Params<M> extends void ? [] : [params: Params<M>];
 
 /** Typed methods for one protocol group, e.g. `client.library.list()`. */
@@ -53,6 +52,30 @@ export type GroupClient<G extends Group> = {
           ...args: ParamArgs<G['methods'][K]>
         ) => Stream.Stream<WatchEvent<G['methods'][K]>, ProtocolError>
       : never;
+};
+
+/** Every protocol group, typed, as one client exposes them. */
+export type EffectGroups = {
+  readonly [K in keyof Groups]: GroupClient<Groups[K]>;
+};
+
+/**
+ * What both `EffectOGIClient` (one connection) and `reconnect` (a client
+ * that survives drops) provide.
+ */
+export interface EffectClient extends EffectGroups {
+  readonly connection: ConnectionObserver;
+  /** Groups the server said it implements in `welcome`. */
+  readonly serverGroups: ReadonlyArray<string>;
+  /** Settles with the reason once this client is done for good. */
+  readonly disconnected: Promise<string>;
+}
+
+/** Where a client connects; `client.json` holds exactly this. */
+export type Credentials = {
+  /** e.g. `ws://127.0.0.1:7654/client` */
+  readonly url: string;
+  readonly token: string;
 };
 
 export type OGIClientOptions = {
@@ -82,13 +105,17 @@ type Pending =
  * `@ogi-sdk/protocol` is available, typed from the schemas; calls the server
  * has not implemented fail with `ProtocolError({ tag: 'MethodNotFound' })`.
  */
-export class EffectOGIClient {
+export class EffectOGIClient implements EffectClient {
   readonly library: GroupClient<Groups['library']>;
   readonly downloads: GroupClient<Groups['downloads']>;
   readonly prompts: GroupClient<Groups['prompts']>;
   readonly events: GroupClient<Groups['events']>;
   readonly addons: GroupClient<Groups['addons']>;
+  readonly settings: GroupClient<Groups['settings']>;
+  readonly tools: GroupClient<Groups['tools']>;
 
+  private readonly state = new ConnectionState('connected');
+  readonly connection: ConnectionObserver = this.state;
   private nextId = 0;
   /** Why the socket closed; set once, then every send fails. */
   private closed: string | undefined;
@@ -110,6 +137,8 @@ export class EffectOGIClient {
     this.prompts = this.groupClient(Groups.prompts);
     this.events = this.groupClient(Groups.events);
     this.addons = this.groupClient(Groups.addons);
+    this.settings = this.groupClient(Groups.settings);
+    this.tools = this.groupClient(Groups.tools);
   }
 
   /** Opens the socket, does the `hello` handshake, and closes with the scope. */
@@ -129,7 +158,22 @@ export class EffectOGIClient {
   ): Effect.Effect<EffectOGIClient, ProtocolError> {
     return Effect.async<EffectOGIClient, ProtocolError>((resume) => {
       const WebSocketImpl = options.webSocket ?? globalThis.WebSocket;
-      const socket = new WebSocketImpl(options.url);
+      // A malformed URL throws here; failing (not dying) lets a live client
+      // retry with fresh credentials.
+      let socket: WebSocket;
+      try {
+        socket = new WebSocketImpl(options.url);
+      } catch (cause) {
+        resume(
+          Effect.fail(
+            new ProtocolError({
+              tag: ProtocolErrorTags.Disconnected,
+              message: `Could not open ${options.url}: ${cause instanceof Error ? cause.message : String(cause)}`,
+            })
+          )
+        );
+        return;
+      }
       let client: EffectOGIClient | undefined;
 
       socket.addEventListener('open', () => {
@@ -245,14 +289,31 @@ export class EffectOGIClient {
           method,
           params: yield* encodeParams(def.params, params),
         });
+        // An update this client can't decode (a newer host's event or enum
+        // value) is skipped, not the end of the stream.
         return Mailbox.toStream(mailbox).pipe(
           Stream.mapEffect(
-            (event): Effect.Effect<WatchEvent<any>, ProtocolError> =>
-              decodePayload(
+            (
+              event
+            ): Effect.Effect<Option.Option<WatchEvent<any>>, ProtocolError> => {
+              const decoded = decodePayload(
                 event._tag === 'Snapshot' ? def.snapshot : def.update,
                 event.value
-              ).pipe(Effect.map((value) => ({ _tag: event._tag, value })))
-          )
+              ).pipe(
+                Effect.map((value) => Option.some({ _tag: event._tag, value }))
+              );
+              return event._tag === 'Snapshot'
+                ? decoded
+                : decoded.pipe(
+                    Effect.catchAll((error) =>
+                      logger
+                        .warn(`[ogi-client] skipped a ${method} update`, error)
+                        .pipe(Effect.as(Option.none()))
+                    )
+                  );
+            }
+          ),
+          Stream.filterMap((event) => event)
         );
       })
     );
@@ -325,6 +386,7 @@ export class EffectOGIClient {
   private failAll(reason: string): void {
     this.closed ??= reason;
     this.hungUp.resolve(this.closed);
+    this.state.set('closed');
     const error = new ProtocolError({
       tag: ProtocolErrorTags.Disconnected,
       message: reason,
@@ -363,115 +425,3 @@ const decodePayload = (schema: Schema.Schema.AnyNoContext, raw: unknown) =>
         })
     )
   );
-
-// ---- Promise API ----------------------------------------------------------
-
-/** Typed methods for one group, Promise-shaped for non-Effect frontends. */
-export type PromiseGroupClient<G extends Group> = {
-  readonly [K in keyof G['methods']]: G['methods'][K] extends CallDef<any, any>
-    ? (...args: ParamArgs<G['methods'][K]>) => Promise<Result<G['methods'][K]>>
-    : G['methods'][K] extends StreamDef<any, any, any>
-      ? (
-          ...args: [
-            ...ParamArgs<G['methods'][K]>,
-            onEvent: (event: WatchEvent<G['methods'][K]>) => void,
-          ]
-        ) => () => void
-      : never;
-};
-
-/**
- * Promise client: same methods, no Effect in the caller's code. Streams take
- * a callback and return an unsubscribe function.
- *
- *   const ogi = await OGIClient.connect({ url, token });
- *   const games = await ogi.library.list();
- *   const stop = ogi.library.watch((event) => render(event));
- */
-export class OGIClient {
-  readonly library: PromiseGroupClient<Groups['library']>;
-  readonly downloads: PromiseGroupClient<Groups['downloads']>;
-  readonly prompts: PromiseGroupClient<Groups['prompts']>;
-  readonly events: PromiseGroupClient<Groups['events']>;
-  readonly addons: PromiseGroupClient<Groups['addons']>;
-
-  /** Settles with the reason once the connection is gone. */
-  get disconnected(): Promise<string> {
-    return this.effect.disconnected;
-  }
-
-  /** Groups the server said it implements in `welcome`. */
-  get serverGroups(): ReadonlyArray<string> {
-    return this.effect.serverGroups;
-  }
-
-  private constructor(
-    readonly effect: EffectOGIClient,
-    private readonly scope: Scope.CloseableScope
-  ) {
-    this.library = this.wrap(Groups.library, effect.library);
-    this.downloads = this.wrap(Groups.downloads, effect.downloads);
-    this.prompts = this.wrap(Groups.prompts, effect.prompts);
-    this.events = this.wrap(Groups.events, effect.events);
-    this.addons = this.wrap(Groups.addons, effect.addons);
-  }
-
-  static async connect(options: OGIClientOptions): Promise<OGIClient> {
-    const scope = Effect.runSync(Scope.make());
-    const effect = await run(
-      EffectOGIClient.connect(options).pipe(Scope.extend(scope))
-    );
-    return new OGIClient(effect, scope);
-  }
-
-  async close(): Promise<void> {
-    await Effect.runPromise(Scope.close(this.scope, Exit.void));
-  }
-
-  private wrap<G extends Group>(
-    group: G,
-    client: GroupClient<G>
-  ): PromiseGroupClient<G> {
-    const methods: Record<string, unknown> = {};
-    for (const [name, def] of Object.entries(group.methods)) {
-      const method = (
-        client as unknown as Record<string, (...a: unknown[]) => unknown>
-      )[name]!;
-      methods[name] =
-        def._tag === 'call'
-          ? (...args: unknown[]) =>
-              run(method(...args) as Effect.Effect<unknown, ProtocolError>)
-          : (...args: unknown[]) => {
-              const onEvent = args.pop() as (event: unknown) => void;
-              const fiber = Effect.runFork(
-                (method(...args) as Stream.Stream<unknown, ProtocolError>).pipe(
-                  Stream.runForEach((event) =>
-                    Effect.sync(() => onEvent(event))
-                  ),
-                  Effect.catchAll((error) =>
-                    logger.warn(
-                      `[ogi-client] ${group.name}.${name} ended`,
-                      error
-                    )
-                  )
-                )
-              );
-              return () => {
-                Effect.runFork(Fiber.interrupt(fiber));
-              };
-            };
-    }
-    return methods as PromiseGroupClient<G>;
-  }
-}
-
-/** Like `Effect.runPromise`, but rejects with the ProtocolError itself. */
-const run = <A>(effect: Effect.Effect<A, ProtocolError>): Promise<A> =>
-  Effect.runPromiseExit(effect).then((exit) => {
-    if (Exit.isSuccess(exit)) return exit.value;
-    const failure = Cause.failureOption(exit.cause);
-    throw Option.isSome(failure) ? failure.value : Cause.squash(exit.cause);
-  });
-
-// Re-exported so frontends only need client-kit.
-export { ProtocolError };

@@ -1,7 +1,7 @@
 {
   "name": "@ogi-sdk/client-kit",
   "type": "module",
-  "version": "1.2.2",
+  "version": "2.0.0",
   "exports": {
     ".": {
       "import": {
@@ -11,6 +11,16 @@
       "require": {
         "default": "./build/index.cjs",
         "types": "./build/index.d.cts"
+      }
+    },
+    "./local": {
+      "import": {
+        "default": "./build/local.mjs",
+        "types": "./build/local.d.mts"
+      },
+      "require": {
+        "default": "./build/local.cjs",
+        "types": "./build/local.d.cts"
       }
     }
   },
@@ -25,7 +35,8 @@
     "build": "bun run prebuild && tsdown --config tsdown.config.js",
     "typecheck": "tsc --noEmit",
     "release": "bun run build && npm publish --access public",
-    "release-beta": "bun run build && npm publish --access public --tag future"
+    "release-beta": "bun run build && npm publish --access public --tag future",
+    "test": "bun test"
   },
   "peerDependencies": {
     "typescript": "^5"
@@ -34,7 +45,7 @@
     "@ogi-sdk/connect": "^1.0.2",
     "@ogi-sdk/errors": "^1.0.0",
     "@ogi-sdk/logger": "^1.0.0",
-    "@ogi-sdk/protocol": "^0.1.0",
+    "@ogi-sdk/protocol": "^0.2.0",
     "effect": "^3.22.0",
     "ogi-addon": "^5.0.0",
     "ws": "^8.20.0"

@@ -93,14 +93,7 @@ let sub_logs = currentDownloads.subscribe((downloads) => {
     downloads.filter((d) => d.status === 'completed').map((d) => d.id)
   );
   for (const id of settingUp) {
-    if (logWatches.has(id)) continue;
-    const pending = () => {};
-    logWatches.set(id, pending);
-    // Keep the watch only if nothing stopped it while it was connecting.
-    void watchLogs(id).then((stop) => {
-      if (logWatches.get(id) === pending) logWatches.set(id, stop);
-      else stop();
-    });
+    if (!logWatches.has(id)) logWatches.set(id, watchLogs(id));
   }
   for (const [id, stop] of logWatches) {
     if (settingUp.has(id)) continue;
@@ -670,6 +663,11 @@ onDestroy(() => {
                   </svg>
                   Paused
                 </div>
+                {#if download.error}
+                  <p class="text-sm text-error mt-2 break-words">
+                    {download.error}
+                  </p>
+                {/if}
               {/if}
             </div>
 

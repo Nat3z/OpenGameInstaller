@@ -17,8 +17,6 @@ import HeaderModal from '@/frontend/components/modal/HeaderModal.svelte';
 import InputModal from '@/frontend/components/modal/InputModal.svelte';
 import Modal from '@/frontend/components/modal/Modal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
-import { runFrontendEffect } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 
@@ -171,11 +169,8 @@ async function handleSubmit(actionKey?: string) {
   const screen = activeScreen;
 
   try {
-    if (screen.reply) {
-      await screen.reply(data);
-    } else {
-      await runFrontendEffect(electronRpc.app.inputSend(screen.id, data));
-    }
+    // Host prompts reply through the protocol; local forms have no reply.
+    await screen.reply?.(data);
     finished.add(screen.id);
     if (activeScreen === screen) closeModal();
   } catch (error) {

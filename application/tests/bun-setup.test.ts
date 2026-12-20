@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { getBunSetupAction } from '../src/electron/lib/bun-setup';
+import { getBunSetupAction } from '../src/lib/bun-setup';
 
 describe('Bun setup', () => {
   test("uses Bun's canonical installer endpoint on Linux", () => {

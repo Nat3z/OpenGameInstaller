@@ -15,8 +15,7 @@ import { Context, type Effect } from 'effect';
 
 /**
  * What the pipeline needs from a host. Each tag says *what*, never *how*;
- * the Electron app implements them in `application/src/electron/server/`.
- * A headless bun host would implement the same tags over its own engines.
+ * the desktop's Bun host implements them in `application/src/bun/`.
  */
 
 // ---- the request --------------------------------------------------------
@@ -29,18 +28,34 @@ export type DownloadRequest = SearchResult & {
   readonly storefront: string;
 };
 
-/** A file an engine should write. `headers` go on the HTTP request. */
+/**
+ * A file an engine should write. `headers` go on the HTTP request. A
+ * `trusted` path (an addon's own raw download) may sit anywhere; every other
+ * path must stay under a download root.
+ */
 export type FileJob = {
   readonly link: string;
   readonly path: string;
   readonly headers?: Record<string, string>;
+  readonly trusted?: boolean;
 };
 
-/** How an engine's download ended. Progress arrives through `Downloads`. */
+/**
+ * How an engine's download ended. Progress arrives through `Downloads`. A
+ * `retryable` failure (a dropped connection, an overloaded server) parks to
+ * resume later; any other (a 404, a dead link) can never succeed. A local
+ * torrent names the `entries` it wrote at the top of its folder (a failed or
+ * cancelled one, those it had started writing).
+ */
 export type EngineOutcome =
-  | { readonly _tag: 'Completed' }
-  | { readonly _tag: 'Failed'; readonly error: string }
-  | { readonly _tag: 'Cancelled' };
+  | { readonly _tag: 'Completed'; readonly entries?: readonly string[] }
+  | {
+      readonly _tag: 'Failed';
+      readonly error: string;
+      readonly retryable: boolean;
+      readonly entries?: readonly string[];
+    }
+  | { readonly _tag: 'Cancelled'; readonly entries?: readonly string[] };
 
 // ---- engines ---------------------------------------------------------------
 
@@ -59,8 +74,23 @@ export type EnginesShape = {
     link: string,
     folder: string
   ) => Effect.Effect<StartedDownload, DownloadError>;
-  /** Stops an engine download for good (a user cancel, not a shutdown). */
+  /**
+   * Stops an engine download for good (a user cancel, not a shutdown); its
+   * `done` has settled by the time this returns.
+   */
   readonly cancel: (engineId: string) => Effect.Effect<void>;
+  /**
+   * Deletes what a direct transfer of `files` left to resume from (its part
+   * files), never the targets: a failed or restarted one is no longer
+   * running for `cancel` to clean up.
+   */
+  readonly discard: (files: readonly FileJob[]) => Effect.Effect<void>;
+  /**
+   * Drops any local torrent still saving into `folder`, keeping its files,
+   * even with no engine running for it (after a restart). The pipeline
+   * calls it before deleting that folder.
+   */
+  readonly release: (folder: string) => Effect.Effect<void>;
 };
 export type StartedDownload = {
   readonly id: string;
@@ -121,6 +151,9 @@ export class PipelineConfig extends Context.Tag('@ogi-sdk/core/PipelineConfig')<
 
 // ---- files on disk ------------------------------------------------------------
 
+/** Archives the pipeline extracts itself (tar covers .tar.gz and friends). */
+export type ArchiveKind = 'rar' | 'zip' | '7z' | 'tar';
+
 /**
  * Adapter: the setup's filesystem steps. All paths are checked by the host
  * to sit under a download root before anything is moved or deleted.
@@ -137,13 +170,15 @@ export type SetupFilesShape = {
   readonly discardOldFiles: (
     directory: string
   ) => Effect.Effect<void, FileSystemError>;
+  /** Whether anything (a file, folder or link) is at `path`. */
+  readonly exists: (path: string) => Effect.Effect<boolean, FileSystemError>;
   /** Descends through folders with a single child folder. */
   readonly contentRoot: (
     directory: string
   ) => Effect.Effect<string, FileSystemError>;
   readonly findArchive: (
     path: string,
-    kind: 'rar' | 'zip'
+    kind: ArchiveKind
   ) => Effect.Effect<string | null, FileSystemError>;
   /**
    * Extracts, leaving the archive (the pipeline removes it once the next step
@@ -205,7 +240,7 @@ export type InstallOutcome =
 
 /**
  * Adapter: what happens once the addon says how to launch the game. The
- * Electron host saves it (configuring UMU and Steam on Linux) and installs
+ * desktop host saves it (configuring UMU and Steam on Linux) and installs
  * redistributables; another host might only save it.
  */
 export type InstallerShape = {
@@ -250,8 +285,19 @@ export type DownloadRecord = {
    * the update fully succeeds, restored on any failure or cancel.
    */
   readonly staged?: string;
-  /** The folder a ZIP was extracted into; removed on cancel. */
+  /** The folder a non-RAR archive was extracted into; removed on cancel. */
   readonly extracted?: string;
+  /**
+   * What a local torrent wrote at the top of its folder: an update's staging
+   * keeps it, setup starts from it, and a cancel deletes only it.
+   */
+  readonly contents?: readonly string[];
+  /**
+   * Set once its `staged` backup would not move back: the record is only
+   * kept to restore it, so it can be dismissed (which tries again), never
+   * retried (a finished setup would discard the backup).
+   */
+  readonly unrestored?: true;
   readonly error?: string;
   readonly retryCount: number;
   readonly updatedAt: number;
@@ -263,8 +309,7 @@ export type DownloadRecord = {
  */
 export type PipelineStep =
   | 'download'
-  | 'extract-rar'
-  | 'extract-zip'
+  | `extract-${ArchiveKind}`
   | 'setup'
   | 'redistributables';
 

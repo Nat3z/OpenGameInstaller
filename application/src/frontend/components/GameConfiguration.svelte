@@ -12,12 +12,14 @@ import {
   isNumberOption,
   isStringOption,
 } from 'ogi-addon/config';
+import { untrack } from 'svelte';
 import WineDllOverridesModal from '@/frontend/components/built/WineDllOverridesModal.svelte';
 import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
 import CheckboxModal from '@/frontend/components/modal/CheckboxModal.svelte';
 import InputModal from '@/frontend/components/modal/InputModal.svelte';
 import Modal from '@/frontend/components/modal/Modal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { addToSteam as addToSteamEffect } from '@/frontend/lib/core/steam';
 import { forgetGameDownloads } from '@/frontend/lib/downloads/protocol';
@@ -36,10 +38,16 @@ import {
 interface Props {
   exitPlayPage: () => void;
   gameInfo: LibraryInfo;
+  removeBusy: boolean;
   onFinish: (data: { [key: string]: any } | undefined) => void;
 }
 
-let { exitPlayPage, gameInfo, onFinish }: Props = $props();
+let {
+  exitPlayPage,
+  gameInfo,
+  onFinish,
+  removeBusy = $bindable(),
+}: Props = $props();
 
 // umu treats this PROTONPATH placeholder as "use its bundled default Proton".
 const UMU_PROTON_DEFAULT = 'umu-proton';
@@ -61,12 +69,12 @@ $effect(() => {
 $effect(() => {
   if (!canEditDllOverrides) return;
   runFrontendEffect(
-    electronRpc.app
-      .getSteamCompatibilityTools()
+    ogi.effect.tools
+      .compatibilityTools()
       .pipe(
         Effect.catchAll(() =>
           Effect.succeed(
-            [] as { id: string; name: string; installPath: string }[]
+            [] as readonly { id: string; name: string; installPath: string }[]
           )
         )
       )
@@ -113,26 +121,29 @@ let screenRendering: ConfigurationFile = new ConfigurationBuilder()
 
 let formData: { [key: string]: any } = $state({});
 
-// Initialize form data with default values
-$effect(() => {
-  Object.keys(screenRendering).forEach((key) => {
-    const option = screenRendering[key];
-    if (isBooleanOption(option)) {
-      formData[key] = option.defaultValue ?? false;
-    } else if (isNumberOption(option)) {
-      formData[key] = option.defaultValue ?? option.min;
-    } else if (isStringOption(option)) {
-      if ((option.allowedValues?.length ?? 0) > 0) {
-        formData[key] = option.defaultValue ?? option.allowedValues![0];
-      } else {
-        formData[key] = option.defaultValue ?? '';
+// Initialized once: LibraryView replaces `gameInfo` after each save (Add to
+// Steam, say), which must not wipe unsaved edits.
+$effect(() =>
+  untrack(() => {
+    Object.keys(screenRendering).forEach((key) => {
+      const option = screenRendering[key];
+      if (isBooleanOption(option)) {
+        formData[key] = option.defaultValue ?? false;
+      } else if (isNumberOption(option)) {
+        formData[key] = option.defaultValue ?? option.min;
+      } else if (isStringOption(option)) {
+        if ((option.allowedValues?.length ?? 0) > 0) {
+          formData[key] = option.defaultValue ?? option.allowedValues![0];
+        } else {
+          formData[key] = option.defaultValue ?? '';
+        }
       }
-    }
-  });
+    });
 
-  formData.dllOverrides = [...(gameInfo.umu?.dllOverrides ?? [])];
-  formData.protonVersion = gameInfo.umu?.protonVersion ?? UMU_PROTON_DEFAULT;
-});
+    formData.dllOverrides = [...(gameInfo.umu?.dllOverrides ?? [])];
+    formData.protonVersion = gameInfo.umu?.protonVersion ?? UMU_PROTON_DEFAULT;
+  })
+);
 
 function handleInputChange(id: string, value: string | number | boolean) {
   formData[id] = value;
@@ -167,24 +178,28 @@ let canEditDllOverrides = $derived(
 // by task id so a stale task from an earlier removal of the same game is
 // never mistaken for this one.
 let removalTaskId: string | undefined = $state();
-let removeBusy = $state(false);
 let removalStarted = $derived(removalTaskId !== undefined);
 let removalTask = $derived(
   $gameRemovalTasks.find((task) => task.id === removalTaskId)
 );
+// Seen once, a task gone from a later list is over: a restarted host does
+// not list the old one's removals and finishes them in its leftover sweep.
+let removalSeen = $state(false);
+$effect(() => {
+  if (removalTask) removalSeen = true;
+});
+let removalOver = $derived(
+  removalStarted &&
+    (removalTask ? removalTask.status !== 'running' : removalSeen)
+);
 // Treat the confirm-click wait and the moment before the first progress
 // event lands as removing too, so Delete Game is never a silent no-op.
-let isRemoving = $derived(
-  removeBusy ||
-    (removalStarted && (!removalTask || removalTask.status === 'running'))
-);
+let isRemoving = $derived(removeBusy || (removalStarted && !removalOver));
 
 // Close the play page once the background deletion we started finishes;
 // the main process sends the completion/error notification.
 $effect(() => {
-  if (removalStarted && removalTask && removalTask.status !== 'running') {
-    exitPlayPage();
-  }
+  if (removalOver) exitPlayPage();
 });
 let dllOverridesCount = $derived.by(() => {
   const dllOverrides = Array.isArray(formData.dllOverrides)
@@ -215,14 +230,14 @@ async function removeFromList() {
   removeBusy = true;
   try {
     const result = await runFrontendEffect(
-      electronRpc.app.removeApp(gameInfo.appID)
+      ogi.effect.library.remove({ appID: gameInfo.appID })
     );
     showRemoveConfirm = false;
-    if (result.status !== 'success') {
+    if (result._tag === 'Cancelled') {
       createNotification({
         id: Math.random().toString(36).substring(7),
-        message: result.status === 'cancelled' ? result.message : result.error,
-        type: result.status === 'cancelled' ? 'info' : 'error',
+        message: result.message,
+        type: 'info',
       });
       return;
     }
@@ -230,10 +245,10 @@ async function removeFromList() {
     completeRequiredReadd(gameInfo.appID);
     void forgetGameDownloads(gameInfo.appID);
 
-    if (result.deletionTaskId) {
+    if (result.removalId) {
       // Files are deleted lazily in the background; keep the window open to
       // show progress. Closing it leaves the deletion visible as a task.
-      removalTaskId = result.deletionTaskId;
+      removalTaskId = result.removalId;
       if (result.warning) {
         createNotification({
           id: Math.random().toString(36).substring(7),

@@ -11,6 +11,7 @@ import Modal from '@/frontend/components/modal/Modal.svelte';
 import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
 import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { getApp } from '@/frontend/lib/core/library';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { startDownload } from '@/frontend/lib/downloads/protocol';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
@@ -25,10 +26,10 @@ import {
   viewOpenedWhenChanged,
 } from '@/frontend/store.svelte';
 import {
-  fetchAddonsWithConfigure,
+  addonCall,
   findAddonsSupportingStorefront,
-  getAddonServerPromise,
   isAddonEventAvailable,
+  queryConnectedAddons,
   runTask,
   type SearchResultWithAddon,
 } from '@/frontend/utils';
@@ -153,29 +154,22 @@ let resultsByAddon = $derived.by(() => {
   return grouped;
 });
 
-async function refreshOwnership() {
-  libraryInfo =
-    (await runFrontendEffect(
-      electronRpc.app
-        .getLibraryInfo(appID)
-        .pipe(Effect.orElseSucceed(() => null))
-    )) ?? undefined;
-}
-
 async function loadCustomStoreData() {
   results = [];
-  await refreshOwnership();
+  libraryInfo =
+    (await getApp(appID).catch((error) => {
+      logger.sync.warn('Failed to check library ownership:', error);
+      return null;
+    })) ?? undefined;
   const detailAddons = await runFrontendEffect(
     findAddonsSupportingStorefront(storefront, 'game-details')
   );
-  const addonServer = await getAddonServerPromise();
   let response: StoreData | undefined;
   for (const addon of detailAddons) {
     try {
-      response = (await addonServer.addon(addon.id).gameDetails({
-        appID,
-        storefront,
-      })) as StoreData | undefined;
+      response = (await runFrontendEffect(
+        addonCall.gameDetails(addon.id, appID, storefront)
+      )) as StoreData | undefined;
     } catch (error) {
       logger.sync.error(`Failed to load game details from ${addon.id}:`, error);
       continue;
@@ -189,7 +183,7 @@ async function loadCustomStoreData() {
   // Fetch search results for custom store
   // if (alreadyOwns) return;
 
-  let addons = await runFrontendEffect(fetchAddonsWithConfigure());
+  let addons = await runFrontendEffect(queryConnectedAddons());
   queryingSources = true;
 
   if (addons.length === 0) {
@@ -219,11 +213,14 @@ async function loadCustomStoreData() {
 
     searchPromises.push(
       (
-        addonServer.addon(addon.id).search({
-          appID: appID,
-          storefront: storefront,
-          for: alreadyOwns ? 'task' : 'game',
-        }) as Promise<SearchResult[]>
+        runFrontendEffect(
+          addonCall.search(
+            addon.id,
+            appID,
+            storefront,
+            alreadyOwns ? 'task' : 'game'
+          )
+        ) as Promise<SearchResult[]>
       )
         .then((searchResults = []) => {
           const mappedResults = searchResults.map((result: SearchResult) => {
@@ -284,10 +281,10 @@ function playGame() {
   viewOpenedWhenChanged.set('library');
   currentStorePageOpened.set(undefined);
   currentStorePageOpenedStorefront.set(undefined);
+  // Set together, so the library sees the launch when it resolves the game
+  // (and clears it if no play page opens).
+  launchGameTrigger.set(gameID);
   gameFocused.set(gameID);
-  setTimeout(() => {
-    launchGameTrigger.set(gameID);
-  }, 5);
 }
 
 function showSourceInfo(result: SearchResultWithAddon) {
@@ -308,7 +305,12 @@ function handleDownloadClick(result: SearchResultWithAddon) {
   // Proceed with download
   if (result.downloadType === 'task') {
     void runFrontendEffect(
-      runTask(result, alreadyOwns ? originalFilePath || '' : '', libraryInfo)
+      // runTask reports its own failure
+      runTask(
+        result,
+        alreadyOwns ? originalFilePath || '' : '',
+        libraryInfo
+      ).pipe(Effect.ignore)
     );
   } else {
     // Core runs the whole pipeline; the card appears on downloads.watch.

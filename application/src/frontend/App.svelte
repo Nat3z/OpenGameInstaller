@@ -1,20 +1,19 @@
 <script lang="ts">
-import type {
-  BasicLibraryInfo,
-  ConfigurationFile,
-  OGIAddonConfiguration,
-} from '@ogi-sdk/connect';
+import type { BasicLibraryInfo } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
-import { onMount } from 'svelte';
+import { onMount, tick } from 'svelte';
 import { quintOut } from 'svelte/easing';
 import { derived } from 'svelte/store';
 import { fade, fly, slide } from 'svelte/transition';
+import ConfirmPromptModal from '@/frontend/components/built/ConfirmPromptModal.svelte';
 import GameImage from '@/frontend/components/GameImage.svelte';
 import GameLaunchOverlay from '@/frontend/components/GameLaunchOverlay.svelte';
 import ConfigurationModal from '@/frontend/components/modal/ConfigurationModal.svelte';
 import NotificationSideView from '@/frontend/components/NotificationSideView.svelte';
 import StorePage from '@/frontend/components/StorePage.svelte';
+import { watchHostFeeds, watchShellEvents } from '@/frontend/lib/core/feeds';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { appState, loadPersistedState } from '@/frontend/lib/core/state.svelte';
 import { syncDownloads } from '@/frontend/lib/downloads/protocol';
@@ -49,8 +48,8 @@ import {
   viewOpenedWhenChanged,
 } from '@/frontend/store.svelte';
 import {
-  fetchAddonsWithConfigure,
-  getAddonServerPromise,
+  type AddonInfo,
+  addonCall,
   isAddonEventAvailable,
   queryConnectedAddons,
 } from '@/frontend/utils';
@@ -63,15 +62,9 @@ import OOBE from '@/frontend/views/OutOfBoxExperience.svelte';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 
-interface ConfigTemplateAndInfo extends OGIAddonConfiguration {
-  configTemplate: ConfigurationFile;
-}
-
-// post config to server for each addon
-
 let finishedOOBE = $state(true);
 let loading = $state(true);
-let addons: ConfigTemplateAndInfo[] = $state([]);
+let addons: AddonInfo[] = $state([]);
 let showSearchResults = $state(false);
 let searchTimeout: NodeJS.Timeout | null = null;
 let collapsedAddons: Set<string> = $state(new Set());
@@ -129,6 +122,8 @@ const unreadNotificationCount = derived(
 onMount(async () => {
   // Parse launch params first (before other initialization)
   parseLaunchParams();
+  // Host events have no replay: listen before waiting on anything.
+  watchHostFeeds();
 
   // --skip-oobe goes straight to the app
   const skipOOBE: boolean =
@@ -182,14 +177,37 @@ onMount(async () => {
   initializeSearch();
   // Downloads, their persistence and the sleep lock all live in core; the
   // window only mirrors `downloads.watch`.
-  void syncDownloads();
+  syncDownloads();
   runDetached(
     loadPersistedUpdateState().pipe(Effect.asVoid),
     'Failed to load persisted update state'
   );
-  // send client-ready-for-events
-  window.electronAPI.app.clientReadyForEvents();
-  logger.sync.info('client-ready-for-events sent');
+  // After the main view (the changelog among it) has mounted.
+  await tick();
+  watchShellEvents();
+  // The host decides this when it starts its addon server.
+  runDetached(
+    ogi.effect.addons.securityCheck().pipe(
+      Effect.tap((enabled) =>
+        enabled
+          ? Effect.void
+          : Effect.sync(() =>
+              createNotification({
+                id: 'security-check-disabled',
+                message:
+                  "Security checks are disabled and application security LOWERED. Only enable if you know what you're doing.",
+                type: 'warning',
+              })
+            )
+      )
+    ),
+    'Failed to read the addon security check'
+  );
+});
+
+// Addons still being set up when the window opened join the list here.
+document.addEventListener('all-addons-started', () => {
+  void initializeSearch();
 });
 
 // Initialize when DOM is ready
@@ -201,7 +219,7 @@ document.addEventListener('DOMContentLoaded', () => {
 async function initializeSearch() {
   await runFrontendEffect(
     Effect.gen(function* () {
-      addons = yield* queryConnectedAddons<ConfigTemplateAndInfo>();
+      addons = yield* queryConnectedAddons();
       isOnline.set(yield* electronRpc.app.isOnline());
     }).pipe(
       Effect.catchAll((error) =>
@@ -240,15 +258,9 @@ async function performSearch(query: string) {
 
     loadingResults.set(true);
     showSearchResults = true;
-    const connectedAddonIds = new Set(addons.map((addon) => addon.id));
-    const configuredAddons = await runFrontendEffect(
-      fetchAddonsWithConfigure()
-    );
-    const searchAddons = configuredAddons.filter(
-      (addon) =>
-        connectedAddonIds.has(addon.id) &&
-        isAddonEventAvailable(addon, 'library-search')
-    );
+    const searchAddons = (
+      await runFrontendEffect(queryConnectedAddons())
+    ).filter((addon) => isAddonEventAvailable(addon, 'library-search'));
 
     // Check if search was cancelled after fetching addons
     if (signal.aborted || query !== activeQuery) return;
@@ -258,14 +270,13 @@ async function performSearch(query: string) {
     emptyAddons = new Set();
 
     // Search through addons and organize results by addon
-    const addonServer = await getAddonServerPromise();
     let promises: Promise<void>[] = [];
     for (const addon of searchAddons) {
       promises.push(
         (
-          addonServer.addon(addon.id).librarySearch(query) as Promise<
-            BasicLibraryInfo[]
-          >
+          runFrontendEffect(
+            addonCall.librarySearch(addon.id, query)
+          ) as Promise<BasicLibraryInfo[]>
         )
           .then((response: BasicLibraryInfo[] = []) => {
             // Check if search was cancelled
@@ -408,21 +419,9 @@ let iTriggeredIt = false;
 document.addEventListener('addon:update-available', (event) => {
   if (event instanceof CustomEvent) {
     const { detail } = event;
-    addonUpdates.update((value) => {
-      value.push(detail);
-      return value;
-    });
-  }
-});
-document.addEventListener('all-addons-started', async () => {
-  if ($addonUpdates.length > 0) {
-    await runFrontendEffect(electronRpc.updateAddons());
-    createNotification({
-      id: Math.random().toString(36).substring(7),
-      message: 'Addons updated successfully',
-      type: 'success',
-    });
-    addonUpdates.set([]);
+    addonUpdates.update((value) =>
+      value.includes(detail) ? value : [...value, detail]
+    );
   }
 });
 document.addEventListener('addon:updated', (event) => {
@@ -522,12 +521,18 @@ document.addEventListener('migration:event:steamgriddb-launch', () => {
 document.addEventListener('migration:event:install-steam-addon', async () => {
   // go install steam-integration addon
   await runFrontendEffect(
-    electronRpc.installAddons(['https://github.com/Nat3z/steam-integration'])
+    ogi.effect.addons.install({
+      links: ['https://github.com/Nat3z/steam-integration'],
+    })
   );
 });
 </script>
 
 <RootPasswordGranter />
+<ConfirmPromptModal />
+<!-- Mounted while loading: the host's prompts and launch events arrive then. -->
+<ConfigurationModal />
+<GameManager />
 <Notifications />
 {#if !finishedOOBE}
   <OOBE
@@ -1095,8 +1100,6 @@ document.addEventListener('migration:event:install-steam-addon', async () => {
       </main>
     </div>
 
-    <ConfigurationModal />
-    <GameManager />
     <Debug />
     <NotificationSideView />
     <AppUpdateManager />

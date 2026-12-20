@@ -272,9 +272,7 @@ describe('OGIServer <-> OGIClient', () => {
 
   test('unimplemented methods fail with MethodNotFound', async () => {
     const client = await OGIClient.connect({ url, token: TOKEN });
-    const error = await client.library
-      .uninstall({ appID: 1, deleteFiles: false })
-      .catch((e) => e);
+    const error = await client.library.remove({ appID: 1 }).catch((e) => e);
     expect(error.tag).toBe('MethodNotFound');
     // The pipeline is not served here, so its methods are missing too.
     const enqueue = await client.downloads

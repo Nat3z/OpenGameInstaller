@@ -3,7 +3,7 @@ import { defineConfig } from 'drizzle-kit';
 
 export default defineConfig({
   dialect: 'sqlite',
-  schema: './src/electron/database/schema.ts',
+  schema: './src/lib/database/schema.ts',
   out: './drizzle',
   // Studio opens the dev database, or OGI_DIRECTORY's when set.
   dbCredentials: {

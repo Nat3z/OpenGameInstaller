@@ -9,11 +9,67 @@ How to change the protocol and core without breaking the boundary. Read
 | ----------------------------------------- | ------------------------------------------------ |
 | what a client can call or watch           | `packages/protocol/lib/groups/<group>.ts`        |
 | how core answers it                       | `packages/core/lib/<area>/` (service + handlers) |
-| something only the Electron app can do    | an adapter in `application/src/electron/server/` |
-| what the desktop window shows             | the Svelte renderer (until it uses `OGIClient`)  |
+| something that depends on the host        | an adapter in `application/src/bun/`             |
+| portable client behavior and subscriptions | `packages/client-kit/lib/`                       |
+| native launch and manifest indexing       | `application/src/bun/`                            |
+| what the desktop window shows             | the Svelte renderer                              |
 
 Rule of thumb: **if any OGI host would do it the same way, it's core.** If it
-depends on Electron, a window, or the app's own storage, it's an adapter.
+depends on the runtime, the OS, or the app's own storage, it's an adapter.
+Electron (`application/src/electron/`) is only the desktop shell around it.
+
+## Developing a second frontend
+
+Run the host once and restart your UI independently. The desktop app and
+`bun run host` start the same Bun host, and the
+[terminal example](../examples/frontend/README.md) runs against either.
+
+When using `ogi dev`, point the separate Bun process at the same profile with
+`OGI_DIRECTORY="$HOME/.ogi/dev" bun run frontend.ts`. The CLI sets that
+variable for its child process only. An explicit profile stays selected
+even while its host is offline.
+
+For a Bun or Node UI, create one client at startup. Each view owns its watch.
+
+```ts
+import { connectLocal } from '@ogi-sdk/client-kit/local';
+
+const ogi = connectLocal();
+
+function mountLibrary(): () => void {
+  return ogi.library.subscribe(
+    (games) => console.table(games.map((g) => g.name)),
+    (error) => console.error(error.tag, error.message)
+  );
+}
+
+const unmount = mountLibrary();
+// Call unmount() when the view goes away and await ogi.close() at app exit.
+```
+
+For a browser, use the main package and `OGIClient.live({ credentials })`.
+Provide an Effect that asks a trusted host for current credentials on every
+attempt. See `application/src/frontend/lib/core/ogi.ts` for Electron's version.
+Keep the token out of public assets and URLs.
+
+### Maintaining a view
+
+- Use `ogi.library.subscribe` and `ogi.downloads.subscribe` for lists. Each
+  starts with a full snapshot, including after reconnect. Skip the separate
+  list request. Return the stop function from Svelte's `onMount`.
+- Keep sorting, filters and display labels in the view. Put shared list changes
+  in `packages/client-kit/lib/lists.ts`. A launch moves the game to the
+  front. Use `ogi.library.watch` for individual launch and exit events.
+- Commands issued offline wait for connection. If a launch loses its reply,
+  check the session before offering a retry. The command may have succeeded.
+- Use `ogi.connection.subscribe` for the immediate state and transitions
+  through `connecting`, `connected`, `reconnecting` and `closed`. A live client
+  retries indefinitely. Disable stale actions when disconnected. The watch
+  error callback reports terminal stream errors. The live client's `disconnected` promise settles only on shutdown.
+- Check a change with two views open. Close one, restart the host, then change
+  the library. The remaining view should recover from a new snapshot and
+  receive each update once. Run `bun test packages/client-kit/lib/reconnect.test.ts`
+  when touching connection behavior.
 
 ## Recipe: add a method to an existing group
 
@@ -48,30 +104,34 @@ Example: `library.rename({ appID, name })`.
    update if it changes state.
 
 4. **Host.** If you added to an adapter, implement it in the app
-   (`application/src/electron/services/library.ts` → `LibraryStoreFromDatabase`).
+   (`LibraryStore` is `library` in `application/src/lib/database-service.ts`,
+   provided in `application/src/bun/storage.ts`).
 
 ## Recipe: add a group
 
 1. `packages/protocol/lib/groups/<name>.ts`: `export const XGroup = group('x', {...})`.
 2. In `packages/protocol/lib/index.ts`: add it to `Groups`, and re-export the
    file (`export * from './groups/<name>'`) so core can import `XGroup`.
-3. Add a typed property in `packages/client-kit/lib/ogi-client.ts`, on both
-   `EffectOGIClient` and `OGIClient` (two lines each, copy `addons`).
+3. Follow `addons` in `packages/client-kit/lib/ogi-client.ts` for
+   `EffectOGIClient` and in `packages/client-kit/lib/client.ts` for the Promise
+   wrapper. The live client derives its methods from `Groups`.
 4. `packages/core/lib/<name>/`: a `Context.Tag` service, its `Live` layer, and
    `XHandlers = implement(XGroup, {...})`. Export from `packages/core/lib/index.ts`.
 5. Serve it: add `XHandlers` to `implementations` in
-   `application/src/electron/server/client-server.ts`, and add `XLive` to
-   `AppServicesLive` in `application/src/electron/services/index.ts` (with
-   its adapter), so the handlers' `X` requirement is met.
+   `application/src/bun/main.ts`, and add `XLive` (with its adapter) to
+   `hostServices` in `application/src/bun/runtime.ts`, so the handlers' `X`
+   requirement is met.
 
 ## Recipe: add an event (a notice with no state)
 
 1. Add a `Schema.TaggedStruct('Name', {...})` to `AppEvent` in
    `packages/protocol/lib/groups/events.ts`.
-2. Publish it from the app: `publishEvent({ _tag: 'Name', ... })`.
-3. Until the renderer uses `OGIClient`, map it to its IPC channel in
-   `eventToIpc` in `application/src/electron/server/events-bridge.ts`. The
-   switch is exhaustive, so TypeScript reminds you.
+2. Publish it from the host: `events.publish({ _tag: 'Name', ... })` with
+   core `Events`. Electron's own startup notices use `publishShellEvent` in
+   `application/src/electron/lib/renderer-events.ts`.
+3. Map it to its document event in `toDocumentEvent` in
+   `application/src/frontend/lib/core/feeds.ts`. The switch is exhaustive, so
+   TypeScript reminds you.
 
 If it describes something that **stays true** (a download's progress, a game
 running), it is state, not an event. Put it on the owning group's `watch`.
@@ -100,8 +160,8 @@ a handler; that only shows on one machine's window.
 1. In core: a `Context.Tag` with a small `Shape` describing **what** core needs,
    not how (`LaunchHooks.run(game, stage)`, not "call the addon server").
 2. Core code depends on the tag and nothing else.
-3. In the app: `Layer.succeed(Tag, {...})` in `application/src/electron/server/`,
-   provided where the server is built (`client-server.ts`).
+3. In the app: `Layer.succeed(Tag, {...})` in `application/src/bun/`, merged
+   into `hostServices` (`application/src/bun/runtime.ts`).
 4. In tests: a `Layer.succeed(Tag, fake)` that records calls (see
    `packages/core/lib/launch/launch.test.ts`).
 
@@ -154,8 +214,6 @@ subscribe, with nothing async between them.
 | --------------------------------------------- | ---------------------------------------- |
 | `packages/core/lib/server/server.test.ts`     | the contract: real client ↔ real server  |
 | `packages/core/lib/launch/launch.test.ts`     | launch order, hooks run once, prompts    |
-| `application/tests/events-bridge.test.ts`     | renderer still gets the same IPC         |
-| `application/tests/downloads-bridge.test.ts`  | engine messages → download state         |
 
 Add contract tests for new methods. Don't add tests that only restate a
 schema.
@@ -175,9 +233,9 @@ bun run typecheck                  # whole repo
 A package change is only visible to the app after `bun run build` in that
 package; `typecheck` from the root builds everything first.
 
-## The bridges are temporary
+## The renderer feeds
 
-`events-bridge.ts`, `prompts-bridge.ts`, and the IPC half of `emitDownload`
-exist so the Svelte renderer keeps working unchanged. When the renderer moves
-to `OGIClient`, delete them. Until then, don't add new logic to them; they
-should only translate.
+The renderer is an `OGIClient` like any other frontend
+(`application/src/frontend/lib/core/ogi.ts`). `feeds.ts` next to it turns host
+watches into the document events older views listen for. Keep it a
+translation; put logic in core or the host.

@@ -8,7 +8,7 @@ import type {
   StreamDef,
   Update,
 } from '@ogi-sdk/protocol';
-import type { Effect, Scope, Stream } from 'effect';
+import { type Context, Data, Effect, type Scope, type Stream } from 'effect';
 
 /**
  * How a host (or core itself) implements one protocol group. Handlers may
@@ -64,3 +64,49 @@ export const implement = <G extends Group, R>(
   group,
   handlers: handlers as Implementation<R>['handlers'],
 });
+
+/** What a host implements for `methods` of a group: the handlers, unwrapped. */
+export type HostShape<
+  G extends Group,
+  K extends keyof G['methods'] = keyof G['methods'],
+> = Pick<Handlers<G, never>, K>;
+
+/**
+ * Serves `methods` of a group straight from a host service of the same
+ * shape, for groups where core adds nothing on top of the host.
+ */
+export const delegate = <
+  G extends Group,
+  I,
+  K extends keyof G['methods'] & string,
+>(
+  group: G,
+  tag: Context.Tag<I, HostShape<G, K>>,
+  methods: ReadonlyArray<K>
+): Implementation<I> =>
+  implement<G, I>(
+    group,
+    Object.fromEntries(
+      methods.map((name) => [
+        name,
+        (params: unknown) =>
+          Effect.flatMap(tag, (service) =>
+            (
+              service[name] as (
+                params: unknown
+              ) => Effect.Effect<unknown, unknown, never>
+            )(params)
+          ),
+      ])
+    ) as Partial<Handlers<G, I>>
+  );
+
+/** A method this host can't serve; clients see a `NotImplemented` error. */
+export class NotImplemented extends Data.TaggedError('NotImplemented')<{
+  readonly message: string;
+}> {}
+
+export const notImplemented = (method: string) =>
+  Effect.fail(
+    new NotImplemented({ message: `${method} is not implemented on this host` })
+  );

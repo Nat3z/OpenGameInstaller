@@ -28,10 +28,29 @@ const EXECUTABLE: string =
       ? join('OpenGameInstaller.app', 'Contents', 'MacOS', 'OpenGameInstaller')
       : 'OpenGameInstaller.AppImage';
 
+/**
+ * The Bun host (5.0+) inside an installed build, where it can be found
+ * without unpacking; a Linux AppImage can't be inspected.
+ */
+const HOST: string | undefined =
+  process.platform === 'win32'
+    ? join('resources', 'host', 'ogi-host.exe')
+    : process.platform === 'darwin'
+      ? join(
+          'OpenGameInstaller.app',
+          'Contents',
+          'Resources',
+          'host',
+          'ogi-host'
+        )
+      : undefined;
+
 /** The addon server a dev launch connects to instead of starting its own. */
 export interface DevServer {
   port: number;
   secret: string;
+  /** Each dev addon's own secret and folder, so the host can tell them apart. */
+  addons: { secret: string; path: string }[];
 }
 
 /** Tag that local builds installed with `fromBuild` live under. */
@@ -96,6 +115,15 @@ export class LaunchTool {
     return Effect.flatMap(FileSystem.FileSystem, (fs) =>
       fs.exists(join(this.directory(tag), EXECUTABLE))
     );
+  }
+
+  /** Whether an installed tag ships the Bun host; undefined if unknowable. */
+  hasHost(
+    tag: string
+  ): Effect.Effect<boolean | undefined, PlatformError, FileSystem.FileSystem> {
+    if (HOST === undefined) return Effect.succeed(undefined);
+    const host: string = join(this.directory(tag), HOST);
+    return Effect.flatMap(FileSystem.FileSystem, (fs) => fs.exists(host));
   }
 
   /** The newest tag installed for a channel, if any. */
@@ -321,6 +349,7 @@ export class LaunchTool {
             OGI_DIRECTORY: join(homedir(), '.ogi', 'dev'),
             OGI_ADDON_SERVER_PORT: String(dev.port),
             OGI_ADDON_SERVER_SECRET: dev.secret,
+            OGI_DEV_ADDONS: JSON.stringify(dev.addons),
           })
         );
 

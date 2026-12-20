@@ -1,13 +1,13 @@
 <script lang="ts">
+import type { FoundGame } from '@ogi-sdk/client-kit';
 import { formatError } from '@ogi-sdk/errors';
 import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
 import CheckboxModal from '@/frontend/components/modal/CheckboxModal.svelte';
 import Modal from '@/frontend/components/modal/Modal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
 import { createNotification } from '@/frontend/store.svelte';
-import type { FoundGame } from '@/lib/electron-rpc.js';
 
 interface Props {
   games: FoundGame[];
@@ -42,7 +42,7 @@ async function importSelected() {
   busy = true;
   try {
     const { imported, errors } = await runFrontendEffect(
-      electronRpc.app.importGamesFromDisk(selected.map((found) => found.path))
+      ogi.effect.library.import({ paths: selected.map((found) => found.path) })
     );
     for (const error of errors) {
       createNotification({

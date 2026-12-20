@@ -2,21 +2,24 @@ import type { DatabaseError, FileSystemError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { exec, spawn } from 'child_process';
 import { Effect } from 'effect';
+import { app } from 'electron';
 import * as fsSync from 'fs';
 import * as os from 'os';
 import { join } from 'path';
 import semver from 'semver';
 import { addToDesktop } from '@/electron/handlers/helpers.app/desktop-shortcut.js';
-import { normalizeAddonLink } from '@/electron/lib/addon-links.js';
-import { migrateLegacySteamGridDbKey } from '@/electron/lib/steam-grid-db.js';
-import { sendNotification, VERSION } from '@/electron/main.js';
+import {
+  notifyShell,
+  publishShellEvent as publishEvent,
+} from '@/electron/lib/renderer-events.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
-import { publishEvent } from '@/electron/server/events-bridge.js';
 import {
   type AppServices,
   Database,
   Settings,
 } from '@/electron/services/index.js';
+import { normalizeAddonLink } from '@/lib/addon-links.js';
+import { migrateLegacySteamGridDbKey } from '@/lib/steam-grid-db.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
@@ -145,11 +148,7 @@ let migrations: {
       // Install wine through flatpak
       logger.sync.info('[migration] installing wine via flatpak...');
       const result = await new Promise<boolean>((resolve) => {
-        sendNotification({
-          message: 'Installing wine via flatpak...',
-          id: Math.random().toString(36).substring(7),
-          type: 'info',
-        });
+        notifyShell('info', 'Installing wine via flatpak...');
         const childProcess = spawn(
           'flatpak',
           [
@@ -246,12 +245,10 @@ let migrations: {
       addToDesktop().pipe(
         Effect.tap(() =>
           Effect.sync(() =>
-            sendNotification({
-              message:
-                'Desktop shortcut created successfully. You can now find OpenGameInstaller in your Desktop.',
-              id: Math.random().toString(36).substring(7),
-              type: 'success',
-            })
+            notifyShell(
+              'success',
+              'Desktop shortcut created successfully. You can now find OpenGameInstaller in your Desktop.'
+            )
           )
         )
       ),
@@ -331,7 +328,7 @@ export function execute(): Effect.Effect<
     // A fresh install has nothing to migrate; just record the version it
     // started on so the next upgrade knows where it came from.
     if (!appState.installed) {
-      yield* database.appState.update({ lastVersion: VERSION });
+      yield* database.appState.update({ lastVersion: app.getVersion() });
       return;
     }
 
@@ -364,6 +361,6 @@ export function execute(): Effect.Effect<
       }
     }
 
-    yield* database.appState.update({ lastVersion: VERSION });
+    yield* database.appState.update({ lastVersion: app.getVersion() });
   });
 }

@@ -1,7 +1,7 @@
 import { defineConfig } from 'tsdown';
 
 export default defineConfig({
-  entry: 'lib/index.ts',
+  entry: { index: 'lib/index.ts', local: 'lib/local.ts' },
   splitting: false,
   sourcemap: true,
   clean: true,

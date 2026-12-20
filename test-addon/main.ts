@@ -62,6 +62,7 @@ addon.on('configure', (config) =>
         .setInputType('range')
         .setMin(1)
         .setMax(20)
+        .setDefaultValue(1)
     )
     .addBooleanOption((option) =>
       option

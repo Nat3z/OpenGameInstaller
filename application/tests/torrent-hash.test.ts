@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import { getTorrentInfoHash } from '../src/electron/lib/torrent-hash.js';
+import { getTorrentInfoHash } from '../src/lib/torrent-hash.js';
 
 describe('torrent hashing', () => {
   test('resolves the info hash returned by parse-torrent', async () => {

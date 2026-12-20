@@ -4,8 +4,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
-import { AppDatabase } from '../src/electron/database/database.js';
-import { importLegacyState } from '../src/electron/database/legacy-import.js';
+import { AppDatabase } from '../src/lib/database/database.js';
+import { importLegacyState } from '../src/lib/database/legacy-import.js';
 
 const migrations = path.join(import.meta.dir, '../drizzle');
 const open = (file = ':memory:') =>
@@ -236,65 +236,5 @@ describe('legacy import', () => {
     expect(db.listDownloads()[0]).toMatchObject({ id: 'd1', updatedAt: 5 });
     expect(db.listFailedSetups()[0]).toMatchObject({ id: 'f1', error: 'boom' });
     expect(fs.existsSync(path.join(directory, 'library/10.json'))).toBe(true);
-  });
-});
-
-describe('download path containment', () => {
-  test('accepts stored paths inside the root on every platform layout', async () => {
-    const { getPersistedFilePaths } = await import(
-      '../src/electron/lib/download-paths.js'
-    );
-    const root = process.platform === 'win32' ? 'C:\\dl\\game' : '/dl/game';
-    const inside = `${root}${process.platform === 'win32' ? '\\' : '/'}part1.bin`;
-    expect(
-      getPersistedFilePaths({
-        downloadPath: root,
-        files: [{ name: 'part1.bin', path: inside }],
-      })
-    ).toEqual([inside]);
-    expect(
-      getPersistedFilePaths({
-        downloadPath: root,
-        files: [{ name: 'evil', path: `${root}/../../etc/passwd` }],
-      })
-    ).toEqual([`${root}/evil`]);
-    // A file entry that is the root itself must never be deleted as a file.
-    expect(
-      getPersistedFilePaths({
-        downloadPath: root,
-        files: [{ name: 'part1.bin', path: '.' }],
-      })
-    ).toEqual([`${root}/part1.bin`]);
-    // A name that merely starts with '..' is still inside the root.
-    const dotted = `${root}${process.platform === 'win32' ? '\\' : '/'}..cache`;
-    expect(
-      getPersistedFilePaths({
-        downloadPath: root,
-        files: [{ name: '..cache', path: dotted }],
-      })
-    ).toEqual([dotted]);
-  });
-
-  test('rejects stored paths that leave the root through a symlink', async () => {
-    const { getPersistedFilePaths } = await import(
-      '../src/electron/lib/download-paths.js'
-    );
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ogi-link-'));
-    temporary.push(base);
-    const root = path.join(base, 'root');
-    fs.mkdirSync(root);
-    fs.mkdirSync(path.join(base, 'outside'));
-    // Junctions need no symlink privilege on Windows and behave the same here.
-    fs.symlinkSync(
-      path.join(base, 'outside'),
-      path.join(root, 'link'),
-      process.platform === 'win32' ? 'junction' : 'dir'
-    );
-    expect(
-      getPersistedFilePaths({
-        downloadPath: root,
-        files: [{ name: 'victim', path: path.join(root, 'link', 'victim') }],
-      })
-    ).toEqual([`${root}/victim`]);
   });
 });

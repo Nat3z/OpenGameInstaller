@@ -48,6 +48,8 @@ export const Download = Schema.Struct({
   capsuleImage: Schema.optional(Schema.String),
   coverImage: Schema.optional(Schema.String),
   isUpdate: Schema.optional(Schema.Boolean),
+  /** An addon's own files (`addon.download()`): no setup follows. */
+  isAddonDownload: Schema.optional(Schema.Boolean),
   /** `realdebrid`, `alldebrid`, `torbox`, `premiumize` when one resolved it. */
   debrid: Schema.optional(Schema.String),
   /** What is happening right now, e.g. `Extracting archive`. */

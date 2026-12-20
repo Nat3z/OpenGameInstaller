@@ -1,7 +1,7 @@
 <script lang="ts">
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
+import { Effect } from 'effect';
 import { fade } from 'svelte/transition';
-import { parseAddonLink } from '@/electron/lib/addon-links';
 import DeleteAddonWarningModal from '@/frontend/components/built/DeleteAddonWarningModal.svelte';
 import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
 import CloseModal from '@/frontend/components/modal/CloseModal.svelte';
@@ -9,14 +9,15 @@ import HeaderModal from '@/frontend/components/modal/HeaderModal.svelte';
 import Modal from '@/frontend/components/modal/Modal.svelte';
 import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { settings } from '@/frontend/lib/core/state.svelte';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
 import {
   type CommunityAddon,
   communityAddons,
   createNotification,
 } from '@/frontend/store.svelte';
+import { parseAddonLink } from '@/lib/addon-links';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 
@@ -39,9 +40,11 @@ async function installAddon(marketplaceURL: string, addon: CommunityAddon) {
   // remove proxy wrapping
   currentAddons = {
     ...currentAddons,
-    addons: await runFrontendEffect(
-      electronRpc.installAddons([addonWithMarketplace])
-    ),
+    addons: [
+      ...(await runFrontendEffect(
+        ogi.effect.addons.install({ links: [addonWithMarketplace] })
+      )),
+    ],
   };
 }
 
@@ -69,22 +72,22 @@ async function deleteAddon(addon: CommunityAddon) {
   if (!matchingLink) return;
 
   const addonId = parseAddonLink(matchingLink).addonName;
-  const result = await runFrontendEffect(
-    electronRpc.deleteInstalledAddon(addonId)
+  const removed = await runFrontendEffect(
+    ogi.effect.addons.remove({ addonId }).pipe(Effect.either)
   );
-  if (!result.success) {
+  if (removed._tag === 'Left') {
     createNotification({
       id: Math.random().toString(36).substring(7),
-      message: result.message ?? `Failed to uninstall ${addon.name}`,
+      message: removed.left.message || `Failed to uninstall ${addon.name}`,
       type: 'error',
     });
     return;
   }
 
   currentAddons = {
-    addons: await runFrontendEffect(electronRpc.state.getSettings()).then(
-      (next) => next.addons
-    ),
+    addons: await runFrontendEffect(ogi.effect.settings.get()).then((next) => [
+      ...next.addons,
+    ]),
   };
   deleteConfirmationModalAddon = null;
 }

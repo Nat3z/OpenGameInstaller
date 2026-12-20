@@ -10,11 +10,11 @@ import {
   locateSteamLocations,
   selectSteamUser,
   writeFileAtomic,
-} from '../src/electron/lib/steam-installation.js';
+} from '../src/lib/steam-installation.js';
 import {
   detectSteamRunning,
   findSteamProcessIds,
-} from '../src/electron/lib/steam-process.js';
+} from '../src/lib/steam-process.js';
 import {
   findOwnedShortcut,
   generateNonSteamAppId,
@@ -22,7 +22,7 @@ import {
   readShortcuts,
   removeOwnedShortcut,
   upsertShortcut,
-} from '../src/electron/lib/steam-shortcuts.js';
+} from '../src/lib/steam-shortcuts.js';
 import {
   type BinaryVdfObject,
   type BinaryVdfValue,
@@ -31,7 +31,7 @@ import {
   parseTextVdf,
   serializeBinaryVdf,
   updateSteamCompatToolMapping,
-} from '../src/electron/lib/steam-vdf.js';
+} from '../src/lib/steam-vdf.js';
 
 const temporaryDirectories: string[] = [];
 const temporaryDirectory = (): string => {

@@ -1,8 +1,6 @@
-import type { DeferredTaskSnapshot } from '@ogi-sdk/client-kit';
-import { AddonError, formatError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
-import { getAddonServer } from '@/frontend/lib/core/ipc';
+import { ogi } from '@/frontend/lib/core/ogi';
 import {
   type DeferredTask,
   deferredTasks,
@@ -12,40 +10,31 @@ import {
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 
 export function loadDeferredTasks(tasksToRemove: string[] = []) {
-  return getAddonServer().pipe(
-    Effect.flatMap((addonServer) =>
-      Effect.tryPromise({
-        try: () => addonServer.getDeferredTasks(),
-        catch: (cause) =>
-          new AddonError({
-            message: `Failed to load deferred tasks: ${formatError(cause)}`,
-          }),
-      })
-    ),
+  return ogi.effect.addons.tasks().pipe(
     Effect.tap((tasks) =>
       Effect.sync(() => {
         deferredTasks.set(
           tasks
-            .filter(
-              (task: DeferredTaskSnapshot) => !tasksToRemove.includes(task.id)
+            .filter((task) => !tasksToRemove.includes(task.id))
+            .map(
+              (task): DeferredTask => ({
+                id: task.id,
+                name: `Task ${task.id}`,
+                description: 'Background task',
+                addonOwner: task.addonOwner,
+                status: task.finished
+                  ? task.failed
+                    ? 'error'
+                    : 'completed'
+                  : 'running',
+                progress: task.progress || 0,
+                logs: [...task.logs],
+                timestamp: Date.now(),
+                duration: undefined,
+                error: task.failed || undefined,
+                type: 'other',
+              })
             )
-            .map((task: DeferredTaskSnapshot) => ({
-              id: task.id,
-              name: `Task ${task.id}`,
-              description: 'Background task',
-              addonOwner: task.addonOwner,
-              status: task.finished
-                ? task.failed
-                  ? 'error'
-                  : 'completed'
-                : 'running',
-              progress: task.progress || 0,
-              logs: task.logs || [],
-              timestamp: Date.now(),
-              duration: undefined,
-              error: task.failed || undefined,
-              type: 'other',
-            }))
         );
       })
     ),

@@ -1,8 +1,4 @@
 <script lang="ts">
-import type {
-  ConfigurationFile,
-  OGIAddonConfiguration,
-} from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
 import { onDestroy, onMount } from 'svelte';
@@ -18,8 +14,8 @@ import Modal from '@/frontend/components/modal/Modal.svelte';
 import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
 import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
 import {
   addonUpdates,
   createNotification,
@@ -29,13 +25,14 @@ import {
   marketplaceSources,
   saveMarketplaceSources,
 } from '@/frontend/store.svelte';
-import { queryConnectedAddons } from '@/frontend/utils';
+import { type AddonInfo, queryConnectedAddons } from '@/frontend/utils';
 import CommunityAddonsList from '@/frontend/views/CommunityAddonsList.svelte';
 import FocusedAddonView from '@/frontend/views/FocusedAddonView.svelte';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
+const connection = ogi.connection;
 
-let addons: ConfigTemplateAndInfo[] = $state([]);
+let addons: AddonInfo[] = $state([]);
 let communityAddonsInfo: boolean = $state(false);
 let showAddonAddModal: boolean = $state(false);
 let showMarketplaceSourceModal: boolean = $state(false);
@@ -44,29 +41,30 @@ let marketplaceSourceUrl: string = $state('');
 let pollingInterval: ReturnType<typeof setInterval> | null = null;
 let view = writable<'my-addons' | 'community-addons'>('my-addons');
 
-onMount(() => {
-  // Initial fetch
-  runFrontendEffect(queryConnectedAddons<ConfigTemplateAndInfo>())
+let querying: boolean = false;
+const refreshAddons = (): void => {
+  querying = true;
+  runFrontendEffect(queryConnectedAddons())
     .then((data) => {
       addons = data;
     })
     .catch((error) =>
       logger.sync.error('Failed to query connected addons:', error)
-    );
-  // Start polling every 3 seconds
+    )
+    .finally(() => {
+      querying = false;
+    });
+};
+
+onMount(() => {
+  refreshAddons();
+  // Polled every 3 seconds. Calls wait for a connection, so polling while the
+  // host is down (or while a slow list is still out) would only queue them.
   pollingInterval = setInterval(() => {
-    runFrontendEffect(queryConnectedAddons<ConfigTemplateAndInfo>())
-      .then((data) => {
-        addons = data;
-      })
-      .catch((error) =>
-        logger.sync.error('Failed to query connected addons:', error)
-      );
+    if ($connection !== 'connected' || querying) return;
+    refreshAddons();
   }, 3000);
 });
-interface ConfigTemplateAndInfo extends OGIAddonConfiguration {
-  configTemplate: ConfigurationFile;
-}
 
 onDestroy(() => {
   if (pollingInterval) clearInterval(pollingInterval);
@@ -90,7 +88,7 @@ async function updateAddons() {
 
   await runFrontendEffect(
     Effect.gen(function* () {
-      yield* electronRpc.updateAddons();
+      yield* ogi.effect.addons.update();
       addonUpdates.set([]);
       createNotification({
         id: Math.random().toString(36).substring(7),
@@ -128,7 +126,7 @@ async function addAddon() {
   });
   await runFrontendEffect(
     Effect.gen(function* () {
-      yield* electronRpc.installAddons([addonUrl]);
+      yield* ogi.effect.addons.install({ links: [addonUrl] });
       addonUrl = '';
     }).pipe(
       Effect.catchAll((error) =>
@@ -345,9 +343,7 @@ async function resetMarketplaceSources() {
                         addonId={addon.id}
                         class="w-16 h-16 rounded-lg"
                       />
-                      {#if $addonUpdates
-                        .map((update) => update.toLowerCase())
-                        .includes(addon.repository.toLowerCase())}
+                      {#if addon.link && $addonUpdates.includes(addon.link)}
                         <div
                           class="absolute -bottom-1 -right-1 bg-yellow-500 rounded-full w-4 h-4 animate-pulse"
                         ></div>

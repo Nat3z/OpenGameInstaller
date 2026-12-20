@@ -27,20 +27,20 @@ dl.abort();
 1. **Raw file primitive** — no setup phase, no library entry. Direct HTTP(S) only for v1 (no torrent/magnet/debrid; `downloadType` can be added later).
 2. **Same global `DOWNLOAD_QUEUE`** as user downloads — one-at-a-time invariant, shared bandwidth token bucket, parallel-chunk limits, real queue positions.
 3. **Shows in the download manager UI** as a normal card. Main process must push card creation to the renderer (new plumbing — today cards are created renderer-side in e.g. `DirectService`). Metadata resolution: explicit fields → appID lookup → name + generic fallback (card component may need a no-imagery fallback path).
-4. **Paths**: absolute allowed; relative resolves under the user's download dir (sanitized like `safeDownloadPath`). Addons are trusted local processes; no sandbox theater.
+4. **Paths**: absolute allowed anywhere (the host marks those `FileJob`s `trusted`); relative resolves under the user's download dir, sanitized segment by segment. Addons are trusted local processes; no sandbox theater. Pipeline game downloads keep the download-root guard.
 5. **Full user control from UI** — pause/resume/cancel all work on addon cards. Addon gets status events; user-cancel rejects `wait()` identically to `dl.abort()`.
 6. **Addon disconnect aborts its queued/in-flight downloads.** Partial files stay on disk (engine already resumes partials if re-enqueued).
 7. **Progress pushed to the addon** over the socket, throttled (~100ms cadence like `defer-update`'s reporter).
 
 ## Codebase map (verified)
 
-- **Queue**: `application/src/electron/manager/manager.queue.ts` — `DOWNLOAD_QUEUE.enqueue(id, item)` returns `{ initialPosition, wait, cancelHandler, finish }`. Don't leak this shape to addons; `finish`/`cancelHandler` are internal.
-- **Download engine**: `application/src/electron/handlers/handler.ddl.ts` — `Download` class; `start()` enqueues into `DOWNLOAD_QUEUE`, registers cancel via `registerQueueCancel` (`application/src/electron/rpc/queue-cancel.ts`), reports via handshake. Reuse this class rather than duplicating.
-- **Handshake/lifecycle**: `application/src/lib/download-handshake.ts` — enqueue-ack pattern (`waitForDownloadHandshake`) plus terminal-event replay. `addon.download()`'s initial resolve mirrors this.
+- **Queue**: the pipeline's one-transfer lane in `packages/core/lib/pipeline/pipeline.ts` (`inLane`). `enqueueFiles` joins it and returns `{ id, queuePosition, done }`; each queued card's `queuePosition` updates as the lane moves.
+- **Download engine**: `application/src/bun/engines.ts` (`directEngines`, the `Transfer` class) in the Bun host. Resumes partials, paces to the bandwidth limit, and reports progress through core `Downloads`. A failed raw download's part files go through `Engines.discard`.
+- **Ack/lifecycle**: `addonDownloads` in `application/src/bun/addons.ts` answers `download-request` with `{ id, queuePosition }`, then forwards the card's status and progress until `done` settles.
 - **Protocol registry (single source of truth)**: `packages/connection/lib/protocol.ts` — add new `addonToServer` rows (e.g. `download-request`, plus whatever the ack/progress/terminal flow needs; study `task-update` + `defer-update` and `get-app-details` request/response for the two existing patterns). Wire envelopes/unions derive automatically from the registry.
-- **Server handlers**: `packages/addon-server/lib/handlers/client-message-handlers.ts` — add handler(s); follow `handleTaskUpdate`/`handleGetAppDetails` style. The addon-server package is transport; the electron app (`application/src/electron/server/addon-server.ts` instantiates `AddonServer`) is where the bridge to `DOWNLOAD_QUEUE`/`Download` lives — likely a server event the electron layer subscribes to, like `notification`/`input-asked` do.
+- **Server handlers**: `packages/addon-server/lib/handlers/client-message-handlers.ts` — add handler(s); follow `handleTaskUpdate`/`handleGetAppDetails` style. The addon-server package is transport; the host bridges `download-request` into `Pipeline.enqueueFiles` (`addonDownloads` in `application/src/bun/addons.ts`), the same lane every download waits in.
 - **SDK handle**: `packages/ogi-addon/src/main.ts` — follow the existing `Task` class pattern (WebSocket-mode: id + `schedule(effect)` runner; Effect internals, promise-compatibility adapters public). The SDK is Effect-based (`@ogi-sdk` packages, effect-ts) — match that style.
-- **Disconnect cleanup**: server side tracks addon-owned download ids per connection; on client disconnect, abort them (queue-cancel path already unifies queued vs in-flight cancel).
+- **Disconnect cleanup**: `addonDownloads` tracks addon-owned download ids per addon; on disconnect it cancels them through `Pipeline.cancel`, which handles queued and in-flight alike.
 
 ## Proof
 

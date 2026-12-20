@@ -4,8 +4,8 @@ import { Effect } from 'effect';
 import { onDestroy, onMount } from 'svelte';
 import { quintOut } from 'svelte/easing';
 import { fade, fly } from 'svelte/transition';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
 import {
   type DeferredTask,
   deferredTasks,
@@ -18,6 +18,7 @@ import {
 import { clearAllTasks, loadDeferredTasks } from '@/frontend/utils';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
+const connection = ogi.connection;
 
 let sideViewElement: HTMLElement | null = $state(null);
 let currentTab: 'notifications' | 'tasks' = $state('notifications');
@@ -62,6 +63,8 @@ function refreshDeferredTasks(tasksToRemove: string[] = []) {
 
 function startTaskPolling() {
   const pollInterval = setInterval(() => {
+    // Calls wait for a connection, so polling while the host is down queues them.
+    if ($connection !== 'connected') return;
     void runFrontendEffect(refreshDeferredTasks($removedTasks));
   }, 1000);
 
@@ -203,7 +206,7 @@ function clearAllNotifications() {
   notificationHistory.set([]);
 }
 
-// Finished removal tasks are also dropped on the main side so they don't
+// Finished removal tasks are also dropped on the host so they don't
 // reappear from the startup snapshot after a reload.
 function clearFinishedRemovalTasks() {
   const finished = $gameRemovalTasks
@@ -214,7 +217,7 @@ function clearFinishedRemovalTasks() {
     tasks.filter((task) => task.status === 'running')
   );
   runDetached(
-    electronRpc.app.clearRemovalTasks(finished),
+    ogi.effect.library.clearRemovals({ ids: finished }),
     'Failed to clear finished game removals'
   );
 }

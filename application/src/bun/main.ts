@@ -127,7 +127,10 @@ const run = Effect.gen(function* () {
     ],
   }).pipe(Effect.provide(services));
   const listener = listen(server.serve);
-  yield* Effect.addFinalizer(() => Effect.promise(() => listener.stop(true)));
+  // Not awaited: the connections' finalizers close their sockets first, and
+  // once the server has closed one, Bun never resolves `stop`'s promise (the
+  // server still stops).
+  yield* Effect.addFinalizer(() => Effect.sync(() => void listener.stop(true)));
 
   const url = `ws://127.0.0.1:${listener.port}/client`;
   const credentials = JSON.stringify({ url, token, hostPid: process.pid });

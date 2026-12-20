@@ -258,6 +258,9 @@ export class AddonServer {
       this.wss = undefined;
 
       if (this.server.listening) {
+        // Bun still counts upgraded sockets as open after they're gone, so
+        // `close` alone never calls back and the host can't exit.
+        this.server.closeAllConnections();
         yield* Effect.async<void, NetworkError>((resume) => {
           this.server.close((error) =>
             resume(

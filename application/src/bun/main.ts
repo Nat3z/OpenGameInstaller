@@ -181,8 +181,8 @@ const run = Effect.gen(function* () {
 });
 
 const exit = await Effect.runPromiseExit(Effect.scoped(run));
-// A paused stdin read (OGI_SHELL_PIPE) would keep a stopped host alive.
-process.stdin.destroy();
+// The host is done once `run` is: exit explicitly, so a leftover handle (the
+// stdin read, an addon's pipe) never keeps a stopped host alive.
 if (Exit.isFailure(exit)) {
   const failure = Cause.failureOption(exit.cause).pipe(
     Option.filter((error) => error instanceof Fatal)
@@ -192,3 +192,4 @@ if (Exit.isFailure(exit)) {
   );
   process.exit(Option.isSome(failure) ? failure.value.code : 1);
 }
+process.exit(0);

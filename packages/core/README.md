@@ -237,10 +237,10 @@ that port answers. The app's host serves `/client` on that profile as usual
 secret, so the dev addon is one of the host's own; its `input-asked` goes to
 core `Prompts`, so any client can answer. `OGI_DEV_ADDONS` lists each dev
 addon's own secret and folder, so the host maps its connection to its
-`addon.json` (the icon). Releases before 5.0 have no Bun host, so for those
-`ogi dev` still hosts the addon server itself. It looks for `resources/host`
-in the installed build, falling back to the tag (5.0 prereleases count as
-hosts) where it can't look inside, as with an AppImage.
+`addon.json` (the icon). Releases before 5.0 have no Bun host, so `ogi dev`
+refuses them. It looks for `resources/host` in the installed build, falling
+back to the tag (5.0 prereleases count as hosts) where it can't look inside,
+as with an AppImage.
 
 ### Done: Bun host
 

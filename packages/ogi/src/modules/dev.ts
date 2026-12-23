@@ -1,4 +1,3 @@
-import type { ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
@@ -8,30 +7,20 @@ import { styleText } from 'node:util';
 import { FileSystem } from '@effect/platform';
 import { PlatformError } from '@effect/platform/Error';
 import type { ReleaseChannel } from '@ogi/update-channel';
-import type { AddonServer } from '@ogi-sdk/addon-server';
 import { Addon, type AddonFileConfiguration } from '@ogi-sdk/executor';
-import {
-  Console,
-  Deferred,
-  Duration,
-  Effect,
-  Exit,
-  Fiber,
-  Schedule,
-} from 'effect';
+import { Console, Duration, Effect, Fiber, Schedule } from 'effect';
 import { Scope } from 'effect/Scope';
 import semver from 'semver';
 import { CompileAddonJSON } from 'src/config/compile';
 import { loadConfigurator } from '../config/configure';
-import OgiMaker from '../lib';
 import { LaunchTool } from './launch';
 import { LogViews } from './log-views';
 
 /**
  * Releases before 5.0 have no Bun host, so they ignore OGI_ADDON_SERVER_*
- * and `ogi dev` hosts the addon server itself, as it used to. The installed
- * build says which it is; this guesses from the tag when it can't (an
- * AppImage), counting 5.0 prereleases as hosts.
+ * and `ogi dev` can't run on them. The installed build says which it is; this
+ * guesses from the tag when it can't (an AppImage), counting 5.0 prereleases
+ * as hosts.
  */
 export const hostsOwnAddonServer = (tag: string): boolean => {
   const version: string | null = semver.valid(semver.clean(tag));
@@ -266,60 +255,16 @@ export default function DevCommand({
     // finalizers run in reverse, so on ctrl+c this runs after the gui closes
     yield* Effect.addFinalizer(() => stopAll);
 
-    // only set for older apps, where ogi hosts the addon server itself
-    let server: AddonServer | undefined;
-    // addon secret -> path, so the gui can read each addon's addon.json (e.g. the icon)
-    const addonPaths = new Map<string, string>();
-    // addon secret -> its pending connection
-    const connections = new Map<string, Deferred.Deferred<void>>();
-
-    /**
-     * Registers an addon's secret and path before it spawns. Wait on the
-     * result once it spawns to hold until it connects. The app's own host
-     * maps connections itself, so then there's nothing to wait on.
-     */
-    function claimConnection(
-      addon: Addon
-    ): Effect.Effect<(child: ChildProcess) => Effect.Effect<void>> {
-      return Effect.gen(function* () {
-        if (!server) return () => Effect.void;
-        const { secret, path } = addon.config;
-        const connected = yield* Deferred.make<void>();
-        server.allowSecret(secret);
-        addonPaths.set(secret, path);
-        connections.set(secret, connected);
-        return (child: ChildProcess) => {
-          // an addon that exits or never connects shouldn't hold up dev
-          child.once('exit', () => Deferred.unsafeDone(connected, Exit.void));
-          return Deferred.await(connected).pipe(
-            Effect.timeout(Duration.seconds(10)),
-            Effect.ignore
-          );
-        };
-      });
-    }
-
     // startAddon loop with abort controller when the addon is signaled to restart
     function startAddon(): Effect.Effect<AbortController, Error> {
       return Effect.gen(function* () {
         const aborter = new AbortController();
-        const connected = yield* claimConnection(addon);
         // start() resolves once the process spawns, so keep ogi alive until the
         // addon exits
         yield* addon.start((data) => views.write('addon', data));
         const child = addon.getChildProcess();
         if (!child)
           return yield* Effect.fail(new Error('Missing child process'));
-
-        // the next start() or stopAddon stops the process through the executor,
-        // which also takes down the shell wrapping it on windows
-        aborter.signal.addEventListener('abort', () => {
-          server?.emit('notification', {
-            message: 'Restarting Addon...',
-            id: 'restart-addon-hmr',
-            type: 'warning',
-          });
-        });
 
         // a missing executable only fails after spawn, as an error with no exit
         let ended: boolean = false;
@@ -353,7 +298,6 @@ export default function DevCommand({
         );
         child.on('error', (error) => onEnd(error.message, 1));
 
-        yield* connected(child);
         return yield* Effect.succeed(aborter);
       });
     }
@@ -367,30 +311,15 @@ export default function DevCommand({
       offline: false,
     });
 
-    // host the addon server for the gui, listening before the addon connects
-    const serveAddons: Effect.Effect<void, Error> = Effect.gen(function* () {
-      const ogiBuilder = new OgiMaker();
-      // only this machine's gui and addons should reach a dev server
-      const started: AddonServer = yield* Effect.tryPromise({
-        try: () => ogiBuilder.start(port, true, secret, true),
-        catch: (cause) => new Error((cause as Error).message),
-      });
-      server = started;
-      started.on('connect', (connection) => {
-        const secret: string | undefined = connection.secret;
-        const path: string | undefined = secret && addonPaths.get(secret);
-        if (!secret || !path) return;
-        connection.filePath = path;
-        const connected = connections.get(secret);
-        connections.delete(secret);
-        if (connected) Deferred.unsafeDone(connected, Exit.void);
-      });
-    });
-
-    // undefined when the build can't be inspected (an AppImage): then the
-    // tag is only a guess, checked against the app's /health below
-    const known: boolean | undefined = yield* launch.hasHost(tag);
-    const hosted: boolean = known ?? hostsOwnAddonServer(tag);
+    // the app hosts the addon server, which releases before 5.0 can't do
+    // without ogi. An AppImage can't be inspected, so its tag decides.
+    const hasHost = yield* launch.hasHost(tag);
+    if (!(hasHost ?? hostsOwnAddonServer(tag)))
+      return yield* Effect.fail(
+        new Error(
+          `ogi dev needs OpenGameInstaller 5.0 or newer, but got ${tag}. Pass a newer build with --release <tag> or --from <file>.`
+        )
+      );
     const portFree: Effect.Effect<void, Error> = Effect.async<void, Error>(
       (resume) => {
         const probe = createServer()
@@ -402,8 +331,7 @@ export default function DevCommand({
     );
     // the app's host binds `port`; anything already on it (e.g. a running
     // desktop app) would get the addon instead
-    if (hosted) yield* portFree;
-    else yield* serveAddons;
+    yield* portFree;
 
     views.show('addon');
     // closing the gui stops the addon and ends dev; interrupting it kills the gui
@@ -435,39 +363,22 @@ export default function DevCommand({
         Effect.forkScoped
       );
 
-    // addons dial once and don't retry, so wait until the host is listening.
-    // A guessed host that stays silent is most likely an older app after
-    // all, so ogi serves the addons itself, as it does for those, but only
-    // while the port is still free (a slow host may have bound it after all).
-    if (hosted) {
-      const healthy: Effect.Effect<void, Error> = Effect.tryPromise(() =>
-        fetch(`http://127.0.0.1:${port}/health`).then((response) => {
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        })
-      ).pipe(Effect.retry(Schedule.spaced(Duration.millis(250))));
-      const silent: Error = new Error(
-        `The app's addon server never listened on port ${port}`
-      );
-      if (known === undefined)
-        yield* healthy.pipe(
-          Effect.timeoutFail({
-            duration: Duration.seconds(30),
-            onTimeout: () => silent,
-          }),
-          Effect.catchAll(() =>
-            Console.warn(
-              `No Bun host answered on port ${port}; serving addons from ogi instead.`
-            ).pipe(Effect.andThen(portFree), Effect.andThen(serveAddons))
-          )
-        );
-      else
-        yield* healthy.pipe(
-          Effect.timeoutFail({
-            duration: Duration.minutes(2),
-            onTimeout: () => silent,
-          })
-        );
-    }
+    // addons dial once and don't retry, so wait until the host is listening
+    yield* Effect.tryPromise(() =>
+      fetch(`http://127.0.0.1:${port}/health`).then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      })
+    ).pipe(
+      Effect.retry(Schedule.spaced(Duration.millis(250))),
+      Effect.timeoutFail({
+        duration:
+          hasHost === undefined ? Duration.seconds(30) : Duration.minutes(2),
+        onTimeout: () =>
+          new Error(
+            `${tag} never opened its addon server on port ${port}. ogi dev needs OpenGameInstaller 5.0 or newer.`
+          ),
+      })
+    );
 
     // ignored paths are relative to the addon root, e.g. `dist` or `src/generated`
     const ignoredWatchPaths: string[] = extraInfo.ignoredWatchFiles.map(
@@ -626,13 +537,11 @@ export default function DevCommand({
       }
     });
 
-    // start pre-requisite addons, waiting for each to connect to ogi's own server
-    // prefix each line, since every pre-requisite shares one view
+    // start pre-requisite addons, prefixing each line since they share one view
     yield* Effect.forEach(
       stagedAddons,
       (prereq) =>
         Effect.gen(function* () {
-          const connected = yield* claimConnection(prereq);
           const prefix: string = styleText(
             ['gray'],
             `[${prereq.config.name}] `
@@ -648,8 +557,6 @@ export default function DevCommand({
               lines.map((line) => `${prefix}${line}\n`).join('')
             );
           });
-          const child = prereq.getChildProcess();
-          if (child) yield* connected(child);
         }),
       { discard: true }
     );
@@ -668,7 +575,7 @@ export default function DevCommand({
     );
   }).pipe(
     Effect.scoped,
-    // the addon server keeps the process alive, so exit once cleaned up
+    // exit once cleaned up, even if something still keeps the process alive
     Effect.andThen(() => process.exit(130))
   );
 }

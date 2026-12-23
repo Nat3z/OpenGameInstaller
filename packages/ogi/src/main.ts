@@ -51,7 +51,7 @@ const devStart = Command.make(
     // --version is taken by @effect/cli's built-in version flag
     release: Options.text('release').pipe(
       Options.withDescription(
-        'Release tag to launch, e.g. 4.3.4, nightly-<id> or local'
+        'Build with the Bun host (5.0+), e.g. v5.0.0, nightly-<id> or local'
       ),
       Options.optional
     ),

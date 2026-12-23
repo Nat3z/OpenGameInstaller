@@ -1,7 +1,7 @@
 {
   "name": "@ogi-sdk/client-kit",
   "type": "module",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "exports": {
     ".": {
       "import": {
@@ -26,13 +26,10 @@
   },
   "devDependencies": {
     "@types/bun": "latest",
-    "@types/ws": "^8.18.1",
     "tsdown": "^0.22.0"
   },
   "scripts": {
-    "generate:addon-proxy": "bun scripts/generate-addon-proxy.ts",
-    "prebuild": "bun run generate:addon-proxy",
-    "build": "bun run prebuild && tsdown --config tsdown.config.js",
+    "build": "tsdown --config tsdown.config.js",
     "typecheck": "tsc --noEmit",
     "release": "bun run build && npm publish --access public",
     "release-beta": "bun run build && npm publish --access public --tag future",
@@ -42,15 +39,11 @@
     "typescript": "^5"
   },
   "dependencies": {
-    "@ogi-sdk/connect": "^1.0.2",
-    "@ogi-sdk/errors": "^1.0.0",
     "@ogi-sdk/logger": "^1.0.0",
     "@ogi-sdk/protocol": "^0.2.0",
-    "effect": "^3.22.0",
-    "ogi-addon": "^5.0.0",
-    "ws": "^8.20.0"
+    "effect": "^3.22.0"
   },
-  "description": "Client SDK for OpenGameInstaller: OGIClient for the app protocol, plus the addon Connection.",
+  "description": "Client SDK for OpenGameInstaller: OGIClient for the app protocol.",
   "license": "MIT",
   "author": {
     "name": "Nat3z",

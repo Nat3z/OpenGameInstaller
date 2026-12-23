@@ -55,7 +55,7 @@ shows how to keep the library usable when download subscriptions are unavailable
 | -------------------- | ------------------------------------ | ------------------------------- |
 | `@ogi-sdk/protocol`  | the contract, no runtime logic        | `packages/protocol/README.md`   |
 | `@ogi-sdk/core`      | the engine plus adapters              | `packages/core/README.md`       |
-| `@ogi-sdk/client-kit` | the client: `OGIClient` + addon `Connection` | `packages/client-kit/README.md` |
+| `@ogi-sdk/client-kit` | the client: `OGIClient` | `packages/client-kit/README.md` |
 
 ## Request lifecycle
 

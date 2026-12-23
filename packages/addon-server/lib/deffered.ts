@@ -1,25 +1,11 @@
-import { formatError, ValidationError } from '@ogi-sdk/errors';
+import { formatError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect, Fiber } from 'effect';
 
 const logger = createLogger(LOGGER_PREFIXES.addonServer);
 
-/** Safely serializes task data and removes Proxy wrappers. */
-const safeSerialize = <T>(data: T): Effect.Effect<T, ValidationError> =>
-  Effect.try({
-    try: () =>
-      data === null || data === undefined
-        ? data
-        : (JSON.parse(JSON.stringify(data)) as T),
-    catch: (cause) =>
-      new ValidationError({
-        message: `Failed to serialize deferred task data: ${String(cause)}`,
-      }),
-  });
-
-export class DeferrableTask<T> {
+export class DeferrableTask {
   public finished = false;
-  public data: T | null = null;
   public id = Math.random().toString(36).substring(7);
   public readonly addonOwner: string;
   public logs: string[] = [];
@@ -27,7 +13,7 @@ export class DeferrableTask<T> {
   public failed: string | undefined;
 
   public constructor(
-    private readonly task: () => Effect.Effect<T, unknown>,
+    private readonly task: () => Effect.Effect<unknown, unknown>,
     addonOwner: string
   ) {
     this.addonOwner = addonOwner;
@@ -35,16 +21,8 @@ export class DeferrableTask<T> {
 
   public run(): Effect.Effect<void> {
     return this.task().pipe(
-      Effect.flatMap((result) =>
-        safeSerialize(result).pipe(
-          Effect.catchAll((error) =>
-            logger.warn(error.message).pipe(Effect.as(result))
-          )
-        )
-      ),
-      Effect.tap((result) =>
+      Effect.tap(() =>
         Effect.gen(this, function* () {
-          this.data = result;
           this.finished = true;
           yield* logger.info('task finished', this.id);
         })
@@ -52,35 +30,30 @@ export class DeferrableTask<T> {
       Effect.catchAll((error) =>
         Effect.sync(() => {
           this.failed = formatError(error);
-          this.data = null;
           this.finished = true;
         })
       ),
       Effect.asVoid
     );
   }
-
-  public getSerializedData(): Effect.Effect<T | null, ValidationError> {
-    return safeSerialize(this.data);
-  }
 }
 
 export class DeferredTasksManager {
-  private readonly tasks: Record<string, DeferrableTask<unknown>> = {};
+  private readonly tasks: Record<string, DeferrableTask> = {};
   private readonly fibers = new Map<string, Fiber.RuntimeFiber<void, never>>();
 
-  public getTasks(): Record<string, DeferrableTask<unknown>> {
+  public getTasks(): Record<string, DeferrableTask> {
     return this.tasks;
   }
 
-  private addTask(task: DeferrableTask<unknown>): Effect.Effect<void> {
+  private addTask(task: DeferrableTask): Effect.Effect<void> {
     return Effect.sync(() => {
       this.tasks[task.id] = task;
     });
   }
 
   /** Starts a task and retains its fiber until removal or server shutdown. */
-  public startTask(task: DeferrableTask<unknown>): Effect.Effect<void> {
+  public startTask(task: DeferrableTask): Effect.Effect<void> {
     return Effect.gen(this, function* () {
       yield* this.addTask(task);
       const fiber = yield* Effect.forkDaemon(task.run());

@@ -4,12 +4,9 @@ The client SDK for OpenGameInstaller. Frontends use it to talk to an OGI
 backend (`@ogi-sdk/core`) over `@ogi-sdk/protocol`. It is the client half
 only: it sends commands and renders state, and never runs the pipeline itself.
 
-It has two clients:
-
-| Client                         | Talks to                         | Use it for                    |
-| ------------------------------ | -------------------------------- | ----------------------------- |
-| `OGIClient` / `EffectOGIClient` | core at `ws://127.0.0.1:7654/client` | library, downloads, prompts, events |
-| `Connection` (existing)         | the addon server at `/sdk`       | calling addons directly       |
+`OGIClient` (promises) and `EffectOGIClient` connect to core at the `/client`
+URL in `client.json`. They cover the library, downloads, prompts, events and
+addons.
 
 ## Installation
 
@@ -107,15 +104,6 @@ Every failure is a `ProtocolError` with a `tag`: the server's error name
 `InvalidParams`, `Disconnected`). All groups are on the client, but a server
 only implements some of them; check `ogi.serverGroups`, or expect
 `MethodNotFound`.
-
-## Addon Connection (existing)
-
-```ts
-import { Connection } from '@ogi-sdk/client-kit';
-
-const connection = new Connection({ url: 'ws://localhost:7654' });
-const addon = connection.addon('my-addon-id');
-```
 
 ## Development
 

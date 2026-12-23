@@ -22,6 +22,7 @@
   },
   "formatter": {
     "enabled": true,
+    "includes": ["**/*", "!application/drizzle/meta/**"],
     "formatWithErrors": false,
     "indentStyle": "space",
     "indentWidth": 2,

@@ -5,11 +5,13 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Downloads, DownloadsLive, Engines } from '@ogi-sdk/core';
+import type { Socket } from 'bun';
 import { Effect, Fiber, Layer, Stream } from 'effect';
 import { directEngines, identityOf, partOf } from './engines';
 
@@ -209,19 +211,42 @@ test('a bandwidth limit paces the download', async () => {
   finished(target);
 });
 
+/**
+ * Waits until the part of `target` holds `size` bytes, or `client` is gone.
+ * Bun 1.5 discards body bytes still unread when a connection drops, so a mock
+ * that hangs up right after sending may deliver nothing at all.
+ */
+const partHolds = async (
+  client: Socket,
+  target: string,
+  size: number
+): Promise<void> => {
+  while (
+    client.readyState > 0 &&
+    statSync(partOf(target), { throwIfNoEntry: false })?.size !== size
+  )
+    await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
 test('a server dropping every attempt without a validator runs out of retries', async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  const target = join(root, 'game.bin');
   let attempts = 0;
   // Promises the whole body, sends the same first bytes, then hangs up.
   const socket = Bun.listen({
     hostname: '127.0.0.1',
     port: 0,
     socket: {
-      data(client) {
+      async data(client) {
         attempts++;
-        client.end(
-          `HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n${body.subarray(0, 100)}`
+        client.write(
+          `HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n`
         );
+        // The part starts over before it takes this attempt's bytes.
+        await partHolds(client, target, 0);
+        client.write(body.subarray(0, 100));
+        await partHolds(client, target, 100);
+        client.end();
       },
     },
   });
@@ -229,7 +254,7 @@ test('a server dropping every attempt without a validator runs out of retries', 
   try {
     const outcome = download(
       `http://127.0.0.1:${socket.port}/game.bin`,
-      join(root, 'game.bin')
+      target
     );
     let settled = false;
     outcome.finally(() => (settled = true));
@@ -249,6 +274,7 @@ test('a server dropping every attempt without a validator runs out of retries', 
 
 test('a dropped download without a validator resumes within the transfer', async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  const target = join(root, 'game.bin');
   const seen: (string | undefined)[] = [];
   // No ETag or Last-Modified. The first answer hangs up halfway; the next
   // honours the range.
@@ -256,11 +282,11 @@ test('a dropped download without a validator resumes within the transfer', async
     hostname: '127.0.0.1',
     port: 0,
     socket: {
-      data(client, data) {
+      async data(client, data) {
         const range = /range: bytes=(\d+)-/i.exec(String(data))?.[1];
         seen.push(range);
-        if (range === undefined)
-          return void client.end(
+        if (range === undefined) {
+          client.write(
             Buffer.concat([
               Buffer.from(
                 `HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n`
@@ -268,6 +294,10 @@ test('a dropped download without a validator resumes within the transfer', async
               body.subarray(0, 4000),
             ])
           );
+          await partHolds(client, target, 4000);
+          client.end();
+          return;
+        }
         const from = Number(range);
         client.end(
           Buffer.concat([
@@ -281,7 +311,6 @@ test('a dropped download without a validator resumes within the transfer', async
     },
   });
   try {
-    const target = join(root, 'game.bin');
     expect(
       await download(`http://127.0.0.1:${socket.port}/game.bin`, target)
     ).toEqual({ _tag: 'Completed' });

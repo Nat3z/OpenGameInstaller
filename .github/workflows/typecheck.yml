@@ -85,6 +85,13 @@ jobs:
         if: steps.typecheck.outcome == 'failure'
         run: exit 1
 
+      - name: Test core, client and desktop host
+        run: |
+          bun test --timeout 30000 ./packages/core ./packages/client-kit
+          bun test --timeout 30000 ./application/src/bun
+          bun test --timeout 30000 ./application/test
+          bun test --timeout 30000 ./application/tests
+
   updater:
     name: Updater (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

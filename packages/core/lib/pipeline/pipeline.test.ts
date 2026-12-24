@@ -79,6 +79,10 @@ type Options = {
   existing?: string[];
   /** What a cancelled local torrent reports having written. */
   cancelEntries?: string[];
+  /** Reading the settings dies once with this message. */
+  configDies?: string;
+  /** Removing a record from the store dies. */
+  removeDies?: boolean;
 };
 
 const harness = (options: Options = {}) => {
@@ -91,9 +95,12 @@ const harness = (options: Options = {}) => {
   const stagedAtMove: string[][] = [];
   /** What each staging was told to keep. */
   const kept: string[][] = [];
+  /** Whether each revert may replace what is in the way. */
+  const replaced: boolean[] = [];
   const release = Effect.runSync(Deferred.make<EngineOutcome>());
   let setupFails = options.setupFails;
   let redistFails = options.redistFails;
+  let configDies = options.configDies;
   let engineCount = 0;
 
   const engineDone = (): Effect.Effect<EngineOutcome> =>
@@ -103,9 +110,16 @@ const harness = (options: Options = {}) => {
 
   const adapters = Layer.mergeAll(
     Layer.succeed(PipelineConfig, {
-      get: Effect.succeed({
-        downloadRoot: '/dl',
-        torrents: options.torrents ?? 'local',
+      get: Effect.sync(() => {
+        if (configDies) {
+          const message = configDies;
+          configDies = undefined;
+          throw new Error(message);
+        }
+        return {
+          downloadRoot: '/dl',
+          torrents: options.torrents ?? 'local',
+        };
       }),
     }),
     Layer.effect(
@@ -177,8 +191,9 @@ const harness = (options: Options = {}) => {
           );
           return { staged: true, failed: options.stageFails ? 1 : 0 };
         }),
-      revertOldFiles: (folder) =>
+      revertOldFiles: (folder, replace) =>
         Effect.sync(() => {
+          replaced.push(replace);
           calls.push(`revert:${folder}`);
           return !options.revertFails;
         }),
@@ -259,7 +274,10 @@ const harness = (options: Options = {}) => {
         record.step === options.saveFailsAt && record.error === undefined
           ? Effect.fail(new DownloadError({ message: 'disk full' }))
           : Effect.sync(() => void saved.set(record.id, record)),
-      remove: (id) => Effect.sync(() => void saved.delete(id)),
+      remove: (id) =>
+        options.removeDies
+          ? Effect.die(new Error('database is locked'))
+          : Effect.sync(() => void saved.delete(id)),
     }),
     Layer.succeed(SleepLock, {
       set: (active) => Effect.sync(() => void sleep.push(active)),
@@ -325,6 +343,7 @@ const harness = (options: Options = {}) => {
     pipeline,
     stagedAtMove,
     kept,
+    replaced,
   };
 };
 
@@ -467,6 +486,8 @@ describe('pipeline', () => {
       p.enqueue({ appID: 7, request: magnet, update: { version: '1.0' } })
     );
     await h.until(id, (d) => d.status === 'completed');
+    // Only the download stays: a `Game/Game` install moves aside too.
+    expect(h.kept).toEqual([['Game.zip', `.ogi-old-${id}-0`]]);
     // Staging after extraction would move the extracted game into old_files.
     expect(h.calls.slice(0, 4)).toEqual([
       'debrid:torbox',
@@ -475,11 +496,15 @@ describe('pipeline', () => {
       'extract:/dl/Game/game.zip',
     ]);
     // The backup goes only once the update is applied.
-    expect(h.calls.slice(-2)).toEqual(['update', 'discard:/dl/Game']);
+    expect(h.calls.slice(-3)).toEqual([
+      'update',
+      'discard:/dl/Game',
+      `remove:/dl/Game/.ogi-old-${id}-0`,
+    ]);
     await h.runtime.dispose();
   });
 
-  test('a local torrent update keeps its own folder out of old_files', async () => {
+  test('a local torrent update downloads into its own folder', async () => {
     const installed: LibraryInfo = {
       appID: 7,
       name: 'Game',
@@ -491,30 +516,34 @@ describe('pipeline', () => {
       storefront: 'steam',
       addonsource: 'addon',
     };
-    // The torrent names its folder, not the game.
-    const h = harness({
-      engine: { _tag: 'Completed', entries: ['Game.v1.0-GROUP'] },
-    });
+    // Named like the installed `Game/Game`, which must still move aside.
+    const h = harness({ engine: { _tag: 'Completed', entries: ['Game'] } });
     h.library.set(7, installed);
     const id = await h.pipeline((p) =>
       p.enqueue({ appID: 7, request: magnet, update: { version: '1.0' } })
     );
     await h.until(id, (d) => d.status === 'seeding');
-    expect(h.kept[0]).toContain('Game.v1.0-GROUP');
+    expect(h.calls[0]).toBe(`torrent:magnet:/dl/Game/update-${id}`);
+    expect(h.kept).toEqual([[`update-${id}`, 'Game.torrent']]);
     // Set up from inside the torrent's folder, never from `old_files`.
-    expect(h.calls).toContain('setup:/dl/Game/Game.v1.0-GROUP/Game/');
+    expect(h.calls).toContain(`setup:/dl/Game/update-${id}/Game/`);
     expect(h.calls.slice(-2)).toEqual(['update', 'discard:/dl/Game']);
     await h.runtime.dispose();
 
-    // Not knowing what it wrote, it updates in place.
-    const blind = harness();
-    blind.library.set(7, installed);
-    const again = await blind.pipeline((p) =>
-      p.enqueue({ appID: 7, request: magnet, update: { version: '1.0' } })
+    // One meant to patch the installed files still writes over them.
+    const patch = harness();
+    patch.library.set(7, installed);
+    const again = await patch.pipeline((p) =>
+      p.enqueue({
+        appID: 7,
+        request: { ...magnet, clearOldFilesBeforeUpdate: false },
+        update: { version: '1.0' },
+      })
     );
-    await blind.until(again, (d) => d.status === 'seeding');
-    expect(blind.calls.some((call) => call.startsWith('stage:'))).toBe(false);
-    await blind.runtime.dispose();
+    await patch.until(again, (d) => d.status === 'seeding');
+    expect(patch.calls[0]).toBe('torrent:magnet:/dl/Game/');
+    expect(patch.calls.some((call) => call.startsWith('stage:'))).toBe(false);
+    await patch.runtime.dispose();
   });
 
   test('cancelling mid-extraction removes the half-written folder before restoring', async () => {
@@ -621,6 +650,7 @@ describe('pipeline', () => {
     expect(h.calls.some((call) => call.startsWith('discard'))).toBe(false);
     await h.pipeline((p) => p.dismiss(id));
     expect(h.calls.at(-1)).toBe('revert:/dl/Game');
+    expect(h.replaced).toEqual([true]);
     await h.runtime.dispose();
   });
 
@@ -651,6 +681,9 @@ describe('pipeline', () => {
     expect((refused as Error).message).toContain('Remove it');
     expect(h.calls.filter((call) => call.startsWith('setup'))).toHaveLength(1);
     expect(h.calls).not.toContain('discard:/dl/Game');
+    // Nor may a cancel delete targets the first try already put back.
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
     await h.runtime.dispose();
   });
 
@@ -765,6 +798,47 @@ describe('pipeline', () => {
     expect(h.calls).toContain('stage:/dl/Game');
     await h.pipeline((p) => p.dismiss(id));
     expect(h.calls.at(-1)).toBe('revert:/dl/Game');
+    await h.runtime.dispose();
+  });
+
+  test('a defect fails the card without its details and frees the game', async () => {
+    const h = harness({ configDies: 'SQLITE_IOERR /home/me/ogi.sqlite' });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    const failed = await h.until(id, (d) => d.status === 'error');
+    expect(failed.error).toBe('Game stopped on an unexpected error');
+    expect(JSON.stringify(failed)).not.toContain('SQLITE');
+
+    while (h.saved.size > 0) await Bun.sleep(1);
+    const again = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct })
+    );
+    await h.until(again, (d) => d.status === 'completed');
+    await h.runtime.dispose();
+  });
+
+  test('a store that dies forgetting a finished download does not revive it', async () => {
+    const h = harness({
+      removeDies: true,
+      records: [
+        {
+          id: 'done',
+          appID: 7,
+          request: direct,
+          path: '/dl/Game/',
+          files: [{ link: 'https://cdn/game.zip', path: '/dl/Game/game.zip' }],
+          step: 'download',
+          retryCount: 0,
+          updatedAt: 0,
+        },
+      ],
+    });
+    expect(await h.pipeline((p) => p.restart('done'))).toBe(true);
+    await h.until('done', (d) => d.status === 'error');
+    expect(h.library.has(7)).toBe(true);
+    expect(await h.pipeline((p) => p.restart('done'))).toBe(false);
+    expect(h.saved.get('done')?.step).toBe('setup');
     await h.runtime.dispose();
   });
 
@@ -1036,6 +1110,70 @@ describe('pipeline', () => {
     await h.runtime.dispose();
   });
 
+  test('cancelling a failed update puts back a game file it replaced', async () => {
+    const h = harness({ setupVersion: '0.5' });
+    h.library.set(7, {
+      appID: 7,
+      name: 'Game',
+      version: '0.9',
+      cwd: '/dl/Game',
+      launchExecutable: 'game.zip',
+      capsuleImage: '',
+      coverImage: '',
+      storefront: 'steam',
+      addonsource: 'addon',
+    });
+    const id = await h.pipeline((p) =>
+      p.enqueue({ appID: 7, request: direct, update: { version: '1.0' } })
+    );
+    await h.until(id, (d) => d.status === 'error');
+    expect(h.saved.get(id)?.files[0]?.original).toBe(
+      `/dl/Game/.ogi-old-${id}-0`
+    );
+    expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
+    // The new file goes before the original returns, never after.
+    expect(h.calls.slice(-3)).toEqual([
+      'remove:/dl/Game/game.zip',
+      'discard:/dl/Game/game.zip',
+      'revert:/dl/Game',
+    ]);
+    await h.runtime.dispose();
+  });
+
+  test('an update cut off after its setup is applied, never set up again', async () => {
+    const record: DownloadRecord = {
+      id: 'cut',
+      appID: 7,
+      request: direct,
+      update: { version: '1.0' },
+      path: '/dl/Game/',
+      files: [{ link: 'https://cdn/game.zip', path: '/dl/Game/game.zip' }],
+      step: 'apply',
+      staged: '/dl/Game',
+      applying: {
+        version: '1.0',
+        cwd: '/dl/Game',
+        launchExecutable: 'game.exe',
+      },
+      retryCount: 0,
+      updatedAt: 0,
+    };
+    const h = harness({ records: [record] });
+    await h.until('cut', (d) => d.status === 'completed');
+    expect(h.calls).toEqual(['update', 'discard:/dl/Game']);
+    await h.runtime.dispose();
+
+    // The library already has the new version, so giving up on a record that
+    // only had its backup left to delete must not bring the old files back.
+    const over = harness({
+      records: [{ ...record, step: 'dispose', error: 'disk full' }],
+    });
+    await over.pipeline((p) => p.dismiss('cut'));
+    expect(over.calls).toEqual(['discard:/dl/Game']);
+    expect(over.saved.size).toBe(0);
+    await over.runtime.dispose();
+  });
+
   test('cancelling a local-torrent update keeps the installed game', async () => {
     const h = harness({ engine: 'hold' });
     h.library.set(7, {
@@ -1055,8 +1193,14 @@ describe('pipeline', () => {
     while (!h.calls.some((call) => call.startsWith('torrent:')))
       await Bun.sleep(1);
     expect(await h.pipeline((p) => p.cancel(id))).toBe(true);
-    // The torrent's "file" is the game folder itself: never removed.
-    expect(h.calls.some((call) => call.startsWith('remove:'))).toBe(false);
+    // Only the update's own folder goes, once the client let go of it.
+    expect(h.calls.filter((call) => call.startsWith('remove:'))).toEqual([
+      `remove:/dl/Game/update-${id}`,
+    ]);
+    expect(h.calls.indexOf(`release:/dl/Game/update-${id}`)).toBeLessThan(
+      h.calls.indexOf(`remove:/dl/Game/update-${id}`)
+    );
+    expect(h.calls).toContain(`release:/dl/Game/update-${id}`);
     await h.runtime.dispose();
   });
 
@@ -1145,6 +1289,8 @@ describe('pipeline', () => {
     expect(h.calls.some((call) => call.startsWith('direct'))).toBe(false);
     // Half-moved files go back first, then staging runs again.
     expect(h.calls.slice(0, 2)).toEqual(['revert:/dl/Game', 'stage:/dl/Game']);
+    // Anything in the way is still the installed game's.
+    expect(h.replaced).toEqual([false]);
     await h.runtime.dispose();
   });
 

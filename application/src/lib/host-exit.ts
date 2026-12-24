@@ -1,6 +1,6 @@
 /**
- * Exit codes the Bun host ends with when restarting it cannot help (and one
- * the shell uses for a host it cannot start at all). The desktop shell tells
+ * Exit codes the Bun host ends with when restarting it cannot help (and those
+ * the shell uses for a host that never gets to run). The desktop shell tells
  * the user and quits instead of retrying.
  */
 export const HOST_EXIT = {
@@ -12,6 +12,10 @@ export const HOST_EXIT = {
   unwritable: 12,
   /** The shell found no host executable, or may not run it. */
   unlaunchable: 13,
+  /** The shell saw the host crash on every start in a row. */
+  crashing: 14,
+  /** The shell gave up on a host that never became ready. */
+  hung: 15,
 } as const;
 
 export type HostExitCode = (typeof HOST_EXIT)[keyof typeof HOST_EXIT];
@@ -26,6 +30,10 @@ export const HOST_EXIT_MESSAGES: Record<HostExitCode, string> = {
     'OpenGameInstaller cannot write to its data folder. Check its permissions and free space.',
   [HOST_EXIT.unlaunchable]:
     'The OpenGameInstaller host is missing or cannot be run. Reinstall OpenGameInstaller.',
+  [HOST_EXIT.crashing]:
+    'The OpenGameInstaller host keeps crashing while it starts. See the log for the reason.',
+  [HOST_EXIT.hung]:
+    'The OpenGameInstaller host stopped responding while it started. See the log for details and try again.',
 };
 
 const FATAL: ReadonlySet<number> = new Set(Object.values(HOST_EXIT));

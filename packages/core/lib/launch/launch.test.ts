@@ -287,7 +287,7 @@ describe('Launcher', () => {
     ]);
   });
 
-  test('idle waits for a running game, then its post hooks', async () => {
+  test('idle waits for a running game and its post hooks, hooksIdle only for the hooks', async () => {
     const postGate = Effect.runSync(Deferred.make<void>());
     const { layer } = setup({ postGate });
     await Effect.runPromise(
@@ -300,10 +300,15 @@ describe('Launcher', () => {
         const idle = yield* Effect.fork(launcher.idle);
         yield* Effect.sleep('10 millis');
         expect(idle.unsafePoll()).toBeNull();
+        // A closed window leaves the game running.
+        yield* launcher.hooksIdle;
         yield* exitGame(1);
+        const hooksIdle = yield* Effect.fork(launcher.hooksIdle);
+        yield* Effect.sleep('10 millis');
         expect(idle.unsafePoll()).toBeNull();
+        expect(hooksIdle.unsafePoll()).toBeNull();
         yield* Deferred.succeed(postGate, undefined);
-        yield* Fiber.join(idle);
+        yield* Fiber.joinAll([idle, hooksIdle]);
       }).pipe(Effect.provide(layer))
     );
   });

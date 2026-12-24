@@ -60,6 +60,8 @@ Rules:
   client just subscribes again; nothing needs replaying.
 - Errors are `{ _tag, message }`. `_tag` is the server-side error name, so
   clients can still branch on `GameNotFound` and similar.
+- A handler that breaks (rather than failing on purpose) answers `InternalError`
+  with a generic message; the details stay in the server's log.
 - Methods a server has not implemented answer `MethodNotFound`. `welcome.groups`
   lists the groups it does implement.
 

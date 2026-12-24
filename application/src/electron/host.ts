@@ -19,8 +19,9 @@ const logger = createLogger(LOGGER_PREFIXES.electron);
  * Supervises the Bun host, which owns addons, downloads and the library.
  * Electron is only its desktop shell: it starts the host on the same data
  * directory, restarts it when it crashes and stops it on quit. A host that
- * exits with a fatal code (see `host-exit.ts`) or cannot be spawned is not
- * restarted; one that stopped cleanly on its own (code 0) quits the app.
+ * exits with a fatal code (see `host-exit.ts`), cannot be spawned or never gets
+ * ready is not restarted; one that stopped cleanly on its own (code 0) quits
+ * the app.
  */
 
 /** The host ended in a way a restart would only repeat. */
@@ -71,8 +72,14 @@ const readCredentials = (pid: number): Credentials | undefined => {
   }
 };
 
-/** One host process: resolves when it exits, after publishing its endpoint. */
-const runOnce = Effect.async<number | null, Error>((resume) => {
+/** How a host process ended. `ready`: it had published its endpoint. */
+type HostExit = { readonly code: number | null; readonly ready: boolean };
+
+/** How long a host may take to publish its endpoint (migrations, slow disks). */
+export const STARTUP_TIMEOUT_MS = 120_000;
+
+/** One host process: publishes its endpoint once ready, resolves when it exits. */
+const runOnce = Effect.async<HostExit, HostFatal>((resume) => {
   const [executable, args] = command();
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -88,11 +95,19 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
   else delete env.OGI_GAME_LAUNCH;
   if (app.isPackaged)
     env.OGI_MIGRATIONS = join(process.resourcesPath, 'drizzle');
-  const proc = spawn(executable, args, {
-    env,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
+  let proc: ChildProcess;
+  try {
+    proc = spawn(executable, args, {
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch (error) {
+    // Launch errors other than a few like ENOENT throw (ETXTBSY, say) instead
+    // of reaching the `error` event below.
+    logger.sync.error('[host] Could not launch', error);
+    return resume(Effect.fail(new HostFatal({ code: HOST_EXIT.unlaunchable })));
+  }
   child = proc;
   // Ending stdin of a host that just died must not crash the shell.
   proc.stdin?.on('error', () => {});
@@ -103,12 +118,21 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
     logger.sync.warn(`[host] ${String(data).trimEnd()}`)
   );
 
-  const poll = setInterval(() => {
+  const checkReady = (): boolean => {
     if (!connection && proc.pid) connection = readCredentials(proc.pid);
-  }, 100);
+    return connection !== undefined;
+  };
+  const poll = setInterval(checkReady, 100);
   const timeout = setTimeout(() => {
-    if (!connection) logger.sync.error('[host] No client.json after 30s');
-  }, 30_000);
+    if (checkReady()) return;
+    logger.sync.error(
+      `[host] No client.json after ${STARTUP_TIMEOUT_MS / 1000}s; killing it`
+    );
+    done();
+    // A starting host only acts on a closed stdin once it is ready.
+    proc.kill('SIGKILL');
+    resume(Effect.fail(new HostFatal({ code: HOST_EXIT.hung })));
+  }, STARTUP_TIMEOUT_MS);
   const done = () => {
     clearInterval(poll);
     clearTimeout(timeout);
@@ -116,40 +140,52 @@ const runOnce = Effect.async<number | null, Error>((resume) => {
     if (child === proc) child = undefined;
   };
   proc.once('error', (error: NodeJS.ErrnoException) => {
+    logger.sync.error('[host] Process error', error);
+    const ready = checkReady();
     done();
     // A missing or non-executable host would only fail the same way again.
     resume(
-      Effect.fail(
-        error.code === 'ENOENT' || error.code === 'EACCES'
-          ? new HostFatal({ code: HOST_EXIT.unlaunchable })
-          : error
-      )
+      error.code === 'ENOENT' || error.code === 'EACCES'
+        ? Effect.fail(new HostFatal({ code: HOST_EXIT.unlaunchable }))
+        : Effect.succeed({ code: null, ready })
     );
   });
   proc.once('exit', (code) => {
+    // It may have become ready since the last poll.
+    const ready = checkReady();
     done();
-    resume(Effect.succeed(code));
+    resume(
+      // A missing loader or invalid executable can exit before spawn reports an error.
+      code === 127 && !ready
+        ? Effect.fail(new HostFatal({ code: HOST_EXIT.unlaunchable }))
+        : Effect.succeed({ code, ready })
+    );
   });
-  return Effect.sync(() => stopProcess(proc));
+  return Effect.sync(() => {
+    clearTimeout(timeout);
+    stopProcess(proc);
+  });
 });
 
 /** How long a host left by a crashed shell may hold the profile (it stops within ~25s). */
 export const PROFILE_WAIT_MS = 30_000;
 
 /** `runOnce`, started again while that host still holds the profile. */
-const runUnlocked = (deadline: number): Effect.Effect<number | null, Error> =>
-  Effect.flatMap(runOnce, (code) =>
-    code === HOST_EXIT.profileLocked && !stopping && Date.now() < deadline
+const runUnlocked = (deadline: number): Effect.Effect<HostExit, HostFatal> =>
+  Effect.flatMap(runOnce, (exit) =>
+    exit.code === HOST_EXIT.profileLocked && !stopping && Date.now() < deadline
       ? Effect.zipRight(Effect.sleep('1 second'), runUnlocked(deadline))
-      : Effect.succeed(code)
+      : Effect.succeed(exit)
   );
+
+/** Crashes in a row before the host was ready, after which it is given up on. */
+export const MAX_FAILED_STARTS = 5;
 
 const stopProcess = (proc: ChildProcess): void => {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
   // Closing stdin asks for a graceful stop on every platform (SIGTERM is
-  // TerminateProcess on Windows). The host lets running games end and
-  // finishes their post-launch hooks (save backups) first, so it gets as
-  // long as a held launch flow before a kill.
+  // TerminateProcess on Windows). Give active save backups and deletions
+  // time to finish. The host also waits for games on Windows or on a signal.
   proc.stdin?.end();
   setTimeout(() => {
     if (proc.exitCode === null && proc.signalCode === null)
@@ -158,22 +194,29 @@ const stopProcess = (proc: ChildProcess): void => {
 };
 
 /**
- * Starts the host and keeps it running until `stopHost`. `onFatal` hears a
- * host that cannot start at all (profile locked, bad migrations, unwritable
- * folder); it is not retried.
+ * Starts the host and keeps it running until `stopHost`. A host that was
+ * ready is always restarted after a crash. `onFatal` hears one that cannot
+ * start (profile locked, bad migrations, unwritable folder, hung, or
+ * `MAX_FAILED_STARTS` crashes in a row); it is not retried.
  */
 export const startHost = (onFatal: (error: HostFatal) => void): void => {
   if (supervisor || stopping) return;
+  let failedStarts = 0;
   const loop = Effect.suspend(() =>
     runUnlocked(Date.now() + PROFILE_WAIT_MS)
   ).pipe(
-    Effect.flatMap((code) =>
-      isFatalHostExit(code)
-        ? Effect.fail(new HostFatal({ code }))
-        : code === 0
-          ? Effect.void
-          : Effect.fail(new Error(`Host exited with code ${code ?? 'signal'}`))
-    ),
+    Effect.flatMap(({ code, ready }): Effect.Effect<void, Error> => {
+      if (isFatalHostExit(code)) return Effect.fail(new HostFatal({ code }));
+      if (code === 0) return Effect.void;
+      failedStarts = ready ? 0 : failedStarts + 1;
+      return Effect.fail(
+        failedStarts >= MAX_FAILED_STARTS
+          ? new HostFatal({ code: HOST_EXIT.crashing })
+          : new Error(
+              `Host exited with code ${code ?? 'signal'}${ready ? '' : ' before it was ready'}`
+            )
+      );
+    }),
     Effect.tapError((error) =>
       error instanceof HostFatal
         ? Effect.void

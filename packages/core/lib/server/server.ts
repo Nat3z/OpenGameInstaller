@@ -11,10 +11,12 @@ import {
   type WireError,
 } from '@ogi-sdk/protocol';
 import {
+  Cause,
   Effect,
   ExecutionStrategy,
   Exit,
   FiberMap,
+  Option,
   Runtime,
   Schema,
   Scope,
@@ -25,7 +27,18 @@ import type { ServerSocket } from './socket';
 
 const logger = createLogger(LOGGER_PREFIXES.core);
 
+/**
+ * What a client sees when a handler breaks. The defect may hold paths, tokens or
+ * addon output, so it goes to the log and never over the wire.
+ */
+const INTERNAL_ERROR: WireError = {
+  _tag: ProtocolErrorTags.InternalError,
+  message: 'Internal server error',
+};
+
 type Route<R> = {
+  /** Wire name, `<group>.<method>`. */
+  readonly name: string;
   readonly kind: 'call' | 'stream';
   readonly def: Implementation<R>['group']['methods'][string];
   readonly handler: NonNullable<Implementation<R>['handlers'][string]>;
@@ -72,7 +85,9 @@ export class OGIServer<R> {
         for (const [method, handler] of Object.entries(handlers)) {
           const def = group.methods[method];
           if (!def || !handler) continue;
-          routes.set(methodName(group, method), {
+          const name = methodName(group, method);
+          routes.set(name, {
+            name,
             kind: def._tag,
             def,
             handler,
@@ -115,11 +130,17 @@ export class OGIServer<R> {
       const run = Runtime.runFork(this.runtime);
       let authed = false;
 
+      // Dies on a payload JSON can't hold, so the request gets answered with
+      // an error. A socket that can't send has nobody left to answer.
       const send = (message: ServerMessage): Effect.Effect<void> =>
         Schema.encode(ServerFrame)(message).pipe(
-          Effect.flatMap((text) => Effect.try(() => socket.send(text))),
-          Effect.catchAll((error) =>
-            logger.warn('[core] could not send frame', error)
+          Effect.orDie,
+          Effect.flatMap((text) =>
+            Effect.try(() => socket.send(text)).pipe(
+              Effect.catchAll((error) =>
+                logger.warn('[core] could not send frame', error)
+              )
+            )
           )
         );
       const fail = (id: number | null, error: WireError) =>
@@ -209,9 +230,7 @@ export class OGIServer<R> {
       const result = yield* Schema.encode(def.result)(value);
       yield* send({ _tag: 'result', id, result });
     }).pipe(
-      Effect.catchAll((error) =>
-        send({ _tag: 'error', id, error: toWireError(error) })
-      )
+      answerFailure(route.name, (error) => send({ _tag: 'error', id, error }))
     );
   }
 
@@ -247,12 +266,36 @@ export class OGIServer<R> {
         yield* send({ _tag: 'end', id });
       })
     ).pipe(
-      Effect.catchAll((error) =>
-        send({ _tag: 'end', id, error: toWireError(error) })
-      )
+      answerFailure(route.name, (error) => send({ _tag: 'end', id, error }))
     );
   }
 }
+
+/**
+ * Answers failed work, so the client is never left waiting on a handler that
+ * threw or interrupted itself. A typed error wins over defects (from its
+ * cleanup, say), which are logged. Interrupting the work from outside
+ * (unsubscribe, hang up) stays unanswered: Effect skips `catchAllCause` then.
+ */
+const answerFailure =
+  (method: string, reply: (error: WireError) => Effect.Effect<void>) =>
+  <R>(work: Effect.Effect<void, unknown, R>): Effect.Effect<void, never, R> =>
+    Effect.catchAllCause(work, (cause) => {
+      const error = Option.match(Cause.failureOption(cause), {
+        onNone: () => INTERNAL_ERROR,
+        onSome: toWireError,
+      });
+      const defects: unknown[] = Cause.isInterruptedOnly(cause)
+        ? ['interrupted itself']
+        : [...Cause.defects(cause)];
+      return reply(error).pipe(
+        Effect.andThen(
+          defects.length > 0
+            ? logger.error(`[core] ${method} broke`, ...defects)
+            : Effect.void
+        )
+      );
+    });
 
 const decodeParams = (
   schema: Schema.Schema.AnyNoContext,

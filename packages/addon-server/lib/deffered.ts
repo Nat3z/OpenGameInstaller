@@ -46,7 +46,8 @@ export class DeferredTasksManager {
     return this.tasks;
   }
 
-  private addTask(task: DeferrableTask): Effect.Effect<void> {
+  /** Lists a task without running it. */
+  public addTask(task: DeferrableTask): Effect.Effect<void> {
     return Effect.sync(() => {
       this.tasks[task.id] = task;
     });
@@ -60,6 +61,15 @@ export class DeferredTasksManager {
       this.fibers.set(task.id, fiber);
       fiber.addObserver(() => this.fibers.delete(task.id));
     });
+  }
+
+  /** Ends the running tasks of an addon that disconnected: no update can come. */
+  public failOwned(addonOwner: string): void {
+    for (const task of Object.values(this.tasks)) {
+      if (task.addonOwner !== addonOwner || task.finished) continue;
+      task.failed = 'Addon disconnected';
+      task.finished = true;
+    }
   }
 
   public removeTask(id: string): Effect.Effect<void> {

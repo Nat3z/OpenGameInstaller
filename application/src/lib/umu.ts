@@ -599,6 +599,15 @@ const gamesFolder = (dataDir: string): string =>
 const recordFile = (dataDir: string, appID: number): string =>
   path.join(gamesFolder(dataDir), `${appID}.pid`);
 
+/** Atomically hand off a finished process to post-hook recovery. */
+const recordExit = (file: string): void => {
+  try {
+    fs.renameSync(file, file.replace(/\.pid$/, '.hooks'));
+  } catch (cause) {
+    logger.sync.warn('[launch] Could not record pending post hooks', cause);
+  }
+};
+
 /** Field 22 of /proc/<pid>/stat, or undefined off Linux (or once it's gone). */
 const startTimeOf = (pid: number): string | undefined => {
   try {
@@ -658,7 +667,8 @@ export const restoreRunningGames = (
       const file = recordFile(dataDir, appID);
       const record = readRecord(file);
       if (!record || !isAlive(record)) {
-        fs.rmSync(file, { force: true });
+        if (record) recordExit(file);
+        else fs.rmSync(file, { force: true });
         continue;
       }
       if (!(yield* library.claimHooks(appID))) continue;
@@ -669,16 +679,18 @@ export const restoreRunningGames = (
       );
     }
     if (live.size === 0) return;
-    const check = Effect.forEach(
-      [...live],
-      ([appID, file]) => {
-        const record = readRecord(file);
-        if (record && isAlive(record)) return Effect.void;
-        live.delete(appID);
-        fs.rmSync(file, { force: true });
-        return library.notifyExited(appID);
-      },
-      { discard: true }
+    const check = Effect.suspend(() =>
+      Effect.forEach(
+        [...live],
+        ([appID, file]) => {
+          const record = readRecord(file);
+          if (record && isAlive(record)) return Effect.void;
+          live.delete(appID);
+          if (record) recordExit(file);
+          return library.notifyExited(appID);
+        },
+        { discard: true }
+      )
     );
     yield* Effect.forkScoped(
       Effect.repeat(Effect.sleep('2 seconds').pipe(Effect.zipRight(check)), {
@@ -725,12 +737,12 @@ export const startGameProcess = (
     const exit = (code: number | null) => {
       if (!started || exited) return;
       exited = true;
-      fs.rmSync(record, { force: true });
+      recordExit(record);
       onExit(code);
     };
     child.once('spawn', () => {
       started = true;
-      // Written before any `exit` can remove it, so none outlives its game.
+      // Write the PID before exit can rename it to a pending hook marker.
       try {
         const pid = child.pid;
         if (pid)

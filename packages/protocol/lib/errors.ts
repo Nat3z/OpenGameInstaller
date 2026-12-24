@@ -26,6 +26,8 @@ export const ProtocolErrorTags = {
   MethodNotFound: 'MethodNotFound',
   /** Params did not match the method schema. */
   InvalidParams: 'InvalidParams',
+  /** The handler broke; details stay in the server's log. */
+  InternalError: 'InternalError',
   /** Socket closed or never opened (client-side only). */
   Disconnected: 'Disconnected',
 } as const;

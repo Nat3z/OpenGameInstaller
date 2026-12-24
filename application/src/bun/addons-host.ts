@@ -676,6 +676,7 @@ export const addonHost = Layer.scoped(
                 .pipe(Effect.orElseSucceed(() => null));
               yield* saveLinks(links.filter((entry) => entry !== link));
               yield* database.addonConfig.delete(addonId).pipe(Effect.ignore);
+              server.forgetConfig(addonId);
               const deleted = yield* Effect.either(
                 Effect.tryPromise(() =>
                   rm(path, { recursive: true, force: true, maxRetries: 5 })

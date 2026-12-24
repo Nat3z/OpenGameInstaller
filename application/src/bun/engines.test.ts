@@ -407,3 +407,38 @@ test('a part an earlier run finished is never fetched again', async () => {
   ).toEqual({ _tag: 'Completed' });
   finished(target);
 });
+
+test('an update keeps the file it replaces until it is discarded', async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'ogi-engine-')));
+  const path = join(root, 'game.bin');
+  const original = join(root, '.ogi-old-x-0');
+  writeFileSync(path, 'installed');
+  const files = [{ link: serve(true, []), path, original }];
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engines = yield* Engines;
+      const run = engines
+        .direct(files)
+        .pipe(Effect.flatMap((started) => started.done));
+      // Downloaded again (a crash before its record moved on), the first
+      // attempt's file must not take the original's place.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect(yield* run).toEqual({ _tag: 'Completed' });
+        expect(readFileSync(path).equals(body)).toBe(true);
+        expect(readFileSync(original, 'utf8')).toBe('installed');
+        expect(readdirSync(root).sort()).toEqual(['.ogi-old-x-0', 'game.bin']);
+      }
+      // The second finds nothing set aside and leaves the target alone.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        yield* engines.discard(files);
+        expect(readFileSync(path, 'utf8')).toBe('installed');
+        expect(readdirSync(root)).toEqual(['game.bin']);
+      }
+    }).pipe(
+      Effect.provide(
+        directEngines(async () => [root]).pipe(Layer.provide(DownloadsLive))
+      ),
+      Effect.scoped
+    )
+  );
+});

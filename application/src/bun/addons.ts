@@ -8,6 +8,7 @@ import type {
   AddonDownloadAck,
   AddonDownloadRequest,
   AddonDownloadStatusUpdate,
+  AddonNotificationMessage,
   LibraryInfo,
 } from '@ogi-sdk/connect';
 import {
@@ -26,7 +27,7 @@ import {
 import { AddonError, formatError, LibraryError } from '@ogi-sdk/errors';
 import { Addon } from '@ogi-sdk/executor';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import type { Download } from '@ogi-sdk/protocol';
+import type { AppEvent, Download } from '@ogi-sdk/protocol';
 import {
   Context,
   Deferred,
@@ -89,6 +90,25 @@ const Overrides = Schema.parseJson(
     }),
   })
 );
+
+const isLevel = Schema.is(
+  Schema.Literal('info', 'success', 'warning', 'error')
+);
+
+/**
+ * An addon's notification as an app event. Addons may be plain JS, and an
+ * event the protocol can't encode would end every client's event feed.
+ */
+export const toNotification = ({
+  id,
+  type,
+  message,
+}: AddonNotificationMessage): Extract<AppEvent, { _tag: 'Notification' }> => ({
+  _tag: 'Notification',
+  id: id ? String(id) : randomUUID(),
+  level: isLevel(type) ? type : 'info',
+  message: String(message),
+});
 
 const stripAnsi = (text: string): string =>
   text.replace(new RegExp('\\x1b\\[[0-9;]*m', 'g'), '');
@@ -321,11 +341,12 @@ export const addonRuntime = (directory: string) =>
       const overrides = (yield* Effect.promise(() => config.exists()))
         ? yield* Effect.tryPromise(() => config.text()).pipe(
             Effect.flatMap(Schema.decode(Overrides)),
-            Effect.mapError(
-              () =>
-                new Error(
-                  'Could not load addon-config.json. Expected a map of addon IDs to string, number or boolean settings.'
+            Effect.catchAll(() =>
+              logger
+                .warn(
+                  '[addons] Ignoring unreadable or invalid addon-config.json. Expected a map of addon IDs to string, number or boolean settings.'
                 )
+                .pipe(Effect.as(undefined))
             )
           )
         : undefined;
@@ -364,13 +385,19 @@ export const addonRuntime = (directory: string) =>
           }).extend(http);
           return server.start().pipe(Effect.as({ server, http }));
         });
-      // Addons built on ogi-addon before 3.x only ever dial the desktop's
+      // Addons built on ogi-addon before 4.x only ever dial the desktop's
       // port, so take it when free; a second profile falls back to any port.
       // Under `ogi dev` only its port will do: the addon dials nothing else.
       const { server, http } = yield* Effect.acquireRelease(
         dev
           ? listen(dev.port)
-          : Effect.orElse(listen(LEGACY_ADDON_PORT), () => listen(0)),
+          : Effect.orElse(listen(LEGACY_ADDON_PORT), () =>
+              logger
+                .warn(
+                  `[addons] Port ${LEGACY_ADDON_PORT} unavailable. Addons using ogi-addon before 4.x can't connect on another port.`
+                )
+                .pipe(Effect.zipRight(listen(0)))
+            ),
         ({ server }) => server.stop().pipe(Effect.ignore)
       );
       // Dev addons connect on their own; their folder gives the icon.
@@ -381,10 +408,8 @@ export const addonRuntime = (directory: string) =>
         )?.path;
         if (path) connection.filePath = path;
       });
-      server.on('notification', ({ id, type, message }) => {
-        Effect.runSync(
-          events.publish({ _tag: 'Notification', id, level: type, message })
-        );
+      server.on('notification', (notification) => {
+        Effect.runSync(events.publish(toNotification(notification)));
       });
       const toast = (level: 'info' | 'error', message: string) =>
         notify(level, message).pipe(Effect.provideService(Events, events));

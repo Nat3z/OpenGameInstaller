@@ -1,8 +1,23 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { EffectOGIClient, OGIClient } from '@ogi-sdk/client-kit';
 import type { LibraryInfo } from '@ogi-sdk/connect';
-import { ProtocolError } from '@ogi-sdk/protocol';
-import { Effect, Exit, Fiber, Layer, ManagedRuntime, Scope } from 'effect';
+import {
+  AddonsGroup,
+  DownloadsGroup,
+  EventsGroup,
+  LibraryGroup,
+  PromptsGroup,
+  ProtocolError,
+} from '@ogi-sdk/protocol';
+import {
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  ManagedRuntime,
+  Scope,
+  Stream,
+} from 'effect';
 import { Addons, AddonsHandlers } from '../addons/addons';
 import {
   DownloadControl,
@@ -20,6 +35,7 @@ import {
 import { LibraryHandlers } from '../library/handlers';
 import { Library, LibraryLive, LibraryStore } from '../library/library';
 import { Prompts, PromptsHandlers, PromptsLive } from '../prompts/prompts';
+import { implement } from './router';
 import { OGIServer } from './server';
 import type { ServerSocket } from './socket';
 
@@ -110,28 +126,14 @@ const runtime = ManagedRuntime.make(
     })
   )
 );
-let server: ReturnType<typeof Bun.serve>;
-let url = '';
-const scope = Effect.runSync(Scope.make());
-
-beforeAll(async () => {
-  const ogi = await runtime.runPromise(
-    OGIServer.make({
-      token: TOKEN,
-      implementations: [
-        LibraryHandlers,
-        LaunchHandlers,
-        EventsHandlers,
-        PromptsHandlers,
-        DownloadsHandlers,
-        AddonsHandlers,
-      ],
-    }).pipe(Scope.extend(scope))
-  );
+/** Serves `ogi` on a real socket. */
+const listen = (ogi: {
+  readonly serve: (socket: ServerSocket) => void;
+}): ReturnType<typeof Bun.serve> => {
   // Bun's ServerWebSocket pushes messages to the server-level handler, so
   // each connection keeps its own listeners in `data`.
   type Data = { message?: (text: string) => void; close?: () => void };
-  server = Bun.serve<Data, never>({
+  return Bun.serve<Data, never>({
     port: 0,
     fetch: (req, srv) =>
       srv.upgrade(req, { data: {} })
@@ -151,6 +153,26 @@ beforeAll(async () => {
       close: (ws) => ws.data.close?.(),
     },
   });
+};
+let server: ReturnType<typeof Bun.serve>;
+let url = '';
+const scope = Effect.runSync(Scope.make());
+
+beforeAll(async () => {
+  const ogi = await runtime.runPromise(
+    OGIServer.make({
+      token: TOKEN,
+      implementations: [
+        LibraryHandlers,
+        LaunchHandlers,
+        EventsHandlers,
+        PromptsHandlers,
+        DownloadsHandlers,
+        AddonsHandlers,
+      ],
+    }).pipe(Scope.extend(scope))
+  );
+  server = listen(ogi);
   url = `ws://127.0.0.1:${server.port}/client`;
 });
 
@@ -484,5 +506,185 @@ describe('OGIServer <-> OGIClient', () => {
     const missing = await failure(client.addons.catalog({ addonId: 'nope' }));
     expect(missing.message).toContain('not running');
     await client.close();
+  });
+});
+
+describe('handlers that break', () => {
+  const SECRET = '/home/user/secret';
+  let finalized = Promise.withResolvers<void>();
+
+  /** `library.get` misbehaves by appID; the streams each break differently. */
+  const Broken = [
+    implement<typeof LibraryGroup, never>(LibraryGroup, {
+      get: ({ appID }) => {
+        if (appID === 1) throw new Error(SECRET);
+        if (appID === 2) return Effect.die(new Error(SECRET));
+        if (appID === 3)
+          return Effect.fail({ _tag: 'GameNotFound', message: 'gone' }).pipe(
+            Effect.ensuring(Effect.die(new Error(SECRET)))
+          );
+        if (appID === 4) return Effect.interrupt;
+        // Joining work that something else cancelled.
+        if (appID === 5)
+          return Effect.fork(Effect.never).pipe(
+            Effect.tap(Fiber.interrupt),
+            Effect.flatMap(Fiber.join)
+          );
+        return Effect.succeed(null);
+      },
+      watch: () => {
+        throw new Error(SECRET);
+      },
+      removals: () =>
+        Effect.succeed({
+          snapshot: [],
+          updates: Stream.concat(
+            Stream.make([]),
+            Stream.die(new Error(SECRET))
+          ),
+        }),
+    }),
+    implement<typeof EventsGroup, never>(EventsGroup, {
+      // Never ends by itself, and dies while being interrupted.
+      watch: () =>
+        Effect.succeed({
+          snapshot: [],
+          updates: Stream.never.pipe(
+            Stream.ensuring(
+              Effect.sync(() => {
+                finalized.resolve();
+                throw new Error(SECRET);
+              })
+            )
+          ),
+        }),
+    }),
+    implement<typeof DownloadsGroup, never>(DownloadsGroup, {
+      watch: () =>
+        Effect.succeed({
+          snapshot: [],
+          updates: Stream.fromEffect(Effect.interrupt),
+        }),
+    }),
+    // BigInts pass the `Unknown` schemas but can't be sent as JSON.
+    implement<typeof AddonsGroup, never>(AddonsGroup, {
+      catalog: () => Effect.succeed(1n),
+    }),
+    implement<typeof PromptsGroup, never>(PromptsGroup, {
+      watch: () =>
+        Effect.succeed({
+          snapshot: [
+            {
+              _tag: 'Input' as const,
+              id: '1',
+              title: '',
+              description: '',
+              config: 1n,
+            },
+          ],
+          updates: Stream.never,
+        }),
+    }),
+  ];
+  const makeBroken = () =>
+    Effect.runPromise(
+      OGIServer.make({ token: TOKEN, implementations: Broken }).pipe(
+        Scope.extend(scope)
+      )
+    );
+  const internal = { tag: 'InternalError', message: 'Internal server error' };
+
+  test('calls and subscriptions fail with a safe InternalError', async () => {
+    const broken = listen(await makeBroken());
+    const client = await OGIClient.connect({
+      url: `ws://127.0.0.1:${broken.port}/client`,
+      token: TOKEN,
+    });
+
+    for (const appID of [1, 2, 4, 5])
+      expect(await failure(client.library.get({ appID }))).toMatchObject(
+        internal
+      );
+    expect(
+      await failure(client.addons.catalog({ addonId: 'x' }))
+    ).toMatchObject(internal);
+    // A typed error wins over a defect in the handler's own cleanup.
+    expect(await failure(client.library.get({ appID: 3 }))).toMatchObject({
+      tag: 'GameNotFound',
+      message: 'gone',
+    });
+
+    const drain = (
+      stream: Stream.Stream<{ readonly _tag: string }, ProtocolError>
+    ) => {
+      const seen: string[] = [];
+      return Effect.runPromise(
+        stream.pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => seen.push(event._tag))
+          ),
+          Effect.flip,
+          Effect.map((error) => ({ seen, error }))
+        )
+      );
+    };
+    const early = await drain(client.effect.library.watch());
+    expect(early.seen).toEqual([]);
+    expect(early.error).toMatchObject(internal);
+    const late = await drain(client.effect.library.removals());
+    expect(late.seen).toEqual(['Snapshot', 'Update']);
+    expect(late.error).toMatchObject(internal);
+    const interrupted = await drain(client.effect.downloads.watch());
+    expect(interrupted.seen).toEqual(['Snapshot']);
+    expect(interrupted.error).toMatchObject(internal);
+    const unsendable = await drain(client.effect.prompts.watch());
+    expect(unsendable.seen).toEqual([]);
+    expect(unsendable.error).toMatchObject(internal);
+
+    // The connection outlives all of it.
+    expect(await client.library.get({ appID: 9 })).toBeNull();
+    await client.close();
+    broken.stop(true);
+  });
+
+  test('unsubscribing and hanging up stay silent even if cleanup dies', async () => {
+    // Raw frames: the client would hide a stray `end` for an id it dropped.
+    const frames: string[] = [];
+    let receive!: (text: string) => void;
+    let hangUp!: () => void;
+    let arrived = Promise.withResolvers<void>();
+    (await makeBroken()).serve({
+      send: (text) => {
+        frames.push(JSON.parse(text)._tag);
+        arrived.resolve();
+      },
+      close: () => {},
+      onMessage: (listener) => (receive = listener),
+      onClose: (listener) => (hangUp = listener),
+    });
+    const ask = (message: Record<string, unknown>): Promise<void> => {
+      arrived = Promise.withResolvers<void>();
+      receive(JSON.stringify(message));
+      return arrived.promise;
+    };
+    await ask({ _tag: 'hello', token: TOKEN, protocol: 1 });
+    await ask({ _tag: 'subscribe', id: 1, method: 'events.watch' });
+    receive(JSON.stringify({ _tag: 'unsubscribe', id: 1 }));
+    await finalized.promise;
+    await Bun.sleep(20);
+    await ask({
+      _tag: 'call',
+      id: 2,
+      method: 'library.get',
+      params: { appID: 9 },
+    });
+    expect(frames).toEqual(['welcome', 'snapshot', 'result']);
+
+    await ask({ _tag: 'subscribe', id: 3, method: 'events.watch' });
+    finalized = Promise.withResolvers<void>();
+    hangUp();
+    await finalized.promise;
+    await Bun.sleep(20);
+    expect(frames).toEqual(['welcome', 'snapshot', 'result', 'snapshot']);
   });
 });

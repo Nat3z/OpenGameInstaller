@@ -31,13 +31,17 @@ export type DownloadRequest = SearchResult & {
 /**
  * A file an engine should write. `headers` go on the HTTP request. A
  * `trusted` path (an addon's own raw download) may sit anywhere; every other
- * path must stay under a download root.
+ * path must stay under a download root. An update's job names where the
+ * installed game's file at `path` goes (`original`, unique to its record)
+ * instead of being deleted: `Engines.discard` puts it back, and the pipeline
+ * removes it once the update is applied.
  */
 export type FileJob = {
   readonly link: string;
   readonly path: string;
   readonly headers?: Record<string, string>;
   readonly trusted?: boolean;
+  readonly original?: string;
 };
 
 /**
@@ -80,9 +84,9 @@ export type EnginesShape = {
    */
   readonly cancel: (engineId: string) => Effect.Effect<void>;
   /**
-   * Deletes what a direct transfer of `files` left to resume from (its part
-   * files), never the targets: a failed or restarted one is no longer
-   * running for `cancel` to clean up.
+   * Undoes a direct transfer of `files` that is no longer running: deletes
+   * its part files and moves each `original` back over its target. A target
+   * with no `original` stays. One that won't move is left where it is.
    */
   readonly discard: (files: readonly FileJob[]) => Effect.Effect<void>;
   /**
@@ -164,8 +168,14 @@ export type SetupFilesShape = {
     directory: string,
     keep: readonly string[]
   ) => Effect.Effect<{ staged: boolean; failed: number }, FileSystemError>;
+  /**
+   * Moves `old_files` back; false when some would not move. `replace` merges
+   * them over what an unfinished update wrote, keeping files only it has;
+   * without it anything in the way stays and counts as not moved.
+   */
   readonly revertOldFiles: (
-    directory: string
+    directory: string,
+    replace: boolean
   ) => Effect.Effect<boolean, FileSystemError>;
   readonly discardOldFiles: (
     directory: string
@@ -285,6 +295,8 @@ export type DownloadRecord = {
    * the update fully succeeds, restored on any failure or cancel.
    */
   readonly staged?: string;
+  /** What the addon's setup returned, for the `apply` step. */
+  readonly applying?: SetupEventResponse;
   /** The folder a non-RAR archive was extracted into; removed on cancel. */
   readonly extracted?: string;
   /**
@@ -293,9 +305,9 @@ export type DownloadRecord = {
    */
   readonly contents?: readonly string[];
   /**
-   * Set once its `staged` backup would not move back: the record is only
-   * kept to restore it, so it can be dismissed (which tries again), never
-   * retried (a finished setup would discard the backup).
+   * Set while its old files are being put back, and kept if some would not
+   * move: the record then only exists to restore them, so it can be dismissed
+   * (which tries again), never retried (a finished setup would discard them).
    */
   readonly unrestored?: true;
   readonly error?: string;
@@ -305,12 +317,17 @@ export type DownloadRecord = {
 
 /**
  * Where a download is in the pipeline. `download` resumes the engine;
- * `extract` and `setup` resume from what is already on disk.
+ * `extract` and `setup` resume from what is already on disk. An update then
+ * goes through `apply` (saving `applying` to the library, safe to repeat) and
+ * `dispose` (the library has the new version: its backup only gets deleted,
+ * never restored).
  */
 export type PipelineStep =
   | 'download'
   | `extract-${ArchiveKind}`
   | 'setup'
+  | 'apply'
+  | 'dispose'
   | 'redistributables';
 
 /**

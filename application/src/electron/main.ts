@@ -14,6 +14,8 @@ import { closeDatabase, getOpenDatabase } from '@/electron/database/index.js';
 import {
   type HostFatal,
   hostClient,
+  PROFILE_WAIT_MS,
+  STARTUP_TIMEOUT_MS,
   startHost,
   stopHost,
   waitForHost,
@@ -396,7 +398,7 @@ async function startHeadless(): Promise<void> {
   }
   // The Bun host serves the protocol; headless only keeps it running.
   startHost(hostFailed);
-  if (!(await waitForHost())) {
+  if (!(await waitForHost(STARTUP_TIMEOUT_MS + PROFILE_WAIT_MS))) {
     process.exitCode ??= 1;
     app.quit();
     return;
@@ -533,6 +535,13 @@ if (!gotTheLock) {
         commandLine
       );
 
+      // Too late for this instance, which may be windowless while the host
+      // finishes post hooks: the request gets a new one once it has quit.
+      if (shutdownState !== 'idle') {
+        reopenArgs = commandLine.slice(1);
+        return;
+      }
+
       const launchPayload = parseLaunchRequestFromArgv(
         commandLine,
         additionalData
@@ -644,14 +653,17 @@ app.on('window-all-closed', () => {
 // session eventually anyway.
 const QUIT_HOLD_TIMEOUT_MS = 30_000;
 let shutdownState: 'idle' | 'running' | 'done' = 'idle';
+/** Arguments of the last instance opened while this one was quitting. */
+let reopenArgs: string[] | undefined;
 
 async function shutdown(): Promise<void> {
   if (isQuitHeld()) {
     logger.sync.info('[quit] Waiting for the launch flow to finish');
     await waitForQuitRelease(QUIT_HOLD_TIMEOUT_MS);
   }
-  // The host waits for running games, their post-launch hooks and file
-  // deletions before it exits.
+  // The host finishes post-launch hooks and file deletions before it exits;
+  // running games play on, unless a signal is ending them too (or on Windows,
+  // where they would die with the host, so it waits for them).
   await stopHost().catch((error) =>
     logger.sync.error('Error stopping the host:', error)
   );
@@ -677,6 +689,12 @@ app.on('before-quit', (event) => {
 // `app.quit()` exits 0 whatever `process.exitCode` says. Once cleanup is done
 // (this fires last), carry a recorded failure (headless startup) to the OS.
 app.on('quit', () => {
+  // The AppImage itself: its mounted executable is gone once this exits.
+  if (reopenArgs)
+    app.relaunch({
+      args: reopenArgs,
+      execPath: process.env.APPIMAGE ?? process.execPath,
+    });
   const code = Number(process.exitCode ?? 0);
   if (code !== 0) app.exit(code);
 });

@@ -10,25 +10,10 @@ import type { ReleaseChannel } from '@ogi/update-channel';
 import { Addon, type AddonFileConfiguration } from '@ogi-sdk/executor';
 import { Console, Duration, Effect, Fiber, Schedule } from 'effect';
 import { Scope } from 'effect/Scope';
-import semver from 'semver';
 import { CompileAddonJSON } from 'src/config/compile';
 import { loadConfigurator } from '../config/configure';
 import { LaunchTool } from './launch';
 import { LogViews } from './log-views';
-
-/**
- * Releases before 5.0 have no Bun host, so they ignore OGI_ADDON_SERVER_*
- * and `ogi dev` can't run on them. The installed build says which it is; this
- * guesses from the tag when it can't (an AppImage), counting 5.0 prereleases
- * as hosts.
- */
-export const hostsOwnAddonServer = (tag: string): boolean => {
-  const version: string | null = semver.valid(semver.clean(tag));
-  return (
-    version === null ||
-    semver.satisfies(version, '>=5.0.0-0', { includePrerelease: true })
-  );
-};
 
 export default function DevCommand({
   securityKey,
@@ -302,24 +287,15 @@ export default function DevCommand({
       });
     }
 
-    // launch ogi gui for development, installing or updating the release if needed
-    const launch = new LaunchTool();
+    // launch ogi gui for development, installing or updating the release if
+    // needed; the app's Bun host is what serves the addons
+    const launch = new LaunchTool({ needsHost: true });
     const tag = yield* launch.resolve({
       from,
       version,
       channel,
       offline: false,
     });
-
-    // the app hosts the addon server, which releases before 5.0 can't do
-    // without ogi. An AppImage can't be inspected, so its tag decides.
-    const hasHost = yield* launch.hasHost(tag);
-    if (!(hasHost ?? hostsOwnAddonServer(tag)))
-      return yield* Effect.fail(
-        new Error(
-          `ogi dev needs OpenGameInstaller 5.0 or newer, but got ${tag}. Pass a newer build with --release <tag> or --from <file>.`
-        )
-      );
     const portFree: Effect.Effect<void, Error> = Effect.async<void, Error>(
       (resume) => {
         const probe = createServer()
@@ -371,12 +347,9 @@ export default function DevCommand({
     ).pipe(
       Effect.retry(Schedule.spaced(Duration.millis(250))),
       Effect.timeoutFail({
-        duration:
-          hasHost === undefined ? Duration.seconds(30) : Duration.minutes(2),
+        duration: Duration.minutes(2),
         onTimeout: () =>
-          new Error(
-            `${tag} never opened its addon server on port ${port}. ogi dev needs OpenGameInstaller 5.0 or newer.`
-          ),
+          new Error(`${tag} never opened its addon server on port ${port}.`),
       })
     );
 

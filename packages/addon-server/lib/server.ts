@@ -152,6 +152,10 @@ export class AddonServer {
   public rememberConfig(id: string, config: ConfigurationFile): void {
     this.lastConfigs.set(id, config);
   }
+  /** Drops a removed addon's config, so a reinstall starts from its defaults. */
+  public forgetConfig(id: string): void {
+    this.lastConfigs.delete(id);
+  }
   public getDeferredTasksManager(): DeferredTasksManager {
     return this.deferredTasksManager;
   }
@@ -268,6 +272,7 @@ export class AddonServer {
       ws.on('close', () => {
         const addonID = connection.addonInfo?.id;
         this.removeConnection(connection);
+        if (addonID) this.deferredTasksManager.failOwned(addonID);
         this.eventEmitter.emit(
           'disconnect',
           `${connection.addonInfo?.name ?? 'Addon'} websocket closed`

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -11,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
 import {
   DownloadsLive,
@@ -153,15 +154,35 @@ describe('staging', () => {
     expect(readdirSync(folder).sort()).toEqual(['new.zip', 'old_files']);
 
     expect(
-      await run(Effect.flatMap(files, (f) => f.revertOldFiles(folder)))
+      await run(Effect.flatMap(files, (f) => f.revertOldFiles(folder, false)))
     ).toBe(true);
     expect(readdirSync(folder).sort()).toEqual(['new.zip', 'old.bin']);
 
     await run(
       Effect.flatMap(files, (f) => f.stageOldFiles(folder, ['new.zip']))
     );
+    // Only the backup goes, not a folder that merely looks like ours.
+    mkdirSync(join(folder, '.ogi-discarded'));
     await run(Effect.flatMap(files, (f) => f.discardOldFiles(folder)));
-    expect(readdirSync(folder)).toEqual(['new.zip']);
+    expect(readdirSync(folder).sort()).toEqual(['.ogi-discarded', 'new.zip']);
+  });
+
+  test('a revert merges over what an update wrote, keeping moved saves', async () => {
+    const folder = join(root, 'Game');
+    mkdirSync(join(folder, 'old_files', 'data'), { recursive: true });
+    writeFileSync(join(folder, 'old_files', 'data', 'a.pak'), 'old');
+    mkdirSync(join(folder, 'data'));
+    writeFileSync(join(folder, 'data', 'a.pak'), 'new');
+    writeFileSync(join(folder, 'data', 'slot1.sav'), 'progress');
+    const pak = () => Bun.file(join(folder, 'data', 'a.pak')).text();
+    const revert = (replace: boolean) =>
+      run(Effect.flatMap(files, (f) => f.revertOldFiles(folder, replace)));
+    expect(await revert(false)).toBe(false);
+    expect(await pak()).toBe('new');
+    expect(await revert(true)).toBe(true);
+    expect(readdirSync(folder)).toEqual(['data']);
+    expect(await pak()).toBe('old');
+    expect(existsSync(join(folder, 'data', 'slot1.sav'))).toBe(true);
   });
 
   test('a linked old_files never moves the game out of the root', async () => {
@@ -171,7 +192,7 @@ describe('staging', () => {
     symlinkSync(outside, join(folder, 'old_files'));
     for (const step of [
       (f: SetupFiles['Type']) => f.stageOldFiles(folder, []),
-      (f: SetupFiles['Type']) => f.revertOldFiles(folder),
+      (f: SetupFiles['Type']) => f.revertOldFiles(folder, true),
       (f: SetupFiles['Type']) => f.discardOldFiles(folder),
     ])
       await expect(run(Effect.flatMap(files, step))).rejects.toThrow();
@@ -236,6 +257,86 @@ const extractWith = async (kind: '7z' | 'tar', name: string) => {
 };
 
 describe('cancelled extraction', () => {
+  test('a damaged journal cannot discard an unrelated folder', async () => {
+    const folder = join(root, 'Game');
+    const key = createHash('sha256').update(folder).digest('hex');
+    mkdirSync(folder);
+    mkdirSync(join(root, 'setup-journal'));
+    writeFileSync(
+      join(root, 'setup-journal', `${key}.json`),
+      JSON.stringify({ work: outside })
+    );
+    await expect(
+      run(Effect.flatMap(files, (f) => f.discardOldFiles(folder)))
+    ).rejects.toThrow('Invalid recovery paths');
+    expect(existsSync(outside)).toBe(true);
+  });
+
+  test('undoes a crashed merge, touching only its own files', async () => {
+    const folder = join(root, 'Game');
+    const work = join(folder, '.ogi-extract-1');
+    const write = (path: string, text: string) => {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, text);
+    };
+    // `added` and `data/a.pak` were moved in, `data/b.pak` only parked and
+    // `data/c.pak` not reached yet.
+    write(join(folder, 'added', 'x'), 'new');
+    write(join(folder, 'data', 'a.pak'), 'new');
+    write(join(folder, 'data', 'c.pak'), 'old');
+    write(join(folder, 'data', 'slot1.sav'), 'progress');
+    write(join(folder, '.ogi-extract', 'old', 'data', 'a.pak'), 'kept');
+    write(join(work, 'new', 'data', 'b.pak'), 'new');
+    write(join(work, 'new', 'data', 'c.pak'), 'new');
+    write(join(work, 'old', 'data', 'a.pak'), 'old');
+    write(join(work, 'old', 'data', 'b.pak'), 'old');
+    const key = createHash('sha256').update(folder).digest('hex');
+    write(
+      join(root, 'setup-journal', `${key}.json`),
+      JSON.stringify({
+        work,
+        moves: ['added', 'data/a.pak', 'data/b.pak', 'data/c.pak'],
+      })
+    );
+    write(join(folder, 'bad.tar'), 'not a tar');
+    await expect(
+      run(
+        Effect.flatMap(files, (f) =>
+          f.extract('dl', join(folder, 'bad.tar'), folder)
+        )
+      )
+    ).rejects.toThrow();
+    expect(readdirSync(folder).sort()).toEqual([
+      '.ogi-extract',
+      'bad.tar',
+      'data',
+    ]);
+    for (const name of ['a.pak', 'b.pak', 'c.pak'])
+      expect(await Bun.file(join(folder, 'data', name)).text()).toBe('old');
+    expect(existsSync(join(folder, 'data', 'slot1.sav'))).toBe(true);
+    expect(existsSync(join(folder, '.ogi-extract', 'old', 'data'))).toBe(true);
+    expect(readdirSync(join(root, 'setup-journal'))).toEqual([]);
+  });
+
+  test("an archive's own old_files never reaches the backup", async () => {
+    const folder = join(root, 'Game');
+    mkdirSync(join(folder, 'old_files'), { recursive: true });
+    writeFileSync(join(folder, 'old_files', 'a.pak'), 'new');
+    Bun.spawnSync(['tar', '-cf', 'game.tar', 'old_files'], { cwd: folder });
+    writeFileSync(join(folder, 'old_files', 'a.pak'), 'old');
+    await expect(
+      run(
+        Effect.flatMap(files, (f) =>
+          f.extract('dl', join(folder, 'game.tar'), folder)
+        )
+      )
+    ).rejects.toThrow('old_files');
+    expect(readdirSync(folder).sort()).toEqual(['game.tar', 'old_files']);
+    expect(await Bun.file(join(folder, 'old_files', 'a.pak')).text()).toBe(
+      'old'
+    );
+  });
+
   test('kills the extractor before the folder can be removed', async () => {
     // A fake 7z that would keep writing: only a kill stops it.
     const bin = join(outside, 'bin');

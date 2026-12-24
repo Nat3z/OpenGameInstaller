@@ -99,6 +99,30 @@ const removeParts = async (
   }
 };
 
+/**
+ * Moves the originals an update's `files` replaced back over their targets,
+ * which are the update's own wherever an original was set aside.
+ */
+const restoreOriginals = async (
+  roots: readonly string[],
+  files: Iterable<FileJob>
+): Promise<void> => {
+  for (const file of files) {
+    if (!file.original) continue;
+    const guard = guardOf(roots, file);
+    // One that won't move stays put; the pipeline checks for it.
+    await Promise.all([guard(file.original), guard(file.path)])
+      .then(async ([original, target]) => {
+        await lstat(original);
+        // A folder (the addon's) would block the rename; a file is replaced.
+        if ((await lstat(target).catch(() => null))?.isDirectory())
+          await rm(target, { recursive: true });
+        await rename(original, target);
+      })
+      .catch(() => {});
+  }
+};
+
 /** Opens `path` for writing without following a link planted in its place. */
 const openNoFollow = (path: string, flags: number) =>
   open(
@@ -144,7 +168,13 @@ class Transfer {
     /** target → its part and the file it came from. */
     const staged = new Map<string, { part: string; file: FileJob }>();
     /** Targets already swapped in, with where the original (if any) went. */
-    const swapped: { target: string; part: string; backup?: string }[] = [];
+    const swapped: {
+      target: string;
+      part: string;
+      backup?: string;
+      /** The backup outlives the transfer: it is the file's `original`. */
+      keep: boolean;
+    }[] = [];
     let roots: readonly string[] = [];
     try {
       if (!files.length) throw new Error('No files to download');
@@ -189,15 +219,28 @@ class Transfer {
         const current = await lstat(target).catch(() => null);
         if (current && !current.isFile())
           throw new Error(`Not a file: ${target}`);
-        const backup = current
-          ? join(dirname(target), `.ogi-${randomUUID()}.bak`)
-          : undefined;
+        // With an `original` already set aside (a crash mid-swap), what is
+        // at the target is this download's own and must not replace it.
+        const original = file.original && (await guard(file.original));
+        const keep =
+          !!original &&
+          (await lstat(original).then(
+            () => false,
+            (error: NodeJS.ErrnoException) => {
+              if (error.code !== 'ENOENT') throw error;
+              return true;
+            }
+          ));
+        const spare = keep
+          ? original
+          : join(dirname(target), `.ogi-${randomUUID()}.bak`);
+        const backup = current ? spare : undefined;
         if (backup) await rename(target, backup);
-        swapped.push({ target, part, backup });
+        swapped.push({ target, part, backup, keep });
         await rename(part, target);
       }
-      for (const { target, backup } of swapped.splice(0)) {
-        if (backup) await rm(backup, { force: true });
+      for (const { target, backup, keep } of swapped.splice(0)) {
+        if (backup && !keep) await rm(backup, { force: true });
         await rm(identityOf(target), { force: true });
       }
       staged.clear();
@@ -579,9 +622,11 @@ export const directEngines = (
           ),
         cancel,
         discard: (files) =>
-          Effect.tryPromise(async () => removeParts(await roots(), files)).pipe(
-            Effect.ignore
-          ),
+          Effect.tryPromise(async () => {
+            const allowed = await roots();
+            await removeParts(allowed, files);
+            await restoreOriginals(allowed, files);
+          }).pipe(Effect.ignore),
         release: () => Effect.void,
       }).pipe(
         Context.add(DownloadControl, {

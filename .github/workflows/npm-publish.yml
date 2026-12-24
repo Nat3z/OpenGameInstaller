@@ -392,11 +392,13 @@ jobs:
         # bun pm pack resolves workspace: ranges, which npm pack would leave in place.
         run: |
           PACKAGE_TARBALL=$(bun pm pack --quiet)
+          # npm can ignore publishConfig.tag when publishing a tarball.
+          DIST_TAG=$(node -p "require('./package.json').publishConfig?.tag ?? 'latest'")
           if [[ "${{ steps.version-check.outputs.name }}" == @* ]]; then
             echo "Publishing scoped package"
-            npm publish "$PACKAGE_TARBALL" --access public
+            npm publish "$PACKAGE_TARBALL" --tag "$DIST_TAG" --access public
           else
-            npm publish "$PACKAGE_TARBALL"
+            npm publish "$PACKAGE_TARBALL" --tag "$DIST_TAG"
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

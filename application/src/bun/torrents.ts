@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { QBittorrent, TorrentState } from '@ctrl/qbittorrent';
+import { QBittorrent, type Torrent, TorrentState } from '@ctrl/qbittorrent';
 import {
   DownloadControl,
   type DownloadPatch,
@@ -31,6 +31,18 @@ const POLL_MS = 500;
 const SEED_POLL_MS = 15_000;
 /** Polls to wait for qBittorrent to list a torrent it accepted. */
 const LOOKUP_POLLS = 60;
+/** The same for a control sent before then, `LISTING_MS` apart. */
+const LISTING_POLLS = 50;
+const LISTING_MS = 100;
+/** States whose `progress` says nothing yet about finished files. */
+const UNSETTLED: ReadonlySet<TorrentState> = new Set([
+  TorrentState.Allocating,
+  TorrentState.CheckingDL,
+  TorrentState.CheckingUP,
+  TorrentState.CheckingResumeData,
+  TorrentState.QueuedForChecking,
+  TorrentState.Moving,
+]);
 
 type Snapshot = {
   readonly done: boolean;
@@ -145,7 +157,34 @@ async function qbittorrent(
   folder: string
 ): Promise<Client> {
   const client = qbitClient(settings);
-  const find = async () => (await client.listTorrents({ hashes: hash }))[0];
+  // qBittorrent ids a hybrid (v1+v2) torrent by its v2 hash; a magnet's id
+  // even changes to it once the metadata arrives.
+  let id = hash;
+  let listed = false;
+  const find = async () => {
+    const torrent =
+      (await client.listTorrents({ hashes: id }))[0] ??
+      (await client.listTorrents()).find(
+        // Missing from the typings.
+        (each: Torrent & { infohash_v1?: string }) => each.infohash_v1 === hash
+      );
+    if (torrent) {
+      id = torrent.hash;
+      listed = true;
+    }
+    return torrent;
+  };
+  /**
+   * The id to control it by. An added torrent is listed a moment later, and
+   * qBittorrent silently ignores a control for one it doesn't list yet.
+   */
+  const current = async (): Promise<string> => {
+    for (let polls = 0; polls < LISTING_POLLS; polls++) {
+      if ((await find()) || listed) break;
+      await Bun.sleep(LISTING_MS);
+    }
+    return id;
+  };
 
   const existing = await find().catch((cause: unknown) => {
     throw new Transient(`qBittorrent is unreachable: ${formatError(cause)}`);
@@ -154,7 +193,7 @@ async function qbittorrent(
   if (claim === 'foreign')
     throw new Error('This torrent is already in qBittorrent');
   // Ours or adopted: a shutdown (`halt`) may have left it stopped.
-  if (existing) await client.startTorrent(hash);
+  if (existing) await client.startTorrent(id);
   else {
     const options = { savepath: folder, tags: TAG };
     await (typeof source === 'string'
@@ -167,7 +206,7 @@ async function qbittorrent(
       const torrent = await find();
       if (!torrent) return undefined;
       return {
-        done: torrent.progress >= 1,
+        done: torrent.progress >= 1 && !UNSETTLED.has(torrent.state),
         paused:
           torrent.state === TorrentState.StoppedDL ||
           torrent.state === TorrentState.PausedDL,
@@ -185,19 +224,19 @@ async function qbittorrent(
       };
     },
     files: async () =>
-      (await client.torrentFiles(hash)).map((file) => file.name),
+      (await client.torrentFiles(await current())).map((file) => file.name),
     pause: async () => {
-      await client.stopTorrent(hash);
+      await client.stopTorrent(await current());
     },
     resume: async () => {
-      await client.startTorrent(hash);
+      await client.startTorrent(await current());
     },
     // Files always stay; the pipeline decides what it owns.
     remove: async () => {
-      await client.removeTorrent(hash, false);
+      await client.removeTorrent(await current(), false);
     },
     halt: async () => {
-      await client.stopTorrent(hash);
+      await client.stopTorrent(await current());
     },
   };
 }
@@ -229,18 +268,29 @@ async function webtorrent(
   );
   let error: Error | undefined;
   let paused = false;
+  // Kept here: a torrent that fails forgets its files, but not on disk.
+  let files: readonly string[] = [];
+  const deselect = () => {
+    for (const file of torrent.files) file.deselect();
+  };
+  // Until it is ready WebTorrent selects every piece itself.
+  torrent.on('ready', () => {
+    if (paused) deselect();
+  });
   torrent.on('error', (cause) => {
     error = cause instanceof Error ? cause : new Error(cause);
   });
   // Every file has to land under the download root; one that doesn't stops
   // the torrent before it writes anything.
   torrent.on('metadata', () => {
-    Promise.all(
-      torrent.files.map((file) => safePath(roots, join(folder, file.path)))
-    ).catch((cause: Error) => {
-      error = cause;
-      destroy(torrent).catch(() => {});
-    });
+    files = torrent.files.map((file) => file.path);
+    Promise.all(files.map((file) => safePath(roots, join(folder, file)))).catch(
+      (cause: Error) => {
+        files = [];
+        error = cause;
+        destroy(torrent).catch(() => {});
+      }
+    );
   });
 
   return {
@@ -254,15 +304,17 @@ async function webtorrent(
       ratio: finite(torrent.ratio),
       error,
     }),
-    files: async () => torrent.files.map((file) => file.path),
+    files: async () => files,
     pause: async () => {
       paused = true;
-      for (const file of torrent.files) file.deselect();
-      torrent.pause();
+      if (torrent.ready) deselect();
+      // A paused WebTorrent drops every peer it would redial or discover, so
+      // an unfinished download only stops asking for pieces.
+      if (torrent.done) torrent.pause();
     },
     resume: async () => {
       paused = false;
-      for (const file of torrent.files) file.select();
+      if (torrent.ready) for (const file of torrent.files) file.select();
       torrent.resume();
     },
     remove: () => destroy(torrent),
@@ -331,7 +383,8 @@ class TorrentJob {
           if (this.seeding) break;
           if (++missing >= LOOKUP_POLLS)
             throw new Transient('The torrent client never listed the torrent');
-        } else if (snapshot.done) {
+        } else if (snapshot.done || this.seeding) {
+          // Once finished it stays so, even if the user rechecks or moves it.
           // The client keeps seeding; the card reports it until setup runs.
           await this.report({
             status: 'seeding',

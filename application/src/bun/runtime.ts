@@ -11,6 +11,7 @@ import { Effect, Layer } from 'effect';
 import { debridFromSettings, torrentMode } from '../lib/debrid';
 import { addonDownloads, addonRuntime } from './addons';
 import { directEngines } from './engines';
+import { durableHooks, recoverPostHooks } from './games-recovery';
 import { nativeLaunch } from './library';
 import { protocolServices } from './services';
 import { nativeSetup } from './setup';
@@ -95,7 +96,9 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
           )
         );
       return Layer.mergeAll(
-        addonRuntime(directory),
+        durableHooks(directory).pipe(
+          Layer.provideMerge(addonRuntime(directory))
+        ),
         withTorrents(
           writable,
           directEngines(writable, () =>
@@ -127,7 +130,9 @@ export const hostServices = (directory: string, roots: readonly string[]) => {
   ).pipe(Layer.provideMerge(LibraryLive.pipe(Layer.provideMerge(base))));
   // One launcher, shared (layers memoize by reference): the addon host
   // waits on it before updating addons.
-  const launch = nativeLaunch(directory);
+  const launch = recoverPostHooks(directory).pipe(
+    Layer.provideMerge(nativeLaunch(directory))
+  );
   // Addon downloads need the pipeline, which needs the addons: wired after.
   return addonDownloads.pipe(
     Layer.provideMerge(

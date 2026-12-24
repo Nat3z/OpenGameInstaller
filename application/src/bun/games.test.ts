@@ -83,4 +83,5 @@ test('a game a crashed host left running is restored and never deleted under', a
     }).pipe(Effect.provide(base), Effect.scoped)
   );
   expect(existsSync(record)).toBe(false);
+  expect(existsSync(join(dataDir, 'logs', 'games', '7.hooks'))).toBe(true);
 }, 15_000);

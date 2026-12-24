@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect, Exit } from 'effect';
@@ -34,4 +34,13 @@ test('a second host is refused until the first dies, even by SIGKILL', async () 
   holder.kill('SIGKILL');
   await holder.exited;
   expect(Exit.isSuccess(await tryLock())).toBe(true);
+});
+
+test('a profile that cannot be locked is not reported as held', async () => {
+  directory = mkdtempSync(join(tmpdir(), 'ogi-lock-'));
+  mkdirSync(join(directory, 'host.lock'));
+  const error = await Effect.runPromise(
+    Effect.flip(Effect.scoped(lockProfile(directory)))
+  );
+  expect(error.held).toBe(false);
 });

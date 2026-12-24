@@ -82,7 +82,49 @@ const removeOwnedFile = (path: string, contents: string) =>
     }).pipe(Effect.ignore)
   );
 
+/**
+ * Settles once the host is asked to stop, which also starts the stop budget.
+ * Listens from the call on, so a stop during startup counts from the request.
+ * `signalled` tells a signal (Steam's Stop, which ends the games too) from
+ * the shell just closing.
+ */
+const listenForStop = (): {
+  asked: Promise<void>;
+  stop: () => void;
+  signalled: () => boolean;
+} => {
+  const { promise: asked, resolve } = Promise.withResolvers<void>();
+  const stop = () => {
+    Effect.runSync(beginShutdown);
+    resolve();
+  };
+  let signalled = false;
+  // Launched by the desktop shell: its stdin pipe closes when the shell
+  // asks for a stop or dies, so an orphan never keeps the profile locked.
+  // (Signals can't do this on Windows, where SIGTERM is TerminateProcess.)
+  // Signals are the shell's to handle: Steam stopping a game signals the
+  // whole tree (a closed terminal, its whole session), and the shell holds
+  // its quit for the game's hooks first.
+  if (process.env.OGI_SHELL_PIPE === '1') {
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
+      process.on(signal, () => {
+        signalled = true;
+      });
+    process.stdin.once('end', stop);
+    process.stdin.once('close', stop);
+    process.stdin.resume();
+  } else {
+    for (const signal of ['SIGINT', 'SIGTERM'] as const)
+      process.once(signal, () => {
+        signalled = true;
+        stop();
+      });
+  }
+  return { asked, stop, signalled: () => signalled };
+};
+
 const run = Effect.gen(function* () {
+  const { asked, stop, signalled } = listenForStop();
   const directory = dataDirectory();
   // Private: the profile holds credentials (see storage.ts).
   yield* Effect.try({
@@ -101,10 +143,15 @@ const run = Effect.gen(function* () {
   // the endpoint once startup and recovery work is scheduled; addons start
   // (and restored ones set up) in the background.
   yield* lockProfile(directory).pipe(
-    Effect.mapError(fatal(HOST_EXIT.profileLocked))
+    Effect.mapError((error) =>
+      fatal(error.held ? HOST_EXIT.profileLocked : HOST_EXIT.unwritable)(error)
+    )
   );
   // Holding the lock means any client.json is a dead host's.
-  rmSync(file, { force: true });
+  yield* Effect.try({
+    try: () => rmSync(file, { force: true }),
+    catch: fatal(HOST_EXIT.unwritable),
+  });
   const services = yield* Layer.build(hostServices(directory, roots)).pipe(
     Effect.catchTag('DatabaseError', (error) =>
       Effect.fail(fatal(HOST_EXIT.database)(error))
@@ -146,37 +193,28 @@ const run = Effect.gen(function* () {
   // A deleted or replaced profile (rm -rf while running) would leave this
   // host writing to unlinked files next to a new host, so it stops instead.
   const replaced = profileReplaced(directory);
-  yield* Effect.async<void>((resume) => {
-    const stop = () => {
-      clearInterval(watch);
-      resume(Effect.void);
-    };
-    const watch = setInterval(() => {
-      if (!replaced()) return;
-      console.error('Profile directory was removed or replaced; stopping.');
-      stop();
-    }, 2000);
-    // Launched by the desktop shell: its stdin pipe closes when the shell
-    // asks for a stop or dies, so an orphan never keeps the profile locked.
-    // (Signals can't do this on Windows, where SIGTERM is TerminateProcess.)
-    // Signals are the shell's to handle: Steam stopping a game signals the
-    // whole tree, and the shell holds its quit for the game's hooks first.
-    if (process.env.OGI_SHELL_PIPE === '1') {
-      process.on('SIGINT', () => {});
-      process.on('SIGTERM', () => {});
-      process.stdin.once('end', stop);
-      process.stdin.once('close', stop);
-      process.stdin.resume();
-    } else {
-      process.once('SIGINT', stop);
-      process.once('SIGTERM', stop);
-    }
-  });
-  // Running games end and their post-launch hooks back up saves before the
-  // addons stop; they get what the shell's kill leaves (game deletions share
-  // it, see `shutdown.ts`).
-  yield* beginShutdown;
-  const idle = yield* withinShutdown(Context.get(services, Launcher).idle);
+  const watch = setInterval(() => {
+    if (!replaced()) return;
+    console.error('Profile directory was removed or replaced; stopping.');
+    stop();
+  }, 2000);
+  yield* Effect.promise(() => asked);
+  clearInterval(watch);
+  // Steam signals the shell and the host one by one, so the shell's close can
+  // arrive first.
+  yield* Effect.sleep('100 millis');
+  // Post-launch hooks back up saves before the addons stop; they get what the
+  // shell's kill leaves (game deletions share it, see `shutdown.ts`). A signal
+  // ends the games too, so their hooks are waited for as well. Otherwise games
+  // play on without a host, and the next one picks them up or runs the hooks
+  // they missed (`restoreRunningGames`, `recoverPostHooks`). Not on Windows,
+  // where a game is not spawned detached and dies with the host.
+  const launcher = Context.get(services, Launcher);
+  const idle = yield* withinShutdown(
+    signalled() || process.platform === 'win32'
+      ? launcher.idle
+      : launcher.hooksIdle
+  );
   if (Option.isNone(idle))
     console.error(
       'A game or its post-launch hooks were still running after 25s; stopping anyway, so a save backup may be incomplete.'

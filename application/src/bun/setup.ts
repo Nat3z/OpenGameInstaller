@@ -1,10 +1,12 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
   chmod,
   lstat,
   mkdir,
-  mkdtemp,
+  open,
   readdir,
+  readFile,
   readlink,
   realpath,
   rename,
@@ -30,7 +32,7 @@ import {
   SetupFiles,
 } from '@ogi-sdk/core';
 import { FileSystemError, formatError, LibraryError } from '@ogi-sdk/errors';
-import { Effect, Layer } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { extraction } from 'ogi-addon';
 import { Settings } from '../lib/settings-service';
 import { addDeckGameToSteam } from '../lib/steam-service';
@@ -41,6 +43,18 @@ import { type DownloadRoots, safePath } from './paths';
 
 /** Where an update parks a game's previous files until it succeeds. */
 const OLD_FILES = 'old_files';
+/**
+ * Unfinished work in a game's folder, kept in the host's data where no archive
+ * can write. `work` is ours to delete, once any `moves` of a merge (from its
+ * `new`, parking what they replace in its `old`) are undone.
+ */
+const Journal = Schema.parseJson(
+  Schema.Struct({
+    work: Schema.String,
+    moves: Schema.optional(Schema.Array(Schema.String)),
+  })
+);
+type Journal = typeof Journal.Type;
 /** Archive suffixes per kind, beyond the ones ogi-addon's helper handles. */
 const SUFFIXES: Record<'rar' | 'zip' | '7z' | 'tar', readonly string[]> = {
   rar: ['.rar'],
@@ -116,29 +130,82 @@ const extractNative = async (
 };
 
 /**
- * Moves `source` into `target` entry by entry, so folders already there (an
- * in-place update's saves, configs and mods) keep what the archive lacks.
- * Whatever is in the way of a folder, a link included, is replaced rather
- * than followed. Stops between entries on abort.
+ * Moves `source` into `target` entry by entry, so folders already there keep
+ * what `source` lacks. Whatever is in the way of a folder, a link included, is
+ * replaced rather than followed.
  */
-const mergeInto = async (
-  source: string,
-  target: string,
-  signal: AbortSignal
-): Promise<void> => {
+const mergeInto = async (source: string, target: string): Promise<void> => {
   const existing = await lstat(target).catch(() => null);
   if (existing && !existing.isDirectory())
     await rm(target, { recursive: true, force: true });
   await mkdir(target, { recursive: true });
   for (const entry of await readdir(source, { withFileTypes: true })) {
-    signal.throwIfAborted();
     const from = join(source, entry.name);
     const to = join(target, entry.name);
-    if (entry.isDirectory()) await mergeInto(from, to, signal);
+    if (entry.isDirectory()) await mergeInto(from, to);
     else {
       await rm(to, { recursive: true, force: true });
       await rename(from, to);
     }
+  }
+};
+
+/**
+ * The renames (as relative paths) that merge `source` into `target`. Only a
+ * folder both have is descended into, so an in-place update's saves, configs
+ * and mods stay; a link in the way is replaced rather than followed.
+ */
+const planMerge = async (source: string, target: string): Promise<string[]> => {
+  const moves: string[] = [];
+  for (const entry of await readdir(source, { withFileTypes: true })) {
+    const from = join(source, entry.name);
+    const to = join(target, entry.name);
+    if (
+      entry.isDirectory() &&
+      (await exists(to)) &&
+      (await lstat(to)).isDirectory()
+    )
+      for (const path of await planMerge(from, to))
+        moves.push(join(entry.name, path));
+    else moves.push(entry.name);
+  }
+  return moves;
+};
+
+/** Runs a planned merge from `work` into `output`, stopping on abort. */
+const merge = async (
+  work: string,
+  output: string,
+  moves: readonly string[],
+  signal: AbortSignal
+): Promise<void> => {
+  for (const path of moves) {
+    signal.throwIfAborted();
+    const to = join(output, path);
+    if (await exists(to)) {
+      const backup = join(work, 'old', path);
+      await mkdir(dirname(backup), { recursive: true });
+      await rename(to, backup);
+    }
+    await rename(join(work, 'new', path), to);
+  }
+};
+
+/**
+ * Undoes `merge` from wherever it stopped. Only renames, each the inverse of
+ * one of its own, so a crash in here can run it again.
+ */
+const undoMerge = async (
+  work: string,
+  output: string,
+  moves: readonly string[]
+): Promise<void> => {
+  for (const path of moves) {
+    const from = join(work, 'new', path);
+    const to = join(output, path);
+    const backup = join(work, 'old', path);
+    if (!(await exists(from)) && (await exists(to))) await rename(to, from);
+    if (await exists(backup)) await rename(backup, to);
   }
 };
 
@@ -296,12 +363,70 @@ export const nativeSetup = (
       guard(join(folder, OLD_FILES))
     );
 
+  /** The journal of the (guarded) `folder`. */
+  const journalOf = (folder: string) =>
+    join(
+      dataDir,
+      'setup-journal',
+      `${createHash('sha256').update(folder).digest('hex')}.json`
+    );
+  /** Replaces a folder's journal, on disk before anything relies on it. */
+  const writeJournal = async (folder: string, journal: Journal) => {
+    const path = journalOf(folder);
+    await mkdir(dirname(path), { recursive: true });
+    const file = await open(`${path}.tmp`, 'w');
+    try {
+      await file.writeFile(JSON.stringify(journal));
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(`${path}.tmp`, path);
+    // Windows can't open a folder to sync it.
+    if (process.platform === 'win32') return;
+    const parent = await open(dirname(path), 'r');
+    await parent.sync().finally(() => parent.close());
+  };
+  /**
+   * Deletes `work`. The journal drops its moves first: a half-deleted `work`
+   * must never be used to undo them.
+   */
+  const finish = async (folder: string, work: string) => {
+    await writeJournal(folder, { work });
+    await rm(work, { recursive: true, force: true });
+    await rm(journalOf(folder), { force: true });
+  };
+  /** Undoes and cleans up what a failure or crash left in `folder`. */
+  const recover = async (folder: string) => {
+    // Kept while the folder is missing: its drive may only be unplugged.
+    if (!(await exists(folder)) || !(await exists(journalOf(folder)))) return;
+    const { work, moves } = await Schema.decodeUnknownPromise(Journal)(
+      await readFile(journalOf(folder), 'utf8')
+    );
+    // Never let a damaged journal redirect cleanup outside this install.
+    if (
+      dirname(work) !== folder ||
+      !/^\.ogi-(extract|discarded)-[a-f0-9-]+$/.test(basename(work)) ||
+      moves?.some(
+        (path) =>
+          !path ||
+          isAbsolute(path) ||
+          path.split(sep).some((part) => part === '..' || part === '.')
+      )
+    )
+      throw new Error(`Invalid recovery paths for ${folder}`);
+    await safePath([folder], work);
+    if (moves && (await exists(work))) await undoMerge(work, folder, moves);
+    await finish(folder, work);
+  };
+
   const files = Layer.effect(
     SetupFiles,
     Effect.map(Downloads, (downloads) => ({
       stageOldFiles: (directory, keep) =>
         Effect.gen(function* () {
           const folder = yield* guard(directory);
+          yield* fsTry(folder, () => recover(folder));
           const kept = new Set([...keep, OLD_FILES]);
           const entries = (yield* fsTry(folder, () => readdir(folder))).filter(
             (entry) => !kept.has(entry)
@@ -318,24 +443,45 @@ export const nativeSetup = (
             ).pipe(Effect.catchAll(() => Effect.sync(() => failed++)));
           return { staged: true, failed };
         }),
-      revertOldFiles: (directory) =>
+      revertOldFiles: (directory, replace) =>
         Effect.gen(function* () {
           const source = yield* oldFiles(directory);
-          if (!(yield* fsTry(source, () => exists(source)))) return true;
           const folder = dirname(source);
+          yield* fsTry(folder, () => recover(folder));
+          if (!(yield* fsTry(source, () => exists(source)))) return true;
           let moved = true;
           for (const entry of yield* fsTry(source, () => readdir(source)))
-            yield* fsTry(entry, () =>
-              rename(join(source, entry), join(folder, entry))
-            ).pipe(Effect.catchAll(() => Effect.sync(() => (moved = false))));
+            yield* fsTry(entry, async () => {
+              const from = join(source, entry);
+              const target = join(folder, entry);
+              if (await exists(target)) {
+                if (!replace) throw new Error(`Already exists: ${target}`);
+                // Merged, not swapped: the addon may have moved saves out of
+                // the backup into the new folder before it failed.
+                if ((await lstat(from)).isDirectory())
+                  return mergeInto(from, target);
+                await rm(target, { recursive: true, force: true });
+              }
+              await rename(from, target);
+            }).pipe(Effect.catchAll(() => Effect.sync(() => (moved = false))));
           if (moved)
             yield* fsTry(source, () => rm(source, { recursive: true }));
           return moved;
         }),
       discardOldFiles: (directory) =>
         oldFiles(directory).pipe(
-          Effect.flatMap((target) =>
-            fsTry(target, () => rm(target, { recursive: true, force: true }))
+          Effect.flatMap((source) =>
+            fsTry(source, async () => {
+              const folder = dirname(source);
+              await recover(folder);
+              if (!(await exists(source))) return;
+              // Renamed first: a crash mid-delete must not leave half a
+              // backup that a later revert would put over the new version.
+              const work = join(folder, `.ogi-discarded-${randomUUID()}`);
+              await writeJournal(folder, { work });
+              await rename(source, work);
+              await finish(folder, work);
+            })
           )
         ),
       exists: (path) =>
@@ -384,6 +530,7 @@ export const nativeSetup = (
         Effect.gen(function* () {
           const source = yield* guard(archive);
           const output = yield* guard(outputDir);
+          yield* abortable(output, () => recover(output));
           const stat = yield* fsTry(source, () => lstat(source));
           if (!stat.isFile())
             return yield* new FileSystemError({
@@ -398,7 +545,7 @@ export const nativeSetup = (
           // Either extracts into a staging folder inside `output`, which is
           // checked for escaping links and then merged in: only what this
           // archive brought is ever dropped, and folders already there keep
-          // what it lacks.
+          // what it lacks. Failing or aborting undoes the merge.
           if (command)
             yield* downloads.report(id, {
               phase: 'Extracting archive',
@@ -426,21 +573,39 @@ export const nativeSetup = (
             );
           };
           const dropped = yield* abortable(output, async (signal) => {
-            await mkdir(output, { recursive: true });
-            const staging = await mkdtemp(join(output, '.ogi-extract-'));
+            const work = join(output, `.ogi-extract-${randomUUID()}`);
+            const staging = join(work, 'new');
+            let dropped: string[] = [];
+            await writeJournal(output, { work });
             try {
+              await mkdir(staging, { recursive: true });
               if (command) await extractNative(command, staging, signal);
               else await extraction(source, staging, onProgress, signal);
-              const dropped = await dropEscapingLinks(staging, output);
+              dropped = await dropEscapingLinks(staging, output);
               // Re-check: the extraction must not have swapped in a link.
               await safePath(await roots(), output);
-              await mergeInto(staging, output, signal);
-              return dropped.map((path) =>
-                join(output, relative(staging, path))
-              );
-            } finally {
-              await rm(staging, { recursive: true, force: true });
+              // A RAR extracts beside an update's backup, which a failed
+              // setup still needs untouched.
+              if (
+                (await exists(join(output, OLD_FILES))) &&
+                (await readdir(staging)).some(
+                  (name) => name.toLowerCase() === OLD_FILES
+                )
+              )
+                throw new Error(
+                  `The archive has its own ${OLD_FILES}, which would overwrite the one in ${output}`
+                );
+              const moves = await planMerge(staging, output);
+              // Not recursive: fails if the archive got something in there.
+              await mkdir(join(work, 'old'));
+              await writeJournal(output, { work, moves });
+              await merge(work, output, moves, signal);
+            } catch (error) {
+              await recover(output);
+              throw error;
             }
+            await finish(output, work);
+            return dropped.map((path) => join(output, relative(staging, path)));
           });
           if (dropped.length)
             yield* downloads.log(id, [

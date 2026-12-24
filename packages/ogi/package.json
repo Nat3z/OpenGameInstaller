@@ -23,6 +23,9 @@
   "files": [
     "build"
   ],
+  "publishConfig": {
+    "tag": "future"
+  },
   "author": {
     "name": "Nat3z",
     "email": "me@nat3z.com",

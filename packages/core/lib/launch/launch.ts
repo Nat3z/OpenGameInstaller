@@ -87,10 +87,12 @@ export type LauncherShape = {
     stage: 'pre' | 'post'
   ) => Effect.Effect<void, LibraryError>;
   /**
-   * Settles once no managed session is running or in its post hooks; a host
-   * awaits it before quitting, so a game stopped with it still backs up.
+   * Waits for managed games and their post hooks when the host and games
+   * are stopping together.
    */
   readonly idle: Effect.Effect<void>;
+  /** Settles once no post hooks are in flight, whatever games still run. */
+  readonly hooksIdle: Effect.Effect<void>;
 };
 
 export class Launcher extends Context.Tag('@ogi-sdk/core/Launcher')<
@@ -118,6 +120,8 @@ export const LaunchLive: Layer.Layer<
     // Managed sessions still running and post hooks in flight; they end with
     // the layer, and `idle` waits on them.
     const ending = yield* FiberSet.make();
+    // The post hooks among them, for `hooksIdle`.
+    const hooking = yield* FiberSet.make();
     const sessions = new Map<number, Deferred.Deferred<void>>();
     const postHooks = (appID: number) =>
       library.get(appID).pipe(
@@ -153,7 +157,10 @@ export const LaunchLive: Layer.Layer<
               sessions.set(change.appID, exited);
               yield* FiberSet.run(ending, Deferred.await(exited));
             } else if (change._tag === 'Exited' && change.managed) {
-              yield* FiberSet.run(ending, postHooks(change.appID));
+              yield* FiberSet.add(
+                hooking,
+                yield* FiberSet.run(ending, postHooks(change.appID))
+              );
               const exited = sessions.get(change.appID);
               sessions.delete(change.appID);
               if (exited) yield* Deferred.succeed(exited, undefined);
@@ -193,6 +200,7 @@ export const LaunchLive: Layer.Layer<
 
     return {
       idle: FiberSet.awaitEmpty(ending),
+      hooksIdle: FiberSet.awaitEmpty(hooking),
       hooks: (appID, stage) =>
         library.require(appID).pipe(
           Effect.mapError(

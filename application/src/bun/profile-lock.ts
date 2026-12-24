@@ -1,12 +1,29 @@
 import { Database as Sqlite } from 'bun:sqlite';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import { Effect } from 'effect';
+import { Data, Effect } from 'effect';
+
+/** `held`: another live host has the profile; otherwise it can't be locked at all. */
+export class ProfileLockError extends Data.TaggedError('ProfileLockError')<{
+  readonly held: boolean;
+  readonly message: string;
+}> {}
+
+const lockError = (cause: unknown): ProfileLockError => {
+  const { code, message } = cause as { code?: string; message?: string };
+  const held = code?.startsWith('SQLITE_BUSY') ?? false;
+  return new ProfileLockError({
+    held,
+    message: held
+      ? 'This profile belongs to another host. Choose a separate OGI_DIRECTORY.'
+      : `Could not lock the profile: ${message ?? String(cause)}`,
+  });
+};
 
 /**
  * Holds the profile for this process. An exclusive SQLite lock on `host.lock`
  * is released by the kernel when the process dies (even on kill -9), so there
- * is no stale-pid check to race. Fails when another live host holds it.
+ * is no stale-pid check to race.
  */
 export const lockProfile = (directory: string) =>
   Effect.acquireRelease(
@@ -23,10 +40,7 @@ export const lockProfile = (directory: string) =>
         }
         return lock;
       },
-      catch: () =>
-        new Error(
-          'This profile belongs to another host. Choose a separate OGI_DIRECTORY.'
-        ),
+      catch: lockError,
     }),
     (lock) => Effect.sync(() => lock.close())
   );

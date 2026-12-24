@@ -44,7 +44,7 @@
   "dependencies": {
     "@ogi-sdk/connect": "^2.0.0",
     "@ogi-sdk/errors": "^1.1.0",
-    "@ogi-sdk/logger": "^1.0.0",
+    "@ogi-sdk/logger": "^1.1.0",
     "@ogi-sdk/protocol": "^0.2.0",
     "effect": "^3.22.0"
   },

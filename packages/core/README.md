@@ -192,7 +192,8 @@ enqueue(result) ─▶ record saved (step: download)
   download     Engines.direct / Engines.torrent; engine id aliased onto ours
   extract      SetupFiles.extract (debrid rar/zip), content root found
   setup        stage old_files (updates) → AddonCalls.setup (prompts → Prompts)
-  install      Installer.install (UMU, Steam) / Installer.update
+  install      Installer.install (UMU, Steam)
+               updates: apply (Installer.update) → dispose (delete the backup)
   redist       Installer.redistributables (Linux prefixes)
   ─▶ record removed, card `completed`
 ```
@@ -203,6 +204,13 @@ enqueue(result) ─▶ record saved (step: download)
 - a failure once files are on disk keeps the record with an `error`: it shows
   on `downloads.failedSetups` and `downloads.retrySetup` picks it up from the
   step it failed on, without downloading again.
+- an update never destroys the installed files before it is applied. A direct
+  one keeps each file it replaces as `.ogi-old-<id>-<n>` beside it; a staged
+  local torrent saves into its own `update-<id>` folder. Giving up puts the
+  old files back until the library has the new version (`dispose`), after
+  which the backup is only ever deleted. An in-place torrent update
+  (`clearOldFilesBeforeUpdate: false`) writes over the installed files as it
+  downloads, so it can't be undone.
 - `Downloads.alias(engineId, id)` makes engine progress land on the pipeline's
   card, so one download is one card while engines come and go underneath.
 - the sleep lock watches `downloads.watch` itself: awake while anything is
@@ -237,10 +245,11 @@ that port answers. The app's host serves `/client` on that profile as usual
 secret, so the dev addon is one of the host's own; its `input-asked` goes to
 core `Prompts`, so any client can answer. `OGI_DEV_ADDONS` lists each dev
 addon's own secret and folder, so the host maps its connection to its
-`addon.json` (the icon). Releases before 5.0 have no Bun host, so `ogi dev`
-refuses them. It looks for `resources/host` in the installed build, falling
-back to the tag (5.0 prereleases count as hosts) where it can't look inside,
-as with an AppImage.
+`addon.json` (the icon). `ogi dev` requires a build with the Bun host.
+It rejects releases before 5.0 and checks the installed host executable.
+On Linux it extracts just the host from the AppImage for this check,
+falling back to the tag if extraction fails. Until stable ships the host,
+use `ogi dev --from <file>` with a compatible local build.
 
 ### Done: Bun host
 

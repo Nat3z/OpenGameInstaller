@@ -10,9 +10,11 @@ import {
   type FailedSetup,
 } from '@ogi-sdk/protocol';
 import {
+  Cause,
   Context,
   Deferred,
   Effect,
+  Either,
   Exit,
   FiberMap,
   Layer,
@@ -179,6 +181,44 @@ const failure = (id: string, message: string): DownloadError =>
 
 const isTorrentType = (type: string): type is 'torrent' | 'magnet' =>
   type === 'torrent' || type === 'magnet';
+
+/** True when bytes come from a local torrent client, not HTTP. */
+const isLocalTorrent = (record: DownloadRecord): boolean =>
+  !record.debrid && isTorrentType(record.request.downloadType);
+
+/** The folder inside the game's that a staged torrent update saves into. */
+const updateFolder = (id: string): string => `update-${id}`;
+
+/**
+ * That folder, when `record` has one. Nothing else writes there, so unlike
+ * the game's folder it is the download's to delete.
+ */
+const ownFolder = (record: DownloadRecord): string | undefined => {
+  const path = record.files[0]?.path ?? '';
+  return isLocalTorrent(record) && nameOf(path) === updateFolder(record.id)
+    ? folderOf(path)
+    : undefined;
+};
+
+/**
+ * Where an update's files keep the installed ones they replace. Unchanged
+ * when it needs none, or (a resumed record) already names them.
+ */
+const withOriginals = (record: DownloadRecord): DownloadRecord =>
+  record.update &&
+  !isLocalTorrent(record) &&
+  record.files.some((file) => !file.original)
+    ? {
+        ...record,
+        files: record.files.map((file, index) => ({
+          ...file,
+          original: `${folderOf(file.path)}/.ogi-old-${record.id}-${index}`,
+        })),
+      }
+    : record;
+
+const originalsOf = (record: DownloadRecord): string[] =>
+  record.files.flatMap((file) => file.original ?? []);
 
 const toFailed = (record: DownloadRecord): FailedSetup => ({
   id: record.id,
@@ -364,7 +404,19 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                 return {
                   ...resolved,
                   path: folder,
-                  files: [{ link: request.downloadURL, path: folder }],
+                  files: [
+                    {
+                      link: request.downloadURL,
+                      // A client writes as it goes, and the torrent may name
+                      // its files like the installed game's. An in-place
+                      // update means to write over them.
+                      path:
+                        record.update &&
+                        resolved.request.clearOldFilesBeforeUpdate !== false
+                          ? `${folder}${updateFolder(record.id)}/`
+                          : folder,
+                    },
+                  ],
                 };
               return yield* debrided(
                 resolved,
@@ -383,10 +435,6 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
         });
 
       // ---- download ----------------------------------------------------------
-
-      /** True when bytes come from a local torrent client, not HTTP. */
-      const isLocalTorrent = (record: DownloadRecord) =>
-        !record.debrid && isTorrentType(record.request.downloadType);
 
       // ---- the transfer lane ---------------------------------------------------
       // One transfer at a time, like the old download queue; the rest wait
@@ -449,7 +497,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             ? engines.torrent(
                 record.request.downloadType as 'torrent' | 'magnet',
                 record.files[0]?.link ?? '',
-                record.path
+                ownFolder(record) ?? record.path
               )
             : engines.direct(record.files, record.part)
         );
@@ -513,7 +561,8 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       /**
        * What a local torrent wrote, like a failed one: only the `contents` it
        * reported, never its folder (another card's may share it), and none
-       * of an update's (they may be the installed game's).
+       * of an update's: an in-place one's may be the installed game's, and
+       * `settle` removes a folder of its own whole.
        */
       const torrentEntries = (record: DownloadRecord): string[] => {
         const folder = folderOf(record.files[0]?.path ?? '');
@@ -529,19 +578,26 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
        */
       const discardWritten = (latest: DownloadRecord) =>
         Effect.gen(function* () {
-          const installed = yield* installedFolder(latest);
+          const installed = yield* installedFolders(latest);
           // While an update is pending its targets may still be the installed
           // files. The engine owns its partials. After setup the game itself
-          // is installed and cancellation only stops redistributables.
+          // is installed and cancellation only stops redistributables. An
+          // earlier restore may have put the installed files back already.
           const preserveFiles =
+            latest.unrestored ||
             latest.step === 'redistributables' ||
+            latest.step === 'dispose' ||
             (latest.update && latest.step === 'download' && !latest.staged);
           const owned = preserveFiles
             ? []
             : [
                 ...(isLocalTorrent(latest)
                   ? torrentEntries(latest)
-                  : latest.files.map((file) => file.path)),
+                  : latest.files
+                      // An older record's update kept no originals: its
+                      // targets may be all that is left of a game file.
+                      .filter((file) => !latest.update || file.original)
+                      .map((file) => file.path)),
                 ...(latest.extracted ? [latest.extracted] : []),
               ].filter((path) => !holdsInstall(path, latest, installed));
           const folder = latest.files[0]?.path;
@@ -591,8 +647,9 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           // Torrents land in a wrapper folder; hand the addon the real root.
           // An update's folder also holds `old_files`, so the descent starts
           // from what the torrent wrote.
-          const folder = folderOf(record.path);
-          const [only, ...more] = record.contents ?? [];
+          const own = ownFolder(record);
+          const folder = own ?? folderOf(record.path);
+          const [only, ...more] = own ? [] : (record.contents ?? []);
           const path = isLocalTorrent(record)
             ? `${yield* files.contentRoot(only && !more.length ? `${folder}/${only}` : folder).pipe(Effect.orElseSucceed(() => folder))}/`
             : record.path;
@@ -689,14 +746,14 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
 
       /**
        * Where an update's old files go, or undefined when it keeps them. A
-       * local torrent writes into the installed game's folder under a name
-       * of its own, so one whose `contents` are unknown updates in place:
+       * local torrent from before `ownFolder` wrote among the installed
+       * game's files, so one whose `contents` are unknown updates in place:
        * staging could move the new download aside.
        */
       const stagingFolder = (record: DownloadRecord) =>
         !record.update ||
         record.request.clearOldFilesBeforeUpdate === false ||
-        (isLocalTorrent(record) && !record.contents)
+        (isLocalTorrent(record) && !record.contents && !ownFolder(record))
           ? undefined
           : folderOf(record.path);
 
@@ -713,9 +770,13 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           yield* log(record.id, 'Moving old files to old_files');
           const keep = [
             ...record.files.map((file) => nameOf(file.path)),
-            nameOf(record.path),
+            ...originalsOf(record).map(nameOf),
             ...(isLocalTorrent(record)
-              ? [`${nameOf(record.path)}.torrent`, ...(record.contents ?? [])]
+              ? [
+                  `${nameOf(record.path)}.torrent`,
+                  // In its own folder, so a match here is the old install's.
+                  ...(ownFolder(record) ? [] : (record.contents ?? [])),
+                ]
               : []),
           ];
           const result = yield* files
@@ -729,30 +790,37 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           return result.staged ? folder : undefined;
         });
 
-      /** The library's folder for the record's game, if it has one. */
-      const installedFolder = (record: DownloadRecord) =>
-        library.get(record.appID).pipe(
-          Effect.map((info) => info?.cwd || undefined),
-          Effect.orElseSucceed(() => undefined)
+      /**
+       * Every installed game's folder, since games of one name share theirs.
+       * Once staged, the record's own is in the backup and what sits there
+       * now is the replacement.
+       */
+      const installedFolders = (record: DownloadRecord) =>
+        library.list.pipe(
+          Effect.map((games) =>
+            games
+              .filter((game) => !record.staged || game.appID !== record.appID)
+              .map((game) => game.cwd)
+          ),
+          Effect.orElseSucceed((): string[] => [])
         );
 
       /**
-       * Whether removing `path` would take an installed game with it (the
-       * library's folder for it, or an update's folder or staged backup):
-       * the same folder, or one that contains it. Once staged, the library's
-       * folder is in the backup and what sits there now is the replacement.
+       * Whether removing `path` would take an installed game with it (one of
+       * the `installed` folders, or an update's folder or staged backup): the
+       * same folder, or one that contains it.
        */
       const holdsInstall = (
         path: string,
         record: DownloadRecord,
-        installed: string | undefined
+        installed: readonly string[]
       ) => {
         const normal = (folder: string) =>
           folder.replace(/\\/g, '/').replace(/\/+$/, '');
         const target = normal(path);
         return [
           record.update ? (record.staged ?? folderOf(record.path)) : undefined,
-          record.staged ? undefined : installed,
+          ...installed,
         ].some((folder) => {
           if (!folder) return false;
           const held = normal(folder);
@@ -762,14 +830,40 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
 
       /**
        * Puts staged old files back (an update that did not finish); false
-       * when some would not move back.
+       * when some would not move back. They replace what the update wrote,
+       * except while staging: nothing is written yet, so whatever is in the
+       * way is the installed game's own.
        */
       const restoreOldFiles = (record: DownloadRecord) =>
         record.staged
           ? files
-              .revertOldFiles(record.staged)
+              .revertOldFiles(record.staged, record.step !== 'download')
               .pipe(Effect.orElseSucceed(() => false))
           : Effect.succeed(true);
+
+      /** Puts back the game files a download replaced; false if any won't. */
+      const restoreOriginals = (record: DownloadRecord) =>
+        Effect.gen(function* () {
+          const originals = originalsOf(record);
+          if (originals.length === 0) return true;
+          yield* engines.discard(record.files);
+          for (const path of originals)
+            if (
+              yield* files.exists(path).pipe(Effect.orElseSucceed(() => true))
+            )
+              return false;
+          return true;
+        });
+
+      /** Deletes an applied update's backup. */
+      const dispose = (record: DownloadRecord) =>
+        Effect.gen(function* () {
+          if (record.staged)
+            yield* files.discardOldFiles(record.staged).pipe(Effect.ignore);
+          const originals = originalsOf(record);
+          if (originals.length > 0)
+            yield* files.remove(originals).pipe(Effect.ignore);
+        });
 
       const unrestored = (record: DownloadRecord) =>
         failure(
@@ -780,18 +874,40 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
       /**
        * Forgets a record that is over once its backup is back. One whose
        * backup would not move back stays as a failed setup instead, so the
-       * old install is never lost track of and dismissing it tries again.
+       * old install is never lost track of and dismissing it tries again. An
+       * applied update has nothing to put back: the library already has it.
        */
       const settle = (record: DownloadRecord) =>
         Effect.gen(function* () {
-          if (yield* restoreOldFiles(record)) return yield* forget(record.id);
-          const message = `${record.request.name}'s old files could not be put back; they are still in old_files. Remove it to try again.`;
+          if (record.step === 'dispose') {
+            yield* dispose(record);
+            return yield* forget(record.id);
+          }
+          const message = `${record.request.name}'s old files could not be put back; they are still in its folder (old_files or .ogi-old-*). Remove it to try again.`;
+          const own = ownFolder(record);
+          const givenUp = {
+            ...record,
+            error: message,
+            unrestored: true as const,
+          };
+          // Saved first: cut off half-way, this may only ever be finished,
+          // not resumed or cancelled over the files already back.
+          if (record.staged || own || originalsOf(record).length > 0)
+            yield* save(givenUp).pipe(Effect.ignore);
+          // Gone from the client too, which would otherwise refuse the same
+          // torrent for the next attempt's folder.
+          if (own) {
+            yield* engines.release(own);
+            yield* files.remove([own]).pipe(Effect.ignore);
+          }
+          const originals = yield* restoreOriginals(record);
+          if ((yield* restoreOldFiles(record)) && originals)
+            return yield* forget(record.id);
           yield* notify('error', message);
-          yield* save({ ...record, error: message, unrestored: true }).pipe(
-            Effect.ignore
-          );
+          yield* save(givenUp).pipe(Effect.ignore);
         });
 
+      /** The record at its next step, or undefined when it is done. */
       const setup = (record: DownloadRecord) =>
         Effect.gen(function* () {
           const installer = yield* Installer;
@@ -824,19 +940,7 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
                 record.id,
                 `Version mismatch: expected ${record.update.version}, got ${result.version}`
               );
-            yield* installer.update(
-              record.appID,
-              result,
-              record.request.addonSource
-            );
-            // Only now is the old install dead weight.
-            if (record.staged)
-              yield* files.discardOldFiles(record.staged).pipe(Effect.ignore);
-            yield* notify(
-              'success',
-              `Updated ${record.request.name} to version ${result.version}`
-            );
-            return 'done' as const;
+            return { ...record, step: 'apply' as const, applying: result };
           }
 
           const outcome = yield* installer.install({
@@ -854,12 +958,34 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               'The game could not be added to the library.'
             );
           if (outcome === 'needs-redistributables')
-            return 'redistributables' as const;
+            return { ...record, step: 'redistributables' as const };
           yield* notify(
             'success',
             `Setup complete for ${record.request.name}!`
           );
-          return 'done' as const;
+          return undefined;
+        });
+
+      /**
+       * Saves an update to the library. Its result was saved first, so a
+       * crash in here applies it again instead of running the addon's setup
+       * over the finished version. A refused one (a missing executable, say)
+       * goes back to setup, backup and all.
+       */
+      const apply = (record: DownloadRecord) =>
+        Effect.gen(function* () {
+          yield* show(record, 'setting-up');
+          if (!record.applying)
+            return yield* failure(record.id, 'The update has no setup result');
+          yield* (yield* Installer)
+            .update(record.appID, record.applying, record.request.addonSource)
+            .pipe(
+              Effect.tapError(() =>
+                save({ ...record, step: 'setup', applying: undefined }).pipe(
+                  Effect.ignore
+                )
+              )
+            );
         });
 
       const redistributables = (record: DownloadRecord) =>
@@ -904,6 +1030,8 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             record = yield* save(yield* afterDownload(record));
           }
           if (record.step === 'download') {
+            const guarded = withOriginals(record);
+            if (guarded !== record) record = yield* save(guarded);
             const outcome = yield* download(record);
             if (outcome._tag === 'Cancelled') return;
             // A dead link never comes back: it fails for good (clearable),
@@ -914,12 +1042,12 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
               const latest = records.get(record.id) ?? record;
               // A local torrent writes into its folder as it goes, so only
               // the entries it reports are its own (none: it never started,
-              // and the folder may be another card's). An update's are the
-              // installed game's too. The HTTP engine (debrid links too) only
-              // swaps its targets in once all of them arrived, so files
-              // already there are not its own.
+              // and the folder may be another card's). An in-place update's
+              // are the installed game's too. The HTTP engine (debrid links
+              // too) only swaps its targets in once all of them arrived, so
+              // files already there are not its own.
               if (isLocalTorrent(latest)) {
-                const installed = yield* installedFolder(latest);
+                const installed = yield* installedFolders(latest);
                 const written = torrentEntries({
                   ...latest,
                   contents: outcome.entries,
@@ -965,8 +1093,19 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
           }
           if (record.step === 'setup') {
             const next = yield* setup(record);
-            if (next === 'redistributables')
-              record = yield* save({ ...record, step: 'redistributables' });
+            if (next) record = yield* save(next);
+          }
+          if (record.step === 'apply') {
+            yield* apply(record);
+            // Only now is the old install dead weight.
+            record = yield* save({ ...record, step: 'dispose' });
+          }
+          if (record.step === 'dispose') {
+            yield* dispose(record);
+            yield* notify(
+              'success',
+              `Updated ${record.request.name} to version ${record.update?.version}`
+            );
           }
           if (record.step === 'redistributables')
             yield* redistributables(record);
@@ -980,20 +1119,44 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             phase: null,
           });
         }).pipe(
-          Effect.catchAll((error) =>
+          Effect.catchAllCause((cause) =>
             Effect.gen(function* () {
-              const message = formatError(error) || 'Setup failed';
+              // A cancel or shutdown is no failure. A defect (storage dying,
+              // say) is, or its card would freeze and block the game; its
+              // details go to the host's log only.
+              const reason = Cause.failureOrCause(cause);
+              if (Either.isRight(reason)) {
+                if (Cause.isInterruptedOnly(reason.right))
+                  return yield* Effect.failCause(reason.right);
+                yield* Effect.logError(
+                  `Download ${start.id} died`,
+                  reason.right
+                );
+              }
+              const message = Either.isLeft(reason)
+                ? formatError(reason.left) || 'Setup failed'
+                : `${start.request.name} stopped on an unexpected error`;
               const latest = records.get(start.id) ?? start;
               const saved = persisted.get(start.id) ?? start;
               yield* log(start.id, `Failed: ${message}`);
               yield* notify('error', message);
+              // Already over, but the store died forgetting it: saving it
+              // again would bring back a finished download.
+              if (!records.has(start.id))
+                return yield* downloads.report(start.id, {
+                  status: 'error',
+                  error: message,
+                  speed: 0,
+                });
               // Resume from the last step that reached disk (a later one whose
               // save failed may need inputs that step would remove). Only a
               // finished transfer moves past it, since its next step deletes
-              // nothing; a staged backup is kept either way, so it can be
+              // nothing, and so does an applied update, whose backup must not
+              // come back. Otherwise a staged backup is kept, so it can be
               // restored.
               const resume: DownloadRecord =
-                saved.step === 'download' && latest.step !== 'download'
+                latest.step === 'dispose' ||
+                (saved.step === 'download' && latest.step !== 'download')
                   ? latest
                   : { ...saved, staged: latest.staged ?? saved.staged };
               if (resume.step === 'download') {
@@ -1151,7 +1314,8 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
         restart: (id) =>
           Effect.gen(function* () {
             const record = records.get(id);
-            if (!record || record.step !== 'download') return false;
+            if (!record || record.step !== 'download' || record.unrestored)
+              return false;
             if (yield* FiberMap.has(fibers, id)) return false;
             yield* launch(record);
             return true;
@@ -1228,7 +1392,10 @@ export const PipelineLive: Layer.Layer<Pipeline, never, PipelineServices> =
             // writing to the folder. Refuse instead of deleting under it (a
             // failed setup can still be dismissed once it ends).
             const card = yield* downloads.get(id);
-            if (record.step === 'setup' && card?.status === 'setting-up')
+            if (
+              ['setup', 'apply', 'dispose'].includes(record.step) &&
+              card?.status === 'setting-up'
+            )
               return yield* failure(
                 id,
                 'Setup is running in the addon and cannot be cancelled'

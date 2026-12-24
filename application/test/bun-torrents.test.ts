@@ -309,7 +309,7 @@ test('WebTorrent downloads from a local peer and cancel cleans up', async () => 
     const seeded = await new Promise<WebTorrent.Torrent>((resolve) =>
       seeder.seed(
         Object.assign(Buffer.alloc(256 * 1024, 7), { name: 'game.bin' }),
-        { announce: [] },
+        { announce: [], path: join(root, 'seed') },
         resolve
       )
     );

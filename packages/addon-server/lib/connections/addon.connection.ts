@@ -109,6 +109,11 @@ export class AddonConnection {
                   ),
               },
               message as AddonClientToServerWebsocketMessage
+            ).pipe(
+              // A failure would end this event's listener for good.
+              Effect.catchAll((error) =>
+                logger.error(`Handling ${event} failed:`, error)
+              )
             )
         );
       }
@@ -155,10 +160,11 @@ export class AddonConnection {
   ): Effect.Effect<unknown, AddonConnectionError> {
     return Effect.gen(this, function* () {
       const id = randomUUID();
-      // `task-run` reports progress under the `deferID` it was given.
+      // `task-run` reports progress under the `deferID` it was given, and so
+      // does `setup` in addons built on ogi-addon before 4.x.
       const message = buildEventMessage(
         event,
-        (event === 'task-run'
+        (event === 'task-run' || event === 'setup'
           ? [{ ...(args[0] as object), deferID: id }]
           : args) as typeof args
       );

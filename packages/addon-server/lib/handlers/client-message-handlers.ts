@@ -19,6 +19,19 @@ import type { ClientMessageHandler, ClientMessageHandlers } from './types';
 
 const logger = createLogger(LOGGER_PREFIXES.addonServer);
 
+/** One addon's answer to another's question; none if it failed. */
+const answerOf = <E>(
+  request: Effect.Effect<{ readonly args: unknown }, E>
+): Effect.Effect<unknown> =>
+  request.pipe(
+    Effect.map(({ args }) => args),
+    Effect.catchAll((error) =>
+      logger
+        .warn('An addon could not answer:', error)
+        .pipe(Effect.as(undefined))
+    )
+  );
+
 const handleNotification: ClientMessageHandler = ({ server }, message) => {
   const args = message.args as AddonClientToServerEventArgs['notification'];
   const notification: AddonNotificationMessage | undefined = Array.isArray(args)
@@ -133,11 +146,12 @@ const handleTaskUpdate: ClientMessageHandler = (context, message) =>
     let task = manager.getTasks()[args.id];
     if (!task) {
       task = new DeferrableTask(
-        () => Effect.succeed(null),
+        () => Effect.void,
         context.connection.addonInfo!.id
       );
       task.id = args.id;
-      yield* manager.startTask(task);
+      // Not started: only the addon's own updates finish it.
+      yield* manager.addTask(task);
     }
     task.progress = args.progress;
     task.logs = args.logs;
@@ -155,9 +169,11 @@ const handleGetAppDetails: ClientMessageHandler = (context, message) =>
     const clients = getClientsSupporting(context, storefront, 'game-details');
     let appDetails: StoreData | undefined;
     for (const client of clients) {
-      const response = yield* client.events.gameDetails({ appID, storefront });
-      if (response.args) {
-        appDetails = response.args as StoreData;
+      const answer = yield* answerOf(
+        client.events.gameDetails({ appID, storefront })
+      );
+      if (answer) {
+        appDetails = answer as StoreData;
         break;
       }
     }
@@ -176,8 +192,8 @@ const handleSearchAppName: ClientMessageHandler = (context, message) =>
     const clients = getClientsSupporting(context, storefront, 'library-search');
     const results: StoreData[] = [];
     for (const client of clients) {
-      const response = yield* client.events.librarySearch(query);
-      if (response.args) results.push(...(response.args as StoreData[]));
+      const answer = yield* answerOf(client.events.librarySearch(query));
+      if (answer) results.push(...(answer as StoreData[]));
     }
     yield* context.connection.events
       .response(message.id, results)

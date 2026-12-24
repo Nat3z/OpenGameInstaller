@@ -5,6 +5,7 @@
  */
 import {
   type ChildProcess,
+  execFileSync,
   type SpawnOptions,
   spawn,
 } from 'node:child_process';
@@ -591,7 +592,10 @@ const pipeOutput = (child: ChildProcess, prefix: string): void => {
 
 // ---- running games across host restarts -------------------------------------
 
-/** A started game's pid; `started` (Linux) tells a reused pid apart. */
+/**
+ * A started game's pid. `started` (Linux) tells a reused pid apart; elsewhere
+ * the record's own age does (`isReused`).
+ */
 type RunningRecord = { readonly pid: number; readonly started?: string };
 
 const gamesFolder = (dataDir: string): string =>
@@ -638,10 +642,56 @@ const isAlive = (record: RunningRecord): boolean => {
   );
 };
 
+/** When `pid` started (epoch ms, NaN if unknown), asked of the OS. */
+const startedAt = (pid: number): number => {
+  const windows = process.platform === 'win32';
+  // CIM also answers for other users' processes, unlike Get-Process.
+  const [command, args]: [string, string[]] = windows
+    ? [
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CreationDate.ToUniversalTime().ToString('o')`,
+        ],
+      ]
+    : ['/bin/ps', ['-o', 'lstart=', '-p', String(pid)]];
+  const output = execFileSync(command, args, {
+    encoding: 'utf8',
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 5000,
+    windowsHide: true,
+  }).trim();
+  return Date.parse(windows ? output : `${output} UTC`);
+};
+
+/** Covers `ps` and file systems that only keep whole seconds. */
+const START_TOLERANCE_MS = 5000;
+
+/**
+ * Off Linux, whether another process took a recorded game's pid: the game held
+ * it when `file` was written, so one started later is not the game. False when
+ * the lookup fails, so a real game is never given up on. Blocks on a
+ * subprocess: ask once per leftover record, never while polling.
+ */
+const isReused = (file: string, record: RunningRecord): boolean => {
+  if (isLinux()) return false;
+  try {
+    const recorded = fs.statSync(file).mtimeMs;
+    return startedAt(record.pid) > recorded + START_TOLERANCE_MS;
+  } catch (cause) {
+    logger.sync.warn(`[launch] Could not identify pid ${record.pid}`, cause);
+    return false;
+  }
+};
+
 /** Whether `appID` has a recorded game process that is still alive. */
 export const hasRunningRecord = (dataDir: string, appID: number): boolean => {
-  const record = readRecord(recordFile(dataDir, appID));
-  return record !== undefined && isAlive(record);
+  const file = recordFile(dataDir, appID);
+  const record = readRecord(file);
+  return record !== undefined && isAlive(record) && !isReused(file, record);
 };
 
 /**
@@ -666,7 +716,7 @@ export const restoreRunningGames = (
       if (!Number.isInteger(appID)) continue;
       const file = recordFile(dataDir, appID);
       const record = readRecord(file);
-      if (!record || !isAlive(record)) {
+      if (!record || !isAlive(record) || isReused(file, record)) {
         if (record) recordExit(file);
         else fs.rmSync(file, { force: true });
         continue;

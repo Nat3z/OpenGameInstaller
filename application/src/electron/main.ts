@@ -36,6 +36,7 @@ import {
 } from '@/electron/lib/renderer-events.js';
 import {
   createSingleInstanceData,
+  getForwardedArgv,
   type LaunchForwardPayload,
   type LaunchHookArgs,
   parseGameIdArg,
@@ -90,7 +91,7 @@ async function handleLaunchHooks(
       shutdownAfterStartup(mainWindow);
       return;
     }
-    await startAddonRuntime();
+    if (!(await startAddonRuntime(mainWindow))) return;
 
     // Load the main app with game ID and hook flags
     const baseUrl = isDev()
@@ -129,7 +130,7 @@ async function launchGameById(gameId: number, wrapperCommand?: string | null) {
       shutdownAfterStartup(mainWindow);
       return;
     }
-    await startAddonRuntime();
+    if (!(await startAddonRuntime(mainWindow))) return;
 
     // Load the main app with the game ID in the query params
     // The Svelte frontend will detect this and show the GameLaunchOverlay
@@ -223,11 +224,20 @@ function hostFailed({ code }: HostFatal): void {
   app.quit();
 }
 
-/** The Bun host owns addons and the protocol; the window waits for it. */
-async function startAddonRuntime() {
+/** As long as the supervisor gives a start: a held profile, then a slow host. */
+const HOST_READY_TIMEOUT_MS = PROFILE_WAIT_MS + STARTUP_TIMEOUT_MS;
+
+/**
+ * The Bun host owns addons and the protocol; `win` keeps its splash until it
+ * is ready. False when the window closed or the app began quitting meanwhile
+ * (a host that cannot start quits it), so there is nothing left to load.
+ */
+async function startAddonRuntime(win: BrowserWindow | null): Promise<boolean> {
   startHost(hostFailed);
-  if (!(await waitForHost()))
-    logger.sync.error('[host] The Bun host did not start in time');
+  const ready = await waitForHost(HOST_READY_TIMEOUT_MS);
+  if (!win || win.isDestroyed() || shutdownState !== 'idle') return false;
+  if (!ready) logger.sync.error('[host] The Bun host did not start in time');
+  return true;
 }
 
 async function onMainAppReady() {
@@ -361,7 +371,7 @@ async function startAppFlow(win: BrowserWindow) {
     return;
   }
 
-  await startAddonRuntime();
+  if (!(await startAddonRuntime(win))) return;
 
   // Load the main app into the same window (replaces splash)
   if (win && !win.isDestroyed()) {
@@ -398,7 +408,7 @@ async function startHeadless(): Promise<void> {
   }
   // The Bun host serves the protocol; headless only keeps it running.
   startHost(hostFailed);
-  if (!(await waitForHost(STARTUP_TIMEOUT_MS + PROFILE_WAIT_MS))) {
+  if (!(await waitForHost(HOST_READY_TIMEOUT_MS))) {
     process.exitCode ??= 1;
     app.quit();
     return;
@@ -534,18 +544,16 @@ if (!gotTheLock) {
         '[single-instance] Second instance detected:',
         commandLine
       );
+      const argv = getForwardedArgv(commandLine, additionalData);
 
       // Too late for this instance, which may be windowless while the host
       // finishes post hooks: the request gets a new one once it has quit.
       if (shutdownState !== 'idle') {
-        reopenArgs = commandLine.slice(1);
+        reopenArgs = argv.slice(1);
         return;
       }
 
-      const launchPayload = parseLaunchRequestFromArgv(
-        commandLine,
-        additionalData
-      );
+      const launchPayload = parseLaunchRequestFromArgv(argv, additionalData);
       if (launchPayload) {
         void handleRemoteLaunchRequest(launchPayload)
           .then((result) => {
@@ -653,7 +661,10 @@ app.on('window-all-closed', () => {
 // session eventually anyway.
 const QUIT_HOLD_TIMEOUT_MS = 30_000;
 let shutdownState: 'idle' | 'running' | 'done' = 'idle';
-/** Arguments of the last instance opened while this one was quitting. */
+/**
+ * Arguments of the last instance opened while this one was quitting, as given:
+ * they include the app path when unpackaged, which `app.relaunch` needs too.
+ */
 let reopenArgs: string[] | undefined;
 
 async function shutdown(): Promise<void> {

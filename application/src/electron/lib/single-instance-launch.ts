@@ -1,3 +1,4 @@
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { quote as shellQuote } from 'shell-quote';
 
 export type LaunchForwardPayload = {
@@ -11,8 +12,20 @@ export type LaunchForwardPayload = {
 };
 
 export type SingleInstanceData = {
-  launchEnv: Record<string, string>;
+  /**
+   * Base64 of the deflated JSON `{ argv, launchEnv }`. Plain values break the
+   * handoff: Chromium trims whitespace bytes (9-13, 32) next to a NUL in the
+   * serialized data, then rejects it as truncated. Absent if it cannot fit.
+   */
+  launch?: string;
 };
+
+/**
+ * Chromium drops messages over 32 KiB, which hold the working directory, the
+ * command line and this data. 5 KiB is left for the directory (up to 4 KiB)
+ * and what Chromium adds.
+ */
+const MAX_HANDOFF_BYTES = 27 * 1024;
 
 function collectLaunchEnvironment(
   environment: NodeJS.ProcessEnv = process.env
@@ -24,32 +37,90 @@ function collectLaunchEnvironment(
   );
 }
 
+/** Unpacks `launch`; older versions send a plain `launchEnv` instead. */
+function readSingleInstanceData(additionalData: unknown): {
+  argv?: unknown;
+  launchEnv?: unknown;
+} {
+  if (typeof additionalData !== 'object' || additionalData === null) return {};
+  if (!('launch' in additionalData)) return additionalData;
+  const { launch } = additionalData;
+  if (typeof launch !== 'string' || launch.length > MAX_HANDOFF_BYTES)
+    return {};
+  try {
+    const data: unknown = JSON.parse(
+      inflateRawSync(Buffer.from(launch, 'base64'), {
+        maxOutputLength: 4 * 1024 * 1024,
+      }).toString()
+    );
+    return typeof data === 'object' && data !== null ? data : {};
+  } catch {
+    return {};
+  }
+}
+
 function getForwardedLaunchEnvironment(
   additionalData: unknown,
   fallbackEnvironment: NodeJS.ProcessEnv
 ): Record<string, string> {
+  const { launchEnv } = readSingleInstanceData(additionalData);
   if (
-    typeof additionalData !== 'object' ||
-    additionalData === null ||
-    !('launchEnv' in additionalData) ||
-    typeof additionalData.launchEnv !== 'object' ||
-    additionalData.launchEnv === null
+    typeof launchEnv !== 'object' ||
+    launchEnv === null ||
+    !Object.values(launchEnv).every((value) => typeof value === 'string')
   ) {
     return collectLaunchEnvironment(fallbackEnvironment);
   }
-
-  const entries = Object.entries(additionalData.launchEnv);
-  if (!entries.every((entry) => typeof entry[1] === 'string')) {
-    return collectLaunchEnvironment(fallbackEnvironment);
-  }
-
-  return Object.fromEntries(entries) as Record<string, string>;
+  return { ...launchEnv };
 }
 
+/**
+ * What a second instance hands to the first. If the environment is too big,
+ * its largest variables are left out and keep the first instance's values.
+ */
 export function createSingleInstanceData(
-  environment: NodeJS.ProcessEnv = process.env
+  environment: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv
 ): SingleInstanceData {
-  return { launchEnv: collectLaunchEnvironment(environment) };
+  const entries: [string, string][] = Object.entries(
+    collectLaunchEnvironment(environment)
+  ).sort((a, b) => a.join().length - b.join().length);
+  const maxLength: number =
+    MAX_HANDOFF_BYTES - Buffer.byteLength(argv.join('\0'));
+
+  // Binary search for how many variables fit, trying all of them first.
+  let launch: string | undefined;
+  let low: number = 0;
+  let high: number = entries.length;
+  let count: number = high;
+  while (low <= high) {
+    const launchEnv = Object.fromEntries(entries.slice(0, count));
+    const packed: string = deflateRawSync(
+      JSON.stringify({ argv, launchEnv })
+    ).toString('base64');
+    if (packed.length <= maxLength) {
+      launch = packed;
+      low = count + 1;
+    } else {
+      high = count - 1;
+    }
+    count = Math.floor((low + high) / 2);
+  }
+  return launch === undefined ? {} : { launch };
+}
+
+/**
+ * The second instance's own `process.argv`. Chromium's `commandLine` moves
+ * switches ahead of other arguments and adds its own, so it is only a fallback.
+ */
+export function getForwardedArgv(
+  commandLine: readonly string[],
+  additionalData: unknown
+): readonly string[] {
+  const { argv } = readSingleInstanceData(additionalData);
+  return Array.isArray(argv) && argv.every((arg) => typeof arg === 'string')
+    ? argv
+    : commandLine;
 }
 
 /** Parse the game ID supplied by an OGI-managed Steam shortcut. */

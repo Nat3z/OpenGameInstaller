@@ -35,6 +35,7 @@ import {
   trackRendererWindow,
 } from '@/electron/lib/renderer-events.js';
 import {
+  applyForwardedEnvironment,
   createSingleInstanceData,
   getForwardedArgv,
   type LaunchForwardPayload,
@@ -445,8 +446,7 @@ async function handleRemoteLaunchRequest(
   payload: LaunchForwardPayload
 ): Promise<{ success: boolean; error?: string }> {
   logger.sync.info(
-    `[single-instance] Remote launch requested for game ${payload.gameId}`,
-    payload
+    `[single-instance] Remote launch requested for game ${payload.gameId}`
   );
   focusMainWindow();
   const library = hostClient().library;
@@ -540,16 +540,13 @@ if (!gotTheLock) {
   app.on(
     'second-instance',
     (_event, commandLine, _workingDirectory, additionalData) => {
-      logger.sync.info(
-        '[single-instance] Second instance detected:',
-        commandLine
-      );
+      logger.sync.info('[single-instance] Second instance detected');
       const argv = getForwardedArgv(commandLine, additionalData);
 
       // Too late for this instance, which may be windowless while the host
       // finishes post hooks: the request gets a new one once it has quit.
       if (shutdownState !== 'idle') {
-        reopenArgs = argv.slice(1);
+        reopen = { args: argv.slice(1), data: additionalData };
         return;
       }
 
@@ -662,10 +659,11 @@ app.on('window-all-closed', () => {
 const QUIT_HOLD_TIMEOUT_MS = 30_000;
 let shutdownState: 'idle' | 'running' | 'done' = 'idle';
 /**
- * Arguments of the last instance opened while this one was quitting, as given:
+ * The last instance opened while this one was quitting. `args` are as given:
  * they include the app path when unpackaged, which `app.relaunch` needs too.
+ * `data` holds its environment.
  */
-let reopenArgs: string[] | undefined;
+let reopen: { args: string[]; data: unknown } | undefined;
 
 async function shutdown(): Promise<void> {
   if (isQuitHeld()) {
@@ -700,12 +698,15 @@ app.on('before-quit', (event) => {
 // `app.quit()` exits 0 whatever `process.exitCode` says. Once cleanup is done
 // (this fires last), carry a recorded failure (headless startup) to the OS.
 app.on('quit', () => {
-  // The AppImage itself: its mounted executable is gone once this exits.
-  if (reopenArgs)
+  if (reopen) {
+    // The new process inherits this one's environment.
+    applyForwardedEnvironment(reopen.data);
     app.relaunch({
-      args: reopenArgs,
+      args: reopen.args,
+      // The AppImage itself: its mounted executable is gone once this exits.
       execPath: process.env.APPIMAGE ?? process.execPath,
     });
+  }
   const code = Number(process.exitCode ?? 0);
   if (code !== 0) app.exit(code);
 });

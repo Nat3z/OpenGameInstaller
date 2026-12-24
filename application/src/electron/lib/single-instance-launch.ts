@@ -13,9 +13,10 @@ export type LaunchForwardPayload = {
 
 export type SingleInstanceData = {
   /**
-   * Base64 of the deflated JSON `{ argv, launchEnv }`. Plain values break the
-   * handoff: Chromium trims whitespace bytes (9-13, 32) next to a NUL in the
-   * serialized data, then rejects it as truncated. Absent if it cannot fit.
+   * Base64 of the deflated JSON `{ argv, launchEnv, partial }`, `partial` if
+   * variables were left out. Plain values break the handoff: Chromium trims
+   * whitespace bytes (9-13, 32) next to a NUL in the serialized data, then
+   * rejects it as truncated. Absent if it cannot fit.
    */
   launch?: string;
 };
@@ -41,6 +42,7 @@ function collectLaunchEnvironment(
 function readSingleInstanceData(additionalData: unknown): {
   argv?: unknown;
   launchEnv?: unknown;
+  partial?: unknown;
 } {
   if (typeof additionalData !== 'object' || additionalData === null) return {};
   if (!('launch' in additionalData)) return additionalData;
@@ -59,19 +61,35 @@ function readSingleInstanceData(additionalData: unknown): {
   }
 }
 
-function getForwardedLaunchEnvironment(
-  additionalData: unknown,
-  fallbackEnvironment: NodeJS.ProcessEnv
-): Record<string, string> {
+/** The second instance's environment, if it sent a usable one. */
+function readForwardedEnvironment(
+  additionalData: unknown
+): Record<string, string> | undefined {
   const { launchEnv } = readSingleInstanceData(additionalData);
-  if (
-    typeof launchEnv !== 'object' ||
-    launchEnv === null ||
-    !Object.values(launchEnv).every((value) => typeof value === 'string')
-  ) {
-    return collectLaunchEnvironment(fallbackEnvironment);
+  return typeof launchEnv === 'object' &&
+    launchEnv !== null &&
+    Object.values(launchEnv).every((value) => typeof value === 'string')
+    ? { ...launchEnv }
+    : undefined;
+}
+
+/**
+ * Makes `environment` the second instance's, for a relaunch to inherit.
+ * `APPIMAGE` stays: it names the executable being relaunched. Variables the
+ * second instance lacks are removed, unless some were left out to fit.
+ */
+export function applyForwardedEnvironment(
+  additionalData: unknown,
+  environment: NodeJS.ProcessEnv = process.env
+): void {
+  const forwarded = readForwardedEnvironment(additionalData);
+  if (!forwarded) return;
+  delete forwarded.APPIMAGE;
+  if (readSingleInstanceData(additionalData).partial !== true) {
+    for (const name of Object.keys(environment))
+      if (name !== 'APPIMAGE' && !(name in forwarded)) delete environment[name];
   }
-  return { ...launchEnv };
+  Object.assign(environment, forwarded);
 }
 
 /**
@@ -96,7 +114,7 @@ export function createSingleInstanceData(
   while (low <= high) {
     const launchEnv = Object.fromEntries(entries.slice(0, count));
     const packed: string = deflateRawSync(
-      JSON.stringify({ argv, launchEnv })
+      JSON.stringify({ argv, launchEnv, partial: count < entries.length })
     ).toString('base64');
     if (packed.length <= maxLength) {
       launch = packed;
@@ -192,9 +210,8 @@ export function parseLaunchRequestFromArgv(
     runPost: hookArgs.runPost,
     wrapperCommand: parseWrapperAfterSeparator(argv),
     originalArgv: [...argv].slice(1),
-    launchEnv: getForwardedLaunchEnvironment(
-      additionalData,
-      fallbackEnvironment
-    ),
+    launchEnv:
+      readForwardedEnvironment(additionalData) ??
+      collectLaunchEnvironment(fallbackEnvironment),
   };
 }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { randomBytes } from 'node:crypto';
 import {
+  applyForwardedEnvironment,
   createSingleInstanceData,
   getForwardedArgv,
   parseLaunchRequestFromArgv,
@@ -94,5 +95,28 @@ describe('single-instance Steam launch handoff', () => {
   test('sends nothing when the arguments leave no room for a copy', () => {
     const argv = ['/opt/OpenGameInstaller', '--game-id=42', noise(24_000)];
     expect(createSingleInstanceData({ SteamAppId: '9' }, argv)).toEqual({});
+  });
+
+  test('a relaunch gets the second environment but keeps its AppImage', () => {
+    const second = { SteamAppId: 'B', APPIMAGE: '/opt/second.AppImage' };
+    const environment = {
+      SteamAppId: 'A',
+      STEAM_COMPAT_DATA_PATH: '/compat/A',
+      APPIMAGE: '/opt/first.AppImage',
+    };
+    applyForwardedEnvironment(createSingleInstanceData(second), environment);
+    expect(environment as NodeJS.ProcessEnv).toEqual({
+      SteamAppId: 'B',
+      APPIMAGE: '/opt/first.AppImage',
+    });
+  });
+
+  test('a relaunch keeps variables that may only have been left out', () => {
+    const second = { SteamAppId: 'B', HUGE: noise(100_000) };
+    const environment = { SteamAppId: 'A', HUGE: 'first' };
+    applyForwardedEnvironment(createSingleInstanceData(second), environment);
+    expect(environment).toEqual({ SteamAppId: 'B', HUGE: 'first' });
+    applyForwardedEnvironment({}, environment);
+    expect(environment).toEqual({ SteamAppId: 'B', HUGE: 'first' });
   });
 });

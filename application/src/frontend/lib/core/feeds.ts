@@ -74,11 +74,9 @@ let syncedHost: string | undefined;
  * A (re)connect's snapshot: the host may have restarted, or games exited
  * while the feed was down, so `gamesLaunched` follows what really runs. A
  * game gone since gets the exit its lost events would have brought, so a
- * hidden shortcut window comes back. A session seen open is over when the
- * host restarted (a new host never learns the old one's sessions, and a
- * clean stop finished their post hooks first) or when this host no longer
- * has it (its `GameSessionEnded` was lost); one still in its hooks gets the
- * event live. A launch still being set up is left to its own events.
+ * hidden shortcut window comes back. On the same host, a session lasts
+ * through its post hooks. After a restart, keep only running games open.
+ * Recovered hooks alone appear in `sessions` but never emit `GameSessionEnded`.
  */
 const syncRunning = (): void => {
   Promise.all([ogi.library.running(), ogi.library.sessions()]).then(
@@ -98,9 +96,9 @@ const syncRunning = (): void => {
         return games;
       });
       for (const id of exited) emit('game:exit', { id });
-      const open = new Set(sessions);
+      const open = new Set(restarted ? running : sessions);
       for (const id of [...openSessions])
-        if (restarted || !open.has(id)) {
+        if (!open.has(id)) {
           openSessions.delete(id);
           emit('game:session-ended', { id });
         }

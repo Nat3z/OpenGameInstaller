@@ -5,14 +5,11 @@ import ButtonModal from '@/frontend/components/modal/ButtonModal.svelte';
 import CheckboxModal from '@/frontend/components/modal/CheckboxModal.svelte';
 import Modal from '@/frontend/components/modal/Modal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
+import { forgetGameDownloads } from '@/frontend/lib/downloads/protocol';
 import { completeRequiredReadd } from '@/frontend/states.svelte';
-import {
-  createNotification,
-  currentDownloads,
-  hasActiveDownload,
-} from '@/frontend/store.svelte';
+import { createNotification, hasActiveDownload } from '@/frontend/store.svelte';
 
 interface Props {
   games: LibraryInfo[];
@@ -63,15 +60,13 @@ async function removeSelected() {
     }
     try {
       const result = await runFrontendEffect(
-        electronRpc.app.removeApp(game.appID, true)
+        ogi.effect.library.remove({ appID: game.appID, onlyIfMissing: true })
       );
-      if (result.status !== 'success') {
+      if (result._tag === 'Cancelled') {
         createNotification({
           id: Math.random().toString(36).substring(7),
-          message: `${game.name}: ${
-            result.status === 'cancelled' ? result.message : result.error
-          }`,
-          type: result.status === 'cancelled' ? 'info' : 'error',
+          message: `${game.name}: ${result.message}`,
+          type: 'info',
         });
         continue;
       }
@@ -83,9 +78,7 @@ async function removeSelected() {
         });
       }
       completeRequiredReadd(game.appID);
-      currentDownloads.update((downloads) =>
-        downloads.filter((download) => download.appID !== game.appID)
-      );
+      void forgetGameDownloads(game.appID);
       removed++;
     } catch (error) {
       createNotification({

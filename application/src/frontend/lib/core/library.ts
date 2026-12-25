@@ -1,23 +1,22 @@
+import type { FoundGame } from '@ogi-sdk/client-kit';
 import type { LibraryInfo } from '@ogi-sdk/connect';
+import { Effect } from 'effect';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
-import type { FoundGame } from '@/lib/electron-rpc.js';
-
-/** Loads the library, most recently launched first. */
-export function getAllApps(): Promise<LibraryInfo[]> {
-  return runFrontendEffect(electronRpc.app.getAllApps());
-}
 
 /** The first games of a recency-ordered library, at most `limit`. */
 export function getRecentlyPlayed(
-  library: LibraryInfo[],
+  library: readonly LibraryInfo[],
   limit = 4
 ): LibraryInfo[] {
   return library.slice(0, limit);
 }
 
 export function getApp(appID: number): Promise<LibraryInfo | null> {
-  return runFrontendEffect(electronRpc.app.getLibraryInfo(appID));
+  // A shortcut launch or store lookup must not wait forever for a host.
+  return runFrontendEffect(
+    ogi.effect.library.get({ appID }).pipe(Effect.timeout('15 seconds'))
+  );
 }
 
 /**
@@ -27,7 +26,7 @@ export function getApp(appID: number): Promise<LibraryInfo | null> {
  * @returns A new sorted array of LibraryInfo
  */
 export function sortLibraryAlphabetically(
-  library: LibraryInfo[]
+  library: readonly LibraryInfo[]
 ): LibraryInfo[] {
   const collator = new Intl.Collator(undefined, {
     sensitivity: 'base',
@@ -49,7 +48,7 @@ export function sortLibraryAlphabetically(
  * @returns A filtered array of LibraryInfo
  */
 export function filterLibrary(
-  library: LibraryInfo[],
+  library: readonly LibraryInfo[],
   searchQuery: string
 ): LibraryInfo[] {
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -88,7 +87,7 @@ const keptMissingGames = new Set<number>();
  * @returns The games whose `cwd` is set but missing
  */
 export async function findMissingGames(): Promise<LibraryInfo[]> {
-  const missing = await runFrontendEffect(electronRpc.app.getMissingApps());
+  const missing = await runFrontendEffect(ogi.effect.library.missing());
   return missing.filter((app) => !keptMissingGames.has(app.appID));
 }
 
@@ -106,10 +105,8 @@ const skippedFoundGames = new Set<string>();
  * left out unless `folder` was picked by hand.
  */
 export async function findGamesOnDisk(folder?: string): Promise<FoundGame[]> {
-  const found = await runFrontendEffect(
-    electronRpc.app.findGamesOnDisk(folder)
-  );
-  return folder ? found : found.filter((g) => !skippedFoundGames.has(g.path));
+  const found = await runFrontendEffect(ogi.effect.library.scan({ folder }));
+  return found.filter((g) => folder || !skippedFoundGames.has(g.path));
 }
 
 export function skipFoundGames(paths: string[]): void {

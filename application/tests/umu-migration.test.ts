@@ -4,11 +4,11 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { LibraryInfo } from '@ogi-sdk/connect';
 import { Effect, Fiber } from 'effect';
-import { findSteamCompatDataPath } from '../src/electron/lib/steam-installation.js';
+import { findSteamCompatDataPath } from '../src/lib/steam-installation.js';
 import {
   resolveLegacyPrefixSource,
   stagedPrefixMigration,
-} from '../src/electron/lib/umu-prefix-migration.js';
+} from '../src/lib/umu-prefix-migration.js';
 
 const temporaryDirectories: string[] = [];
 const temporaryDirectory = (): string => {

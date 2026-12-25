@@ -5,8 +5,8 @@ import { Effect, Either, Schema } from 'effect';
 import { onDestroy, onMount } from 'svelte';
 import { preventDefault } from 'svelte/legacy';
 import { fade } from 'svelte/transition';
-import { communityAddonArraySchema } from '@/electron/lib/marketplace-schema';
 import ThemePicker from '@/frontend/components/ThemePicker.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
 import {
   appState,
@@ -21,6 +21,7 @@ import {
   oobeLog,
 } from '@/frontend/store.svelte';
 import { installAddonsAndReconnect } from '@/frontend/utils';
+import { communityAddonArraySchema } from '@/lib/marketplace-schema';
 import type { Settings } from '@/lib/state';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
@@ -233,7 +234,8 @@ async function downloadTools() {
 
   let result: readonly [boolean, boolean];
   try {
-    result = await runFrontendEffect(electronRpc.oobe.downloadTools());
+    const installed = await runFrontendEffect(ogi.effect.tools.install());
+    result = [installed.ok, installed.restartRequired];
   } catch (error: unknown) {
     const message = formatError(error);
     logger.sync.error('Failed to download tools:', error);
@@ -1169,11 +1171,11 @@ onDestroy(() => {
           onclick={async () => {
             isSettingKey = true;
             await new Promise((resolve) => setTimeout(resolve, 1000));
-            const result = await runFrontendEffect(electronRpc.oobe.setSteamGridDBKey(
-              (
+            const result = await runFrontendEffect(ogi.effect.tools.setSteamGridDBKey({
+              key: (
                 document.querySelector('[data-sgdb-key]') as HTMLInputElement
-              ).value.trim()
-            ));
+              ).value.trim(),
+            }));
 
             if (!result) {
               createNotification({

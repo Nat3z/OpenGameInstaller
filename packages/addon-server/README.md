@@ -1,6 +1,6 @@
 # @ogi-sdk/addon-server
 
-Addon server runtime for [OpenGameInstaller](https://ogi.nat3z.com/). It exposes the HTTP/WebSocket bridge used by OGI to talk to addon code and shares protocol types with the rest of the OGI SDK.
+Addon server runtime for [OpenGameInstaller](https://ogi.nat3z.com/). It exposes the HTTP/WebSocket server OGI uses to talk to addon code and shares protocol types with the rest of the OGI SDK.
 
 ## Installation
 

@@ -4,7 +4,7 @@ import { Deferred, Effect, Fiber, Logger } from 'effect';
 import {
   getSteamCommandCandidates,
   runWithSteamLifecycle,
-} from '../src/electron/lib/steam-process.js';
+} from '../src/lib/steam-process.js';
 
 const record = (calls: string[], name: string): Effect.Effect<void> =>
   Effect.sync(() => {

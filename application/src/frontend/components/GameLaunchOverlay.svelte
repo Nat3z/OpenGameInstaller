@@ -4,19 +4,17 @@ import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
 import { onDestroy, onMount } from 'svelte';
 import { derived } from 'svelte/store';
-import AddonFailurePromptModal from '@/frontend/components/built/AddonFailurePromptModal.svelte';
-import { createLaunchPrompt } from '@/frontend/lib/core/launch-prompt.svelte';
+import { getApp } from '@/frontend/lib/core/library';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runDetached, runFrontendEffect } from '@/frontend/lib/core/runtime';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import {
   gameFocused,
-  gamesExiting,
   gamesLaunched,
   launchGameTrigger,
   launchOverlayPlayPageReady,
   selectedView,
 } from '@/frontend/store.svelte';
-import { runLaunchAppAddons } from '@/frontend/utils';
 
 const logger = createLogger(LOGGER_PREFIXES.frontend);
 
@@ -38,14 +36,41 @@ let isWrapperLaunch = $state(false);
 const timeouts: ReturnType<typeof setTimeout>[] = [];
 let isMounted = false;
 let unsubscribeLaunchState: (() => void) | null = null;
-
-// Prompt state: lets the user launch even when the addon pre-launch step failed
-const addonFailurePrompt = createLaunchPrompt();
+let unsubscribeReconnect: (() => void) | null = null;
+let quitHeld = false;
 
 // While held, a quit (e.g. Steam stopping the game) waits for the launch flow
 // so post-launch hooks still run before the app exits.
 function setQuitHold(active: boolean) {
+  quitHeld = active;
   runDetached(electronRpc.app.setQuitHold(active), 'Failed to set quit hold');
+}
+
+// The host runs post hooks itself (and finishes them before it stops), so
+// the hold ends with the game: on its exit, or, when it exited while the
+// host was unreachable (no exit event), on the reconnect that finds it gone.
+const onExit = (event: Event): void => {
+  if ((event as CustomEvent<{ id: number }>).detail.id === gameId)
+    setQuitHold(false);
+};
+
+function releaseHoldWithGame() {
+  document.addEventListener('game:exit', onExit);
+  let dropped = false;
+  unsubscribeReconnect = ogi.connection.subscribe((status) => {
+    if (status !== 'connected') {
+      dropped = true;
+      return;
+    }
+    if (!dropped) return;
+    dropped = false;
+    void runFrontendEffect(
+      ogi.effect.library.running().pipe(Effect.either)
+    ).then((running) => {
+      if (running._tag === 'Right' && !running.right.includes(gameId))
+        setQuitHold(false);
+    });
+  });
 }
 
 onMount(async () => {
@@ -65,10 +90,7 @@ onMount(async () => {
   await new Promise((r) => setTimeout(r, 200));
 
   try {
-    // Load library info
-    const libraryInfo = await runFrontendEffect(
-      electronRpc.app.getLibraryInfo(gameId)
-    );
+    const libraryInfo = await getApp(gameId);
 
     if (!libraryInfo) {
       status = 'error';
@@ -80,25 +102,22 @@ onMount(async () => {
     gameName = libraryInfo.name;
     status = 'running';
     setQuitHold(true);
+    releaseHoldWithGame();
 
     if (isHookOnly && hookType) {
-      // Hook-only mode: run addon event without launching game.
-      // No Launch Anyway prompt here — there is nothing to launch on
-      // failure, so the app just reports and quits.
+      // Hook-only mode: the host runs one stage's addon hooks, no game.
       logger.sync.info(
         `[GameLaunchOverlay] Running ${hookType}-launch hooks for ${gameName}`
       );
 
       const hookResult = await runFrontendEffect(
-        runLaunchAppAddons(libraryInfo, hookType).pipe(Effect.either)
+        ogi.effect.library
+          .hooks({ appID: gameId, stage: hookType })
+          .pipe(Effect.either)
       );
       setQuitHold(false);
       if (hookResult._tag === 'Right') {
         status = 'success';
-        logger.sync.info(
-          `[GameLaunchOverlay] ${hookType}-launch hooks completed`
-        );
-
         const t = setTimeout(() => {
           if (isMounted) {
             onComplete();
@@ -107,99 +126,42 @@ onMount(async () => {
         }, 2000);
         timeouts.push(t);
       } else {
-        const error = hookResult.left;
         logger.sync.error(
           `[GameLaunchOverlay] ${hookType}-launch hooks failed:`,
-          error
+          hookResult.left
         );
         status = 'error';
-        errorMessage = formatError(error) || 'Hook execution failed';
+        errorMessage = formatError(hookResult.left) || 'Hook execution failed';
         onError(errorMessage);
-
         const t = setTimeout(() => {
           if (isMounted) runFrontendEffect(electronRpc.app.quit());
         }, 5000);
         timeouts.push(t);
       }
     } else if (isWrapperLaunch && wrapperCommand) {
-      // Wrapper mode: run pre-launch hooks, execute wrapper command exactly, then run post-launch hooks
+      // Wrapper mode: the host runs pre hooks, the Steam wrapper, then post
+      // hooks once it exits; `GameSessionEnded` closes this window.
       logger.sync.info(
         `[GameLaunchOverlay] Running wrapped launch for ${gameName}: ${wrapperCommand}`
       );
-
-      const preLaunchResult = await runFrontendEffect(
-        runLaunchAppAddons(libraryInfo, 'pre').pipe(Effect.either)
+      const launched = await runFrontendEffect(
+        ogi.effect.library
+          .launch({ appID: gameId, wrapper: wrapperCommand })
+          .pipe(Effect.either)
       );
-      if (preLaunchResult._tag === 'Left') {
-        const error = preLaunchResult.left;
-        logger.sync.error(
-          '[GameLaunchOverlay] Pre-launch hooks failed:',
-          error
-        );
-        const failureText = formatError(error) || 'Pre-launch failed';
-        // Ask the user whether to continue launching despite the addon failure
-        const proceed = await addonFailurePrompt.request(failureText);
-        if (!proceed) {
-          setQuitHold(false);
-          status = 'error';
-          errorMessage = failureText;
-          onError(errorMessage);
-          if (isMounted) runFrontendEffect(electronRpc.app.quit());
-          return;
-        }
-        logger.sync.warn(
-          '[GameLaunchOverlay] Continuing wrapped launch despite pre-launch hook failure'
-        );
-        errorMessage = '';
-        status = 'running';
-      }
-
-      let wrapperError: string | null = null;
-      await runFrontendEffect(electronRpc.app.hideWindow());
-      const wrapperResult = await runFrontendEffect(
-        electronRpc.app.executeWrapperCommand(gameId, wrapperCommand)
-      );
-      if (!wrapperResult.success) {
-        wrapperError = wrapperResult.error || 'Wrapped command failed';
-      }
-      await runFrontendEffect(electronRpc.app.showWindow());
-
-      let postLaunchError: string | null = null;
-      const postLaunchResult = await runFrontendEffect(
-        runLaunchAppAddons(libraryInfo, 'post').pipe(Effect.either)
-      );
-      if (postLaunchResult._tag === 'Left') {
-        const error = postLaunchResult.left;
-        logger.sync.error(
-          '[GameLaunchOverlay] Post-launch hooks failed:',
-          error
-        );
-        postLaunchError = formatError(error) || 'Post-launch failed';
-      }
-      setQuitHold(false);
-
-      if (wrapperError || postLaunchError) {
+      if (launched._tag === 'Left') {
+        setQuitHold(false);
         status = 'error';
-        errorMessage =
-          wrapperError && postLaunchError
-            ? `${wrapperError}\n${postLaunchError}`
-            : (wrapperError ?? postLaunchError ?? 'Wrapped launch failed');
+        errorMessage = formatError(launched.left) || 'Wrapped launch failed';
         onError(errorMessage);
-        const t2 = setTimeout(() => {
+        const t = setTimeout(() => {
           if (isMounted) runFrontendEffect(electronRpc.app.quit());
         }, 5000);
-        timeouts.push(t2);
+        timeouts.push(t);
         return;
       }
-
-      status = 'success';
-      const t3 = setTimeout(() => {
-        if (isMounted) {
-          onComplete();
-          runFrontendEffect(electronRpc.app.quit());
-        }
-      }, 2000);
-      timeouts.push(t3);
+      await runFrontendEffect(electronRpc.app.hideWindow());
+      status = 'running';
     } else if (libraryInfo.umu) {
       // Open the play page in the background and trigger the play button
       // so that the full PlayPage launch flow (addon pre-launch, etc.) runs
@@ -232,11 +194,10 @@ onMount(async () => {
       launchGameTrigger.set(gameId);
 
       // The launch flow is over once PlayPage has cleared the game (cancelled,
-      // failed, or exited) and GameManager has no post-launch hooks left
-      // running for it. Only then may a quit go ahead.
+      // failed, or exited). The main process holds a quit for its post hooks.
       const launchActive = derived(
-        [gamesLaunched, gamesExiting],
-        ([launched, exiting]) => !!launched[gameId] || exiting.has(gameId)
+        gamesLaunched,
+        (launched) => !!launched[gameId]
       );
       let launchSeen = false;
       unsubscribeLaunchState = launchActive.subscribe((active) => {
@@ -271,11 +232,12 @@ onMount(async () => {
 
 onDestroy(() => {
   isMounted = false;
+  if (quitHeld) setQuitHold(false);
+  document.removeEventListener('game:exit', onExit);
+  unsubscribeReconnect?.();
   unsubscribeLaunchState?.();
   for (const id of timeouts) clearTimeout(id);
   timeouts.length = 0;
-  // Never leave the launch flow hanging if the overlay unmounts mid-prompt
-  addonFailurePrompt.answer(false);
 });
 </script>
 
@@ -366,15 +328,7 @@ onDestroy(() => {
       {/if}
 
       {#if isHookOnly || isWrapperLaunch}
-        {#if addonFailurePrompt.message !== null}
-          <AddonFailurePromptModal
-            gameName={gameName}
-            message={addonFailurePrompt.message}
-            onAnswer={addonFailurePrompt.answer}
-          />
-        {:else}
-          <p class="text-sm text-gray-400 mt-4">Closing application...</p>
-        {/if}
+        <p class="text-sm text-gray-400 mt-4">Closing application...</p>
       {/if}
     </div>
   </div>

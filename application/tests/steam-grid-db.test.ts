@@ -13,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { drizzle } from 'drizzle-orm/bun-sqlite';
 import { Effect } from 'effect';
-import { AppDatabase } from '../src/electron/database/database.js';
+import { AppDatabase } from '../src/lib/database/database.js';
 
 const moduleDirectory = fs.mkdtempSync(
   path.join(os.tmpdir(), 'ogi-steam-grid-db-module-')
@@ -26,10 +26,10 @@ mock.module('electron', () => ({
 const migrations = path.join(import.meta.dir, '../drizzle');
 
 let AppServicesTest: typeof import('../src/electron/services/index.js').AppServicesTest;
-let migrateLegacySteamGridDbKey: typeof import('../src/electron/lib/steam-grid-db.js').migrateLegacySteamGridDbKey;
-let parseLegacySteamGridDbKey: typeof import('../src/electron/lib/steam-grid-db.js').parseLegacySteamGridDbKey;
-let readSteamGridDbKey: typeof import('../src/electron/lib/steam-grid-db.js').readSteamGridDbKey;
-let writeSteamGridDbKey: typeof import('../src/electron/lib/steam-grid-db.js').writeSteamGridDbKey;
+let migrateLegacySteamGridDbKey: typeof import('../src/lib/steam-grid-db.js').migrateLegacySteamGridDbKey;
+let parseLegacySteamGridDbKey: typeof import('../src/lib/steam-grid-db.js').parseLegacySteamGridDbKey;
+let readSteamGridDbKey: typeof import('../src/lib/steam-grid-db.js').readSteamGridDbKey;
+let writeSteamGridDbKey: typeof import('../src/lib/steam-grid-db.js').writeSteamGridDbKey;
 
 /** Runs a settings-dependent effect against a fresh in-memory database. */
 let run: <A, E>(
@@ -54,7 +54,7 @@ beforeAll(async () => {
     parseLegacySteamGridDbKey,
     readSteamGridDbKey,
     writeSteamGridDbKey,
-  } = await import('../src/electron/lib/steam-grid-db.js'));
+  } = await import('../src/lib/steam-grid-db.js'));
 });
 
 beforeEach(() => {

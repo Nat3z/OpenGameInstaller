@@ -11,7 +11,9 @@ import Modal from '@/frontend/components/modal/Modal.svelte';
 import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
 import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { getApp } from '@/frontend/lib/core/library';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
+import { startDownload } from '@/frontend/lib/downloads/protocol';
 import { electronRpc } from '@/frontend/lib/electron-rpc';
 import {
   createNotification,
@@ -24,13 +26,12 @@ import {
   viewOpenedWhenChanged,
 } from '@/frontend/store.svelte';
 import {
-  fetchAddonsWithConfigure,
+  addonCall,
   findAddonsSupportingStorefront,
-  getAddonServerPromise,
   isAddonEventAvailable,
+  queryConnectedAddons,
   runTask,
   type SearchResultWithAddon,
-  startDownload,
 } from '@/frontend/utils';
 import { supportsStorefront } from '@/lib/storefronts';
 
@@ -153,29 +154,22 @@ let resultsByAddon = $derived.by(() => {
   return grouped;
 });
 
-async function refreshOwnership() {
-  libraryInfo =
-    (await runFrontendEffect(
-      electronRpc.app
-        .getLibraryInfo(appID)
-        .pipe(Effect.orElseSucceed(() => null))
-    )) ?? undefined;
-}
-
 async function loadCustomStoreData() {
   results = [];
-  await refreshOwnership();
+  libraryInfo =
+    (await getApp(appID).catch((error) => {
+      logger.sync.warn('Failed to check library ownership:', error);
+      return null;
+    })) ?? undefined;
   const detailAddons = await runFrontendEffect(
     findAddonsSupportingStorefront(storefront, 'game-details')
   );
-  const addonServer = await getAddonServerPromise();
   let response: StoreData | undefined;
   for (const addon of detailAddons) {
     try {
-      response = (await addonServer.addon(addon.id).gameDetails({
-        appID,
-        storefront,
-      })) as StoreData | undefined;
+      response = (await runFrontendEffect(
+        addonCall.gameDetails(addon.id, appID, storefront)
+      )) as StoreData | undefined;
     } catch (error) {
       logger.sync.error(`Failed to load game details from ${addon.id}:`, error);
       continue;
@@ -189,7 +183,7 @@ async function loadCustomStoreData() {
   // Fetch search results for custom store
   // if (alreadyOwns) return;
 
-  let addons = await runFrontendEffect(fetchAddonsWithConfigure());
+  let addons = await runFrontendEffect(queryConnectedAddons());
   queryingSources = true;
 
   if (addons.length === 0) {
@@ -219,11 +213,14 @@ async function loadCustomStoreData() {
 
     searchPromises.push(
       (
-        addonServer.addon(addon.id).search({
-          appID: appID,
-          storefront: storefront,
-          for: alreadyOwns ? 'task' : 'game',
-        }) as Promise<SearchResult[]>
+        runFrontendEffect(
+          addonCall.search(
+            addon.id,
+            appID,
+            storefront,
+            alreadyOwns ? 'task' : 'game'
+          )
+        ) as Promise<SearchResult[]>
       )
         .then((searchResults = []) => {
           const mappedResults = searchResults.map((result: SearchResult) => {
@@ -284,17 +281,17 @@ function playGame() {
   viewOpenedWhenChanged.set('library');
   currentStorePageOpened.set(undefined);
   currentStorePageOpenedStorefront.set(undefined);
+  // Set together, so the library sees the launch when it resolves the game
+  // (and clears it if no play page opens).
+  launchGameTrigger.set(gameID);
   gameFocused.set(gameID);
-  setTimeout(() => {
-    launchGameTrigger.set(gameID);
-  }, 5);
 }
 
 function showSourceInfo(result: SearchResultWithAddon) {
   selectedResult = result;
 }
 
-function handleDownloadClick(result: SearchResultWithAddon, event: MouseEvent) {
+function handleDownloadClick(result: SearchResultWithAddon) {
   // Check if there's already an active download for this game
   if (activeDownload) {
     createNotification({
@@ -308,18 +305,18 @@ function handleDownloadClick(result: SearchResultWithAddon, event: MouseEvent) {
   // Proceed with download
   if (result.downloadType === 'task') {
     void runFrontendEffect(
-      runTask(result, alreadyOwns ? originalFilePath || '' : '', libraryInfo)
+      // runTask reports its own failure
+      runTask(
+        result,
+        alreadyOwns ? originalFilePath || '' : '',
+        libraryInfo
+      ).pipe(Effect.ignore)
     );
   } else {
-    void runFrontendEffect(
-      startDownload(
-        {
-          ...result,
-          name: (gameData as StoreData).name!,
-        },
-        appID,
-        event
-      )
+    // Core runs the whole pipeline; the card appears on downloads.watch.
+    void startDownload(
+      { ...result, name: (gameData as StoreData).name! },
+      appID
     );
   }
 }
@@ -783,8 +780,8 @@ $effect(() => {
                                     disabled={(results.length === 0 &&
                                       !queryingSources) ||
                                       (activeDownload && !alreadyOwns)}
-                                    onclick={(event) =>
-                                      handleDownloadClick(result, event)}
+                                    onclick={() =>
+                                      handleDownloadClick(result)}
                                   >
                                     {activeDownload && !alreadyOwns
                                       ? "Download in Progress"

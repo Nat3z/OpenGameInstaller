@@ -2,6 +2,7 @@
   "name": "ogi-monorepo",
   "private": true,
   "scripts": {
+    "host": "bun application/src/bun/main.ts",
     "build": "bun run --filter './packages/*' build",
     "release": "bun run --filter './packages/*' release",
     "dev": "bun run --filter 'opengameinstaller-gui' dev",

@@ -12,21 +12,12 @@ import {
 import axios, { type AxiosRequestConfig } from 'axios';
 import { Effect } from 'effect';
 import { app } from 'electron';
-import { registerLibraryHandlers } from '@/electron/handlers/handler.library.js';
-import { registerRedistributableHandlers } from '@/electron/handlers/handler.redists.js';
-import { registerSteamHandlers } from '@/electron/handlers/handler.steam.js';
+import { hostConnection } from '@/electron/host.js';
 import { getEffectiveOnlineState } from '@/electron/lib/online.js';
 import { setQuitHold } from '@/electron/lib/quit-hold.js';
-import { currentScreens, screenInputCallbacks } from '@/electron/main.js';
 import { __dirname } from '@/electron/manager/manager.paths.js';
-import {
-  ipcProcedure,
-  mergeRouters,
-  procedure,
-  router,
-} from '@/electron/rpc/router-core.js';
+import { ipcProcedure, procedure, router } from '@/electron/rpc/router-core.js';
 import { runEffectBoundary as runBoundary } from '@/electron/runtime.js';
-import { getAddonServer } from '@/electron/server/addon-server.js';
 import {
   getUpdateChannel,
   relaunchThroughSetup,
@@ -37,16 +28,8 @@ import type {
   ReleaseUpdateChannel,
 } from '@/lib/electron-rpc.js';
 import { ElectronRpc } from '@/lib/electron-rpc.js';
+import { getCurrentUsername } from '@/lib/platform.js';
 import { addToDesktop } from './helpers.app/desktop-shortcut.js';
-import { getCurrentUsername } from './helpers.app/platform.js';
-
-export function escapeShellArg(arg: string): string {
-  return arg
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\$/g, '\\$')
-    .replace(/`/g, '\\`');
-}
 
 const axiosRequest = (
   options: AxiosRequestConfig
@@ -93,8 +76,8 @@ const updateChannelEffect = <A>(
     catch: (cause) => new UpdateError({ message: formatError(cause), cause }),
   });
 
-export default function handler(mainWindow: Electron.BrowserWindow) {
-  const appRouter = router(
+export default function handler(mainWindow: Electron.BrowserWindow | null) {
+  return router(
     procedure(ElectronRpc.app.close, () => {
       setQuitHold(false);
       mainWindow?.close();
@@ -159,15 +142,6 @@ export default function handler(mainWindow: Electron.BrowserWindow) {
         })
       )
     ),
-    ipcProcedure(ElectronRpc.app.inputSend, (_, id: string, data: any) =>
-      runBoundary(
-        Effect.sync(() => {
-          currentScreens.set(id, data);
-          screenInputCallbacks.get(id)?.(data);
-          screenInputCallbacks.delete(id);
-        })
-      )
-    ),
     procedure(ElectronRpc.app.isOnline, () =>
       runBoundary(Effect.sync(() => getEffectiveOnlineState().effectiveOnline))
     ),
@@ -186,10 +160,8 @@ export default function handler(mainWindow: Electron.BrowserWindow) {
         )
       )
     ),
-    procedure(ElectronRpc.app.getAddonPath, (addonID: string) =>
-      runBoundary(
-        Effect.sync(() => getAddonServer().getClient(addonID)?.filePath ?? null)
-      )
+    procedure(ElectronRpc.app.clientConnection, () =>
+      runBoundary(Effect.sync(() => hostConnection() ?? null))
     ),
     procedure(ElectronRpc.app.getLocalImage, (requestPath: string) =>
       runBoundary(
@@ -199,9 +171,6 @@ export default function handler(mainWindow: Electron.BrowserWindow) {
             join(__dirname, 'addons'),
             join(__dirname, 'public'),
             join(__dirname, 'config'),
-            ...Array.from(getAddonServer().getConnections()).flatMap(
-              (connection) => (connection.filePath ? [connection.filePath] : [])
-            ),
           ].map((directory) => path.resolve(directory));
           const realPath = yield* Effect.try({
             try: () => fs.realpathSync(requestPath),
@@ -253,12 +222,5 @@ export default function handler(mainWindow: Electron.BrowserWindow) {
       )
     ),
     procedure(ElectronRpc.app.addToDesktop, () => runBoundary(addToDesktop()))
-  );
-
-  return mergeRouters(
-    appRouter,
-    registerSteamHandlers(mainWindow),
-    registerLibraryHandlers(mainWindow),
-    registerRedistributableHandlers(mainWindow)
   );
 }

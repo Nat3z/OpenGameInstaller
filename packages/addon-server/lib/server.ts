@@ -1,6 +1,5 @@
 import type {
   AddonDownloadStatusUpdate,
-  AddonNotificationMessage,
   AddonServerHostEventListeners,
   AddonServerHostEventName,
   ConfigurationFile,
@@ -13,10 +12,11 @@ import { EventEmitter } from 'events';
 import http from 'http';
 import { type WebSocket, WebSocketServer } from 'ws';
 import { AddonConnection } from './connections/addon.connection';
-import { ClientConnection } from './connections/client.connection';
 import { DeferredTasksManager } from './deffered';
 
 const logger = createLogger(LOGGER_PREFIXES.addonServer);
+
+export type InputAnswer = Record<string, string | number | boolean>;
 
 export type AddonConfig = {
   securityCheck: boolean;
@@ -24,6 +24,17 @@ export type AddonConfig = {
   secret?: string;
   /** Refuses websocket upgrades from anything but this machine. */
   localOnly?: boolean;
+  /**
+   * Who answers an addon's `input-asked` (core's `Prompts` in the app).
+   * Without it, the addon gets an empty answer.
+   */
+  askInput?: (
+    name: string,
+    description: string,
+    config: ConfigurationFile,
+    /** The addon asking, when the server knows it. */
+    addonId?: string
+  ) => Effect.Effect<InputAnswer>;
 };
 
 const isLoopback = (address: string | undefined): boolean =>
@@ -39,7 +50,6 @@ export type AddonServerEventName = AddonServerHostEventName;
 /** HTTP/WebSocket addon server whose lifecycle is represented by Effects. */
 export class AddonServer {
   private readonly connections = new Set<AddonConnection>();
-  private readonly sdkConnections = new Set<ClientConnection>();
   private readonly clients = new Map<string, AddonConnection>();
   // last config each addon accepted, replayed when it reconnects
   private readonly lastConfigs = new Map<string, ConfigurationFile>();
@@ -62,6 +72,11 @@ export class AddonServer {
     res: http.ServerResponse
   ) => void;
   private runtime?: Runtime.Runtime<never>;
+  /** Upgrades for these paths go to another protocol (e.g. core's /client). */
+  private readonly upgradeRoutes = new Map<
+    string,
+    (ws: WebSocket, request: http.IncomingMessage) => void
+  >();
 
   public constructor(private readonly config: AddonConfig) {
     this.config.secret ??= randomUUID();
@@ -81,29 +96,18 @@ export class AddonServer {
     ...args: Parameters<AddonServerEventListeners[T]>
   ): Effect.Effect<void> {
     return Effect.gen(this, function* () {
-      if (event === 'notification') {
-        const [notification] = args as [AddonNotificationMessage];
-        yield* Effect.forEach(
-          this.sdkConnections,
-          (connection) =>
-            connection.sendNotification(notification).pipe(Effect.ignore),
-          { concurrency: 'unbounded', discard: true }
-        );
-      }
       if (event === 'input-asked') {
-        const [name, description, config, reply] = args as [
+        const [name, description, config, reply, addonId] = args as [
           string,
           string,
           ConfigurationFile,
           (
             value: Record<string, string | number | boolean>
           ) => void | Promise<void>,
+          string | undefined,
         ];
-        const [connection] = this.sdkConnections;
-        const answer = connection
-          ? yield* connection
-              .askInput(name, description, config)
-              .pipe(Effect.catchAll(() => Effect.succeed({})))
+        const answer: InputAnswer = this.config.askInput
+          ? yield* this.config.askInput(name, description, config, addonId)
           : {};
         yield* Effect.tryPromise({
           try: () => Promise.resolve(reply(answer)),
@@ -148,6 +152,10 @@ export class AddonServer {
   public rememberConfig(id: string, config: ConfigurationFile): void {
     this.lastConfigs.set(id, config);
   }
+  /** Drops a removed addon's config, so a reinstall starts from its defaults. */
+  public forgetConfig(id: string): void {
+    this.lastConfigs.delete(id);
+  }
   public getDeferredTasksManager(): DeferredTasksManager {
     return this.deferredTasksManager;
   }
@@ -165,6 +173,19 @@ export class AddonServer {
     return this;
   }
 
+  /**
+   * Hands WebSocket upgrades on `path` to `handler` instead of the addon
+   * protocol, so other protocols can share this port. Routed paths only
+   * accept this machine, whatever `localOnly` says for addons.
+   */
+  public routeUpgrade(
+    path: string,
+    handler: (ws: WebSocket, request: http.IncomingMessage) => void
+  ): this {
+    this.upgradeRoutes.set(path, handler);
+    return this;
+  }
+
   public extend(server: http.Server): this {
     this.server = server;
     return this;
@@ -179,6 +200,11 @@ export class AddonServer {
     this.extraSecrets.add(secret);
   }
 
+  /** Turns the secret check on or off for connections from now on. */
+  public setSecurityCheck(enabled: boolean): void {
+    this.config.securityCheck = enabled;
+  }
+
   public acceptsSecret(secret: string | undefined): boolean {
     return (
       !!secret &&
@@ -190,8 +216,6 @@ export class AddonServer {
     return Effect.gen(this, function* () {
       this.detachListeners();
       for (const connection of this.connections) connection.ws.close();
-      for (const connection of this.sdkConnections)
-        yield* connection.close().pipe(Effect.ignore);
       yield* this.deferredTasksManager.shutdown();
       yield* Effect.forEach(this.boundaryFibers, Fiber.interrupt, {
         discard: true,
@@ -200,6 +224,8 @@ export class AddonServer {
 
       if (this.wss) {
         const wss = this.wss;
+        // Routed sockets (e.g. /client) aren't in `connections`; close them too.
+        for (const ws of wss.clients) ws.close();
         yield* Effect.async<void, NetworkError>((resume) => {
           wss.close((error) =>
             resume(
@@ -216,6 +242,9 @@ export class AddonServer {
       }
       this.wss = undefined;
 
+      // Bun needs this to release upgraded sockets and also stops listening.
+      // Node keeps the listener open until close().
+      if (this.server.listening) this.server.closeAllConnections();
       if (this.server.listening) {
         yield* Effect.async<void, NetworkError>((resume) => {
           this.server.close((error) =>
@@ -232,27 +261,18 @@ export class AddonServer {
         });
       }
       this.connections.clear();
-      this.sdkConnections.clear();
       this.clients.clear();
     });
   }
 
-  private handleWebSocketConnection(
-    ws: WebSocket,
-    request: http.IncomingMessage
-  ): Effect.Effect<void> {
+  private handleWebSocketConnection(ws: WebSocket): Effect.Effect<void> {
     return Effect.gen(this, function* () {
-      if (request.url?.startsWith('/sdk')) {
-        const connection = yield* ClientConnection.make(ws, this);
-        this.sdkConnections.add(connection);
-        ws.on('close', () => this.sdkConnections.delete(connection));
-        return;
-      }
       const connection = yield* AddonConnection.make(ws, this.config, this);
       this.connections.add(connection);
       ws.on('close', () => {
         const addonID = connection.addonInfo?.id;
         this.removeConnection(connection);
+        if (addonID) this.deferredTasksManager.failOwned(addonID);
         this.eventEmitter.emit(
           'disconnect',
           `${connection.addonInfo?.name ?? 'Addon'} websocket closed`
@@ -308,8 +328,17 @@ export class AddonServer {
       this.upgradeListener = (req, socket, head) => {
         if (this.config.localOnly && !isLoopback(req.socket.remoteAddress))
           return void socket.destroy();
+        const path = req.url?.split('?')[0] ?? '';
+        const route = this.upgradeRoutes.get(path);
+        if (!route && path !== '/')
+          return void socket.end(
+            'HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'
+          );
+        if (route && !isLoopback(req.socket.remoteAddress))
+          return void socket.destroy();
         this.wss!.handleUpgrade(req, socket, head, (ws) => {
-          this.supervise(this.handleWebSocketConnection(ws, req));
+          if (route) route(ws, req);
+          else this.supervise(this.handleWebSocketConnection(ws));
         });
       };
       this.server.on('upgrade', this.upgradeListener);

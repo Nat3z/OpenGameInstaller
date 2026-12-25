@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   parseLaunchArgumentTokens,
   resolveLaunchCommandTokens,
-} from '../src/electron/lib/launch-command.js';
+} from '../src/lib/launch-command.js';
 
 test('preserves whether launch tokens were quoted', () => {
   expect(parseLaunchArgumentTokens("'*' 2>/tmp/game.log %command%")).toEqual([

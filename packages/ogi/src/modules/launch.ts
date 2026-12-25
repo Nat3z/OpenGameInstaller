@@ -13,6 +13,7 @@ import {
   type ReleaseError,
 } from '@ogi/update-channel';
 import { Console, Data, Effect, Stream } from 'effect';
+import semver from 'semver';
 
 export class LaunchError extends Data.TaggedError('LaunchError')<{
   readonly message: string;
@@ -28,10 +29,35 @@ const EXECUTABLE: string =
       ? join('OpenGameInstaller.app', 'Contents', 'MacOS', 'OpenGameInstaller')
       : 'OpenGameInstaller.AppImage';
 
+/** The Bun host (5.0+) inside an unpacked build, or inside a Linux AppImage. */
+const HOST: string =
+  process.platform === 'win32'
+    ? join('resources', 'host', 'ogi-host.exe')
+    : process.platform === 'darwin'
+      ? join(
+          'OpenGameInstaller.app',
+          'Contents',
+          'Resources',
+          'host',
+          'ogi-host'
+        )
+      : join('resources', 'host', 'ogi-host');
+
+/**
+ * Whether a tag may ship the Bun host. Only versions before 5.0 are ruled out;
+ * nightly and local tags don't say, so those builds have to be inspected.
+ */
+const mayHaveHost = (tag: string): boolean => {
+  const version: string | null = semver.valid(semver.clean(tag));
+  return version === null || semver.gte(version, '5.0.0-0');
+};
+
 /** The addon server a dev launch connects to instead of starting its own. */
 export interface DevServer {
   port: number;
   secret: string;
+  /** Each dev addon's own secret and folder, so the host can tell them apart. */
+  addons: { secret: string; path: string }[];
 }
 
 /** Tag that local builds installed with `fromBuild` live under. */
@@ -67,10 +93,20 @@ function progressPrinter(
 /**
  * Downloads OpenGameInstaller releases into `<root>/<tag>` and launches them.
  * `<root>/<channel>.txt` records the newest tag installed for a channel, so
- * launches can fall back to it offline.
+ * launches can fall back to it offline. With `needsHost`, builds without the
+ * Bun host are refused, before downloading them when the tag gives it away.
  */
 export class LaunchTool {
-  constructor(readonly root: string = join(homedir(), '.ogi', 'app')) {}
+  readonly root: string;
+  readonly needsHost: boolean;
+
+  constructor({
+    root = join(homedir(), '.ogi', 'app'),
+    needsHost = false,
+  }: { root?: string; needsHost?: boolean } = {}) {
+    this.root = root;
+    this.needsHost = needsHost;
+  }
 
   private directory(tag: string): string {
     return join(this.root, tag);
@@ -98,6 +134,36 @@ export class LaunchTool {
     );
   }
 
+  /** Whether an installed tag ships the Bun host, going by its tag if an AppImage can't be read. */
+  private hasHost(
+    tag: string
+  ): Effect.Effect<boolean, PlatformError, Services> {
+    return Effect.gen(this, function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = this.directory(tag);
+      if (process.platform !== 'linux')
+        return yield* fs.exists(join(directory, HOST));
+      // the AppImage runtime extracts by path without FUSE or starting the app
+      const scratch = yield* fs.makeTempDirectoryScoped({
+        directory: this.root,
+      });
+      const code = yield* Command.make(
+        join(directory, EXECUTABLE),
+        '--appimage-extract',
+        HOST
+      ).pipe(Command.workingDirectory(scratch), Command.exitCode);
+      return code === 0
+        ? yield* fs.exists(join(scratch, 'squashfs-root', HOST))
+        : mayHaveHost(tag);
+    }).pipe(Effect.scoped);
+  }
+
+  private missingHost(tag: string): LaunchError {
+    return new LaunchError({
+      message: `ogi dev needs a build with the Bun host (OpenGameInstaller 5.0 or newer), but ${tag} doesn't have it. Pick another build with --channel <channel>, --release <tag> or --from <file>.`,
+    });
+  }
+
   /** The newest tag installed for a channel, if any. */
   current(
     channel: ReleaseChannel
@@ -111,8 +177,18 @@ export class LaunchTool {
     });
   }
 
-  /** Picks the build to launch: a local build, then a pinned version, then the channel's newest. */
+  /** Picks and installs the build to launch, refusing it if it lacks a needed host. */
   resolve(target: LaunchTarget): Effect.Effect<string, Failure, Services> {
+    return Effect.gen(this, function* () {
+      const tag = yield* this.pick(target);
+      if (this.needsHost && (!mayHaveHost(tag) || !(yield* this.hasHost(tag))))
+        return yield* this.missingHost(tag);
+      return tag;
+    });
+  }
+
+  /** A local build, then a pinned version, then the channel's newest. */
+  private pick(target: LaunchTarget): Effect.Effect<string, Failure, Services> {
     if (target.from) return this.fromBuild(target.from);
     if (target.version) return this.download(target.version);
     if (!target.offline) return this.latest(target.channel);
@@ -183,6 +259,8 @@ export class LaunchTool {
   ): Effect.Effect<string, Failure, Services> {
     return Effect.gen(this, function* () {
       const tag = release.tag_name;
+      if (this.needsHost && !mayHaveHost(tag))
+        return yield* this.missingHost(tag);
       if (yield* this.isInstalled(tag)) return tag;
       yield* this.supported();
       const asset = platformAsset(release, 'application');
@@ -321,6 +399,7 @@ export class LaunchTool {
             OGI_DIRECTORY: join(homedir(), '.ogi', 'dev'),
             OGI_ADDON_SERVER_PORT: String(dev.port),
             OGI_ADDON_SERVER_SECRET: dev.secret,
+            OGI_DEV_ADDONS: JSON.stringify(dev.addons),
           })
         );
 

@@ -13,9 +13,6 @@ import type {
 const argsType = Symbol('argsType');
 const responseType = Symbol('responseType');
 const addonMessageType = Symbol('addonMessageType');
-const sdkMessageKindType = Symbol('sdkMessageKindType');
-const sdkMessageArgsType = Symbol('sdkMessageArgsType');
-const sdkMessageResponseType = Symbol('sdkMessageResponseType');
 const slotType = Symbol('slotType');
 const slotMergeType = Symbol('slotMergeType');
 
@@ -124,18 +121,6 @@ export type AddonMessageSpec<Args> = {
   readonly [addonMessageType]?: Args;
 };
 
-export type SDKMessageSpec<
-  Kind extends string,
-  Args = never,
-  Response = never,
-> = {
-  readonly type: 'sdk-bridge-message';
-  readonly kind: Kind;
-  readonly [sdkMessageKindType]?: Kind;
-  readonly [sdkMessageArgsType]?: Args;
-  readonly [sdkMessageResponseType]?: Response;
-};
-
 /**
  * Creates a server→addon command spec.
  *
@@ -176,33 +161,6 @@ export const addonMessage = <Args>(): AddonMessageSpec<Args> =>
   }) as AddonMessageSpec<Args>;
 
 /**
- * Creates an SDK bridge envelope event spec.
- *
- * Type params:
- * - `Kind`: internal bridge kind used by derived helper types.
- * - `Args`: request payload for SDK→server events, or response payload for
- *   server→SDK events when that payload does not depend on a forwarded addon event.
- * - `Response`: optional companion response payload for request-style events.
- *
- * For normal SDK-only requests (server handles it directly), put both request
- * and response shapes in `Args` / `Response`. The wire `event` is still
- * `forward` / `query` / `response` / `forward-response`; the `kind` field is for
- * static typing only.
- *
- * For `serverToSdk.response`, use `Response = unknown` so the envelope accepts
- * any body; the per-request body comes from the matching `sdkToServer` row's
- * `Response` generic and is reachable via `SDKResponse<'name'>` from
- * `@ogi-sdk/connect`.
- */
-export const sdkMessage = <Kind extends string, Args = never, Response = never>(
-  kind: Kind
-): SDKMessageSpec<Kind, Args, Response> =>
-  ({
-    type: 'sdk-bridge-message',
-    kind,
-  }) as SDKMessageSpec<Kind, Args, Response>;
-
-/**
  * Defines the full addon protocol registry and preserves literal event names.
  *
  * Add new protocol events inside this registry instead of editing unions/maps by
@@ -215,13 +173,9 @@ export const defineAddonProtocol = <
     ServerCommandSpec<readonly unknown[], unknown, boolean>
   >,
   AddonToServer extends Record<string, AddonMessageSpec<unknown>>,
-  SDKToServer extends Record<string, SDKMessageSpec<string, unknown, unknown>>,
-  ServerToSDK extends Record<string, SDKMessageSpec<string, unknown, unknown>>,
 >(protocol: {
   serverToAddon: ServerToAddon;
   addonToServer: AddonToServer;
-  sdkToServer: SDKToServer;
-  serverToSdk: ServerToSDK;
 }) => protocol;
 
 export type ServerCommandArgs<Spec> =
@@ -234,26 +188,6 @@ export type ServerCommandResponse<Spec> =
 
 export type AddonMessageArgs<Spec> =
   Spec extends AddonMessageSpec<infer Args> ? Args : never;
-
-/** Resolves an SDK→server registry entry to its concrete wire `args` type. */
-export type SDKMessageRequestArgs<Spec> =
-  Spec extends SDKMessageSpec<string, infer Args, unknown> ? Args : never;
-
-export type SDKMessageResponseArgs<Spec> =
-  Spec extends SDKMessageSpec<string, unknown, infer Response>
-    ? Response
-    : never;
-
-export type SDKToServerMessageArgs<Spec, ForwardRequest> =
-  Spec extends SDKMessageSpec<'forward', unknown, unknown>
-    ? ForwardRequest
-    : SDKMessageRequestArgs<Spec>;
-
-/** Resolves a server→SDK registry entry to its concrete wire `args` type. */
-export type ServerToSDKMessageArgs<Spec, ForwardResponse> =
-  Spec extends SDKMessageSpec<'forward-response', unknown, unknown>
-    ? ForwardResponse
-    : SDKMessageResponseArgs<Spec>;
 
 export type AddonListenerEventNames<
   ServerToAddonProtocol extends Record<

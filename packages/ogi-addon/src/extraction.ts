@@ -20,6 +20,8 @@ const logger = createLogger(LOGGER_PREFIXES.addon);
 
 const sevenZipPath = 'C:\\Program Files\\7-Zip\\7z.exe';
 const progressPollIntervalMs = 150;
+/** How long an aborted extractor gets to exit before it is SIGKILLed. */
+const killDeadlineMs = 5000;
 type ExtractionError = FileSystemError | PlatformError;
 
 export type ExtractionProgress = number | null;
@@ -79,9 +81,21 @@ const waitForChildProcess = (
     };
     child.once('error', onError);
     child.once('close', onClose);
-    return Effect.sync(() => {
+    // An interrupt settles only once the child is gone, so nothing writes
+    // into a folder the caller is about to delete. One that ignores the
+    // polite signal is killed outright after a deadline.
+    return Effect.async<void>((exited) => {
       cleanup();
-      if (child.exitCode === null && !child.killed) child.kill();
+      if (child.exitCode !== null || child.signalCode !== null)
+        return exited(Effect.void);
+      const deadline = setTimeout(() => child.kill('SIGKILL'), killDeadlineMs);
+      const done = (): void => {
+        clearTimeout(deadline);
+        exited(Effect.void);
+      };
+      child.once('close', done);
+      child.once('error', done);
+      child.kill();
     });
   });
 
@@ -215,9 +229,11 @@ const countRegularFiles = async (directory: string): Promise<number> => {
   return total;
 };
 
+/** Moves `sourceDir` into `destinationDir`, stopping between entries on abort. */
 const mergeDirectory = async (
   sourceDir: string,
   destinationDir: string,
+  signal: AbortSignal,
   onFileMoved?: () => void
 ): Promise<void> => {
   const destinationStat = await fsAsync
@@ -229,10 +245,11 @@ const mergeDirectory = async (
   await fsAsync.mkdir(destinationDir, { recursive: true });
   const entries = await fsAsync.readdir(sourceDir, { withFileTypes: true });
   for (const entry of entries) {
+    signal.throwIfAborted();
     const source = join(sourceDir, entry.name);
     const destination = join(destinationDir, entry.name);
     if (entry.isDirectory()) {
-      await mergeDirectory(source, destination, onFileMoved);
+      await mergeDirectory(source, destination, signal, onFileMoved);
       await fsAsync.rm(source, { recursive: true, force: true });
       continue;
     }
@@ -409,12 +426,15 @@ const extractArchiveEffect = (
       );
       // Move staged files into the output directory, reporting per-file
       // progress so big games don't look stuck after extraction finishes.
-      yield* Effect.tryPromise({
-        try: async () => {
+      // An interrupt stops between entries and waits for the one in flight,
+      // so nothing moves after the caller is told it stopped.
+      yield* Effect.async<void, FileSystemError>((resume) => {
+        const controller = new AbortController();
+        const move = async (): Promise<void> => {
           const totalFiles = await countRegularFiles(stagingDir).catch(() => 0);
           reportProgress(onProgress, totalFiles > 0 ? 0 : null, 'moving');
           let movedFiles = 0;
-          await mergeDirectory(stagingDir, outputDir, () => {
+          await mergeDirectory(stagingDir, outputDir, controller.signal, () => {
             movedFiles++;
             if (totalFiles > 0) {
               reportProgress(
@@ -424,13 +444,24 @@ const extractArchiveEffect = (
               );
             }
           });
-        },
-        catch: (cause) =>
-          new FileSystemError({
-            message: `Failed to move extracted files: ${String(cause)}`,
-            path: outputDir,
-            cause,
-          }),
+        };
+        const settled = move().then(
+          () => resume(Effect.void),
+          (cause) =>
+            resume(
+              Effect.fail(
+                new FileSystemError({
+                  message: `Failed to move extracted files: ${String(cause)}`,
+                  path: outputDir,
+                  cause,
+                })
+              )
+            )
+        );
+        return Effect.promise(() => {
+          controller.abort();
+          return settled;
+        });
       });
       reportProgress(onProgress, 1, 'moving');
     }).pipe(
@@ -442,12 +473,17 @@ const extractArchiveEffect = (
     );
   });
 
-/** Promise-based archive extraction; the Effect pipeline stays internal. */
+/**
+ * Promise-based archive extraction; the Effect pipeline stays internal.
+ * Aborting `signal` stops the extractor and rejects once it has exited.
+ */
 export const extraction = (
   filePath: string,
   outputDir: string,
-  onProgress?: ExtractionProgressCallback
+  onProgress?: ExtractionProgressCallback,
+  signal?: AbortSignal
 ): Promise<void> =>
   Effect.runPromise(
-    logger.observe(extractArchiveEffect(filePath, outputDir, onProgress))
+    logger.observe(extractArchiveEffect(filePath, outputDir, onProgress)),
+    { signal }
   );

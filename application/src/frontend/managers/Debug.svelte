@@ -1,4 +1,5 @@
 <script lang="ts">
+import type { LibraryEntry } from '@ogi-sdk/client-kit';
 import type { ConfigurationFile } from '@ogi-sdk/connect';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
 import { Effect } from 'effect';
@@ -12,8 +13,8 @@ import Modal from '@/frontend/components/modal/Modal.svelte';
 import SectionModal from '@/frontend/components/modal/SectionModal.svelte';
 import TextModal from '@/frontend/components/modal/TextModal.svelte';
 import TitleModal from '@/frontend/components/modal/TitleModal.svelte';
+import { ogi } from '@/frontend/lib/core/ogi';
 import { runFrontendEffect } from '@/frontend/lib/core/runtime';
-import { electronRpc } from '@/frontend/lib/electron-rpc';
 import {
   createNotification,
   notificationHistory,
@@ -27,15 +28,12 @@ let priorityModals = $state({
   addonAsk1: false,
   addonAsk2: false,
 });
-let showEventsPerSec = $state(false);
 let showNotificationSideView = $state(false);
 let showInsertAppModal = $state(false);
 
-function insertDebugApp(
-  app: Parameters<typeof electronRpc.app.insertApp>[0]
-): Promise<void> {
+function insertDebugApp(app: LibraryEntry): Promise<void> {
   return runFrontendEffect(
-    electronRpc.app.insertApp(app).pipe(
+    ogi.effect.library.add(app).pipe(
       Effect.tap((result) =>
         Effect.sync(() => {
           const succeeded = result.includes('success');
@@ -91,15 +89,10 @@ const optionConfig: {
   description: 'This is a test options modal',
 };
 
-let eventsPerSec = $state(0);
 onMount(() => {
   document.addEventListener(
     'dbg:debug-modal-trigger',
     () => (showDebugModal = true)
-  );
-  document.addEventListener(
-    'dbg:events-proc-toggle',
-    () => (showEventsPerSec = !showEventsPerSec)
   );
   document.addEventListener('dbg:options-modal-trigger', () => {
     document.dispatchEvent(
@@ -113,11 +106,6 @@ onMount(() => {
     priorityModals.urgent = true; // High priority modal
     priorityModals.addonAsk1 = true; // Low priority modal
     priorityModals.addonAsk2 = true; // Low priority modal
-  });
-  document.addEventListener('dbg:events-proc', (e: Event) => {
-    if (e instanceof CustomEvent && e.detail) {
-      eventsPerSec = e.detail.eventsPerSec;
-    }
   });
   document.addEventListener(
     'dbg:notification-side-view-toggle',
@@ -219,7 +207,7 @@ onMount(() => {
       text="Insert Test App with Dependencies"
       variant="primary"
       onclick={async () => {
-        const mockAppData: Parameters<typeof electronRpc.app.insertApp>[0] = {
+        const mockAppData: LibraryEntry = {
           name: 'Test Game with Dependencies',
           version: '1.0.0',
           cwd: '/path/to/game',
@@ -249,7 +237,7 @@ onMount(() => {
       text="Insert Test App without Dependencies"
       variant="secondary"
       onclick={async () => {
-        const mockAppData: Parameters<typeof electronRpc.app.insertApp>[0] = {
+        const mockAppData: LibraryEntry = {
           name: 'Test Game (No Dependencies)',
           version: '1.0.0',
           cwd: '/path/to/game',
@@ -353,16 +341,11 @@ onMount(() => {
   </Modal>
 {/if}
 
-{#if showEventsPerSec || showNotificationSideView}
+{#if showNotificationSideView}
   <div
     class="fixed bottom-2 left-2 bg-black/25 text-white p-2 rounded-md pointer-events-none z-10000 flex flex-col gap-0"
   >
-    {#if showEventsPerSec}
-      <p class="text-white">Events/sec: {Math.round(eventsPerSec)}</p>
-    {/if}
-    {#if showNotificationSideView}
-      <p class="text-white">Notifications: {$notificationHistory.length}</p>
-    {/if}
+    <p class="text-white">Notifications: {$notificationHistory.length}</p>
   </div>
 {/if}
 

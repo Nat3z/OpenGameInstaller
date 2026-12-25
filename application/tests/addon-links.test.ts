@@ -3,7 +3,7 @@ import {
   normalizeAddonLink,
   parseAddonLink,
   replaceAddonLink,
-} from '../src/electron/lib/addon-links';
+} from '../src/lib/addon-links';
 
 describe('marketplace addon refs', () => {
   test('parses an explicit branch without including it in the addon URL or name', () => {

@@ -1,15 +1,16 @@
 import { formatError, UpdateError } from '@ogi-sdk/errors';
 import { createLogger, LOGGER_PREFIXES } from '@ogi-sdk/logger';
-import { Effect } from 'effect';
+import { Deferred, Effect, Schedule } from 'effect';
 import { app, BrowserWindow, dialog } from 'electron';
 import { join } from 'path';
-import { getDatabase } from '@/electron/database/index.js';
+import { getDatabase, profileLocked } from '@/electron/database/index.js';
+import { PROFILE_WAIT_MS } from '@/electron/host.js';
 import { __dirname as dataDirectory } from '@/electron/manager/manager.paths.js';
 import { execute as executeMigrations } from '@/electron/migrations.js';
 import type { AppServices } from '@/electron/services/index.js';
 import {
-  reinstallAddonDependencies,
   removeCachedAppUpdates,
+  resetRestoredAddons,
   restoreBackup,
 } from '@/electron/startup.js';
 import {
@@ -17,6 +18,7 @@ import {
   requiresSystemUpdateShutdown,
 } from '@/electron/system-updater.js';
 import type { UpdaterCallbacks } from '@/electron/updater.js';
+import { HOST_EXIT, HOST_EXIT_MESSAGES } from '@/lib/host-exit.js';
 
 const logger = createLogger(LOGGER_PREFIXES.electron);
 
@@ -61,6 +63,7 @@ let splashTargetWindow: BrowserWindow | null = null;
  * @param subtext - Optional secondary text (e.g., download speed, file name)
  */
 function updateSplashStatus(text: string, subtext?: string) {
+  logger.sync.info(`[startup] ${text}${subtext ? ` (${subtext})` : ''}`);
   if (splashTargetWindow && !splashTargetWindow.isDestroyed()) {
     splashTargetWindow.webContents.send('splash-status', text, subtext);
   }
@@ -108,6 +111,17 @@ export type StartupTasksResult = {
 };
 
 /**
+ * The tasks run once per shell. A later window (the macOS dock reopening
+ * one, a hook-only launch's second hook) gets the first run's result: by
+ * then this shell's own host holds the profile, so nothing may restore,
+ * migrate or update under it.
+ */
+let started = false;
+const firstRun: Deferred.Deferred<StartupTasksResult> = Effect.runSync(
+  Deferred.make<StartupTasksResult>()
+);
+
+/**
  * Runs all pre-launch startup tasks with splash screen feedback.
  * This includes restoring backups, running migrations, checking for updates, etc.
  *
@@ -115,17 +129,24 @@ export type StartupTasksResult = {
  * status is sent to that window only; no separate splash window is created.
  * This keeps one window so Steam focuses the same window throughout.
  *
+ * Runs once per shell process (see `firstRun`).
+ *
  * @param mainWindow - Optional. When provided, use this window for splash UI instead of creating a separate splash window.
  */
 export function runStartupTasks(
-  mainWindow?: BrowserWindow | null
+  mainWindow?: BrowserWindow | null,
+  /** False for `--headless`: progress goes to the log, not a splash window. */
+  showSplash = true
 ): Effect.Effect<StartupTasksResult, never, AppServices> {
+  if (started) return Deferred.await(firstRun);
+  started = true;
   let shutdownPending = false;
 
   return Effect.scoped(
     Effect.gen(function* () {
       yield* Effect.acquireRelease(
         Effect.sync(() => {
+          if (!showSplash) return;
           if (mainWindow && !mainWindow.isDestroyed()) {
             splashTargetWindow = mainWindow;
           } else {
@@ -142,6 +163,31 @@ export function runStartupTasks(
             }
           })
       );
+
+      // A host left by a crashed shell still holds the profile while it
+      // stops; nothing below may touch the profile until it lets go. A probe
+      // that can't run (no driver) leaves it to the host's own check.
+      const locked = Effect.sync(() => {
+        try {
+          return profileLocked();
+        } catch {
+          return false;
+        }
+      });
+      if (yield* locked) {
+        updateSplashStatus('Waiting for the previous session to close...');
+        const free = yield* locked.pipe(
+          Effect.repeat({
+            schedule: Schedule.spaced('500 millis'),
+            while: (still) => still,
+          }),
+          Effect.timeoutOption(PROFILE_WAIT_MS)
+        );
+        if (free._tag === 'None')
+          return yield* new UpdateError({
+            message: HOST_EXIT_MESSAGES[HOST_EXIT.profileLocked],
+          });
+      }
 
       // Restore backup if it exists
       updateSplashStatus('Restoring backup...');
@@ -200,17 +246,8 @@ export function runStartupTasks(
         )
       );
 
-      // If addons need reinstallation (node_modules were skipped during backup)
-      if (backupResult.needsAddonReinstall) {
-        updateSplashStatus('Reinstalling addon dependencies...');
-        yield* reinstallAddonDependencies((addonName, current, total) => {
-          updateSplashStatus(
-            'Installing addon dependencies',
-            `${addonName} (${current}/${total})`
-          );
-          updateSplashProgress(current, total, '');
-        });
-      }
+      // node_modules were skipped during backup, so addons set up again.
+      if (backupResult.needsAddonReinstall) resetRestoredAddons();
 
       // Dedicated online system update task (installer/setup, UMU, and future system updaters)
       updateSplashStatus('Checking for system updates...');
@@ -236,22 +273,32 @@ export function runStartupTasks(
 
       return { shutdownPending };
     })
-  ).pipe(Effect.catchTag('UpdateError', reportFatalStartupError));
+  ).pipe(
+    Effect.catchTag('UpdateError', (error) =>
+      reportFatalStartupError(error, showSplash)
+    ),
+    Effect.onExit((exit) => Deferred.done(firstRun, exit))
+  );
 }
 
 /**
  * A failed startup step leaves the app unusable, so tell the user why and quit
- * rather than leaving them on the splash screen.
+ * rather than leaving them on the splash screen. Headless only logs: nobody
+ * is there to dismiss a dialog.
  */
 function reportFatalStartupError(
-  error: UpdateError
+  error: UpdateError,
+  showDialog: boolean
 ): Effect.Effect<StartupTasksResult> {
   return Effect.gen(function* () {
     yield* logger.error('[startup] Fatal startup error', error);
-    dialog.showErrorBox(
-      'OpenGameInstaller failed to start',
-      `${error.message}\n\nThe app will now close. Check the logs for details.`
-    );
+    if (showDialog)
+      dialog.showErrorBox(
+        'OpenGameInstaller failed to start',
+        `${error.message}\n\nThe app will now close. Check the logs for details.`
+      );
+    // A failed start must not look like a clean exit to whatever ran us.
+    process.exitCode = 1;
     app.quit();
     return { shutdownPending: true };
   });

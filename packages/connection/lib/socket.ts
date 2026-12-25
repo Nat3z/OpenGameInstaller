@@ -56,18 +56,11 @@ export type WebSocketLike = {
   ): unknown;
 };
 
-type PendingResponse<IncomingMessage extends EventResponseMessage> = {
-  readonly responseEvent: string;
-  readonly deferred: Deferred.Deferred<IncomingMessage, NetworkError>;
-};
-
 export type SendOptions = {
   readonly expectResponse?: boolean;
-  readonly responseEvent?: string;
 };
 
 export type EventResponseSocketOptions = {
-  readonly responseEvent?: string;
   readonly onInvalidMessage?: (
     rawMessage: unknown
   ) => Effect.Effect<void, never>;
@@ -100,7 +93,7 @@ export class EventResponseSocket<
 > {
   private readonly pendingResponses = new Map<
     string,
-    PendingResponse<IncomingMessage>
+    Deferred.Deferred<IncomingMessage, NetworkError>
   >();
 
   public readonly messages: Stream.Stream<IncomingMessage>;
@@ -227,16 +220,16 @@ export class EventResponseSocket<
       if (!message.id) return false;
 
       const pending = this.pendingResponses.get(message.id);
-      if (!pending || message.event !== pending.responseEvent) return false;
+      if (!pending || message.event !== 'response') return false;
 
       this.pendingResponses.delete(message.id);
       if (message.statusError) {
         yield* Deferred.fail(
-          pending.deferred,
+          pending,
           new NetworkError({ message: message.statusError })
         );
       } else {
-        yield* Deferred.succeed(pending.deferred, message);
+        yield* Deferred.succeed(pending, message);
       }
       return true;
     });
@@ -261,14 +254,12 @@ export class EventResponseSocket<
         );
       }
 
-      const responseEvent =
-        options.responseEvent ?? this.options.responseEvent ?? 'response';
       const deferred = expectResponse
         ? yield* Deferred.make<IncomingMessage, NetworkError>()
         : undefined;
 
       if (deferred && message.id) {
-        this.pendingResponses.set(message.id, { responseEvent, deferred });
+        this.pendingResponses.set(message.id, deferred);
       }
 
       const serialized = yield* Effect.try({
@@ -295,7 +286,7 @@ export class EventResponseSocket<
 
       if (!deferred || !message.id) {
         return {
-          event: responseEvent,
+          event: 'response',
           args: 'OK',
         } as IncomingMessage;
       }
@@ -316,7 +307,7 @@ export class EventResponseSocket<
     return Effect.gen(this, function* () {
       const error = new NetworkError({ message: reason });
       for (const pending of this.pendingResponses.values()) {
-        yield* Deferred.fail(pending.deferred, error);
+        yield* Deferred.fail(pending, error);
       }
       this.pendingResponses.clear();
     });
